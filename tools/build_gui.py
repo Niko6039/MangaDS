@@ -40,6 +40,14 @@ STORE_DIR = ROOT_DIR / "store_server"
 STORE_CONFIG_PATH = STORE_DIR / "store_config.json"
 PINNED_URLS_PATH = STORE_DIR / "pinned_urls.json"
 
+if str(STORE_DIR) not in sys.path:
+    sys.path.insert(0, str(STORE_DIR))
+
+try:
+    import multi_sources as _multi_sources
+except Exception:
+    _multi_sources = None
+
 DEFAULT_PRESETS: Dict[str, Dict[str, str]] = {
     "it": {
         "label": "Italiano",
@@ -128,6 +136,15 @@ def _is_store_server_url(raw: str) -> Optional[str]:
         "mangaworld.me",
         "mangaworldadult.org",
         "nhentai.net",
+        "dynasty-scans.com",
+        "mangapill.com",
+        "weebcentral.com",
+        "mangakatana.com",
+        "namicomi.com",
+        "fmteam.fr",
+        "sushiscan.net",
+        "scan-vf.net",
+        "lelscans.net",
     )
     if any(host == d or host.endswith("." + d) for d in known_manga_hosts):
         return None
@@ -259,7 +276,22 @@ def classify_store_link(raw_line: str) -> LinkValidation:
             message=f"Codice nHentai #{code} -> https://nhentai.net/g/{code}/",
         )
 
-    # 5) HTTP Store Server URL
+    # 5) Siti EN / FR supportati in sostituzione di MangaWorld
+    if _multi_sources is not None:
+        ms = _multi_sources.normalize_multi_url(text)
+        if ms:
+            src_name, norm_u = ms
+            lang_hint = "FR" if src_name in ("FMTeam", "SushiScan", "ScanVF", "LelScans") else "EN"
+            return LinkValidation(
+                raw=text,
+                supported=True,
+                source=src_name,
+                normalized=norm_u,
+                is_manga=True,
+                message=f"Titolo {src_name} ({lang_hint}) supportato",
+            )
+
+    # 6) HTTP Store Server URL
     store_url = _is_store_server_url(text)
     if store_url:
         return LinkValidation(
@@ -343,8 +375,8 @@ def read_store_config_password(path: Path = STORE_CONFIG_PATH) -> str:
     return ""
 
 
-def sync_store_config_password(password: str, path: Path = STORE_CONFIG_PATH) -> None:
-    """Sincronizza store_password in store_server/store_config.json preservando config portabile."""
+def sync_store_config_password(password: str, path: Path = STORE_CONFIG_PATH, lang: str = "it") -> None:
+    """Sincronizza store_password e lingua catalogo in store_server/store_config.json preservando config portabile."""
     cfg: Dict[str, Any] = dict(PORTABLE_STORE_CONFIG_DEFAULTS)
     if path.is_file():
         try:
@@ -354,6 +386,9 @@ def sync_store_config_password(password: str, path: Path = STORE_CONFIG_PATH) ->
         except Exception:
             pass
     cfg["store_password"] = password
+    if lang in ("it", "en", "fr"):
+        cfg["store_lang"] = lang
+        cfg["mangadex_langs"] = [lang]
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
@@ -475,7 +510,7 @@ class BuildGuiWindow(QMainWindow):
         sl.addWidget(sec2)
 
         self.store_url_edit = QLineEdit()
-        self.store_url_edit.setPlaceholderText("http://127.0.0.1:8787  oppure  http://192.168.1.x:8787")
+        self.store_url_edit.setPlaceholderText("Opzionale: IP/URL del tuo PC Server (es. http://192.168.0.198:8787)")
         r_url = QHBoxLayout()
         l_url = QLabel("URL Store Server:")
         l_url.setFixedWidth(210)
@@ -591,7 +626,7 @@ class BuildGuiWindow(QMainWindow):
         META_PATH.parent.mkdir(parents=True, exist_ok=True)
         META_PATH.write_text(json.dumps(self._presets, indent=2, ensure_ascii=False), encoding="utf-8")
         if sync_store_cfg:
-            sync_store_config_password(pw, STORE_CONFIG_PATH)
+            sync_store_config_password(pw, STORE_CONFIG_PATH, lang=self._current_lang)
 
     def _on_lang_changed(self) -> None:
         self._stash_current_lang_edits()
@@ -621,6 +656,15 @@ class BuildGuiWindow(QMainWindow):
             "MangaWorld": "#d97706",
             "MangaWorldAdult": "#be123c",
             "nHentai": "#9333ea",
+            "DynastyScans": "#0284c7",
+            "MangaPill": "#059669",
+            "WeebCentral": "#4f46e5",
+            "MangaKatana": "#e11d48",
+            "NamiComi": "#0891b2",
+            "FMTeam": "#7c3aed",
+            "SushiScan": "#ea580c",
+            "ScanVF": "#16a34a",
+            "LelScans": "#2563eb",
             "Store Server": "#0d9488",
             "Sconosciuto": "#475569",
         }

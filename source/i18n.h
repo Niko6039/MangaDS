@@ -99,9 +99,9 @@ inline constexpr const char* const kHomeDescExtraLib = I18N_TR(
 inline constexpr const char* const kHomeDescStore = I18N_TR(
     "Sfoglia manga installati (Tutti), PC (Locali), MangaWorld e "
     "MangaDex in italiano con copertine, generi e trame.",
-    "Browse installed manga (All), PC (Local), MangaWorld and "
+    "Browse installed manga (All), PC (Local), English Sites and "
     "MangaDex with covers, genres and synopses.",
-    "Parcourez les mangas installés (Tous), PC (Locaux), MangaWorld et "
+    "Parcourez les mangas installés (Tous), PC (Locaux), Sites FR et "
     "MangaDex avec couvertures, genres et résumés.");
 inline constexpr const char* const kHomeDescLib = I18N_TR(
     "Apri subito i tuoi file .cbz salvati in /manga sulla scheda SD. "
@@ -376,6 +376,8 @@ inline std::string errPageDamagedAt(size_t page) {
 // ---- Store (store_screen.cpp)
 inline constexpr const char* const kStoreTabAll = I18N_TR("Tutti", "All", "Tous");
 inline constexpr const char* const kStoreTabLocal = I18N_TR("Locali", "Local", "Locaux");
+inline constexpr const char* const kStoreTabLocalized = I18N_TR("MangaWorld", "EN Sites", "Sites FR");
+inline constexpr const char* const kStoreLangCode = I18N_TR("it", "en", "fr");
 inline constexpr const char* const kStoreFindingPc = I18N_TR("Cerco PC...", "Finding PC...", "Recherche PC...");
 inline constexpr const char* const kStoreConnectingPc = I18N_TR("Connessione PC...", "Connecting PC...", "Connexion PC...");
 inline constexpr const char* const kStorePcOnly3ds = I18N_TR("Store Wi-Fi disponibile solo su 3DS", "Wi-Fi Store available only on 3DS", "Boutique Wi-Fi disponible sur 3DS seul.");

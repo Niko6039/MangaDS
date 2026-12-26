@@ -33,7 +33,7 @@ const size_t kMaxCoverCache = 20;
 const Color kInk = {18, 32, 42};
 
 static const char* const kSrcIds[4] = {"all", "local", "mangaworld", "mangadex"};
-static const char* const kSrcLabels[4] = {i18n::kStoreTabAll, i18n::kStoreTabLocal, "MangaWorld", "MangaDex"};
+static const char* const kSrcLabels[4] = {i18n::kStoreTabAll, i18n::kStoreTabLocal, i18n::kStoreTabLocalized, "MangaDex"};
 
 struct StoreItem {
     std::string id, title, source, genres, desc, status, lang, info;
@@ -761,7 +761,8 @@ void Store::runJob(const JobReq& req) {
         std::string srcId = nhentaiOnly_ ? "nhentai" : kSrcIds[req.src];
         std::string path = std::string("/catalog?src=") + srcId +
                            "&q=" + net::urlEncode(req.query) +
-                           "&page=" + std::to_string(std::max(1, req.page));
+                           "&page=" + std::to_string(std::max(1, req.page)) +
+                           "&lang=" + i18n::kStoreLangCode;
         std::vector<uint8_t> body;
         std::map<std::string, std::string> hdr;
         int status = 0;

@@ -102,6 +102,13 @@ try:
 except Exception:
     HAS_MANGAWORLD = False
 
+try:
+    import multi_sources  # type: ignore
+    HAS_MULTI_SOURCES = True
+except Exception:
+    multi_sources = None
+    HAS_MULTI_SOURCES = False
+
 CONFIG_PATH = BASE_DIR / "store_config.json"
 PINNED_PATH = BASE_DIR / "pinned_urls.json"
 COVER_W, COVER_H = 168, 240
@@ -159,6 +166,10 @@ def normalize_pinned_url(raw: str) -> Optional[Tuple[str, str]]:
     m_nh_code = _NH_CODE_RE.match(text)
     if m_nh_code:
         return "nHentai", f"https://nhentai.net/g/{m_nh_code.group(1)}/"
+    if HAS_MULTI_SOURCES and multi_sources is not None:
+        ms = multi_sources.normalize_multi_url(text)
+        if ms:
+            return ms
     return None
 
 
@@ -169,6 +180,7 @@ def load_config() -> Dict[str, Any]:
         "local_dirs": [],
         "cache_dir": "cache",
         "store_password": "",
+        "store_lang": "it",
         "enable_mangadex": True,
         "enable_mangaworld": True,
         "enable_nhentai": True,
@@ -789,6 +801,10 @@ class StoreBackend:
                 if isinstance(loaded, dict):
                     if "store_password" in loaded:
                         self.cfg["store_password"] = str(loaded.get("store_password") or "")
+                    if loaded.get("store_lang") in ("it", "en", "fr"):
+                        self.cfg["store_lang"] = loaded["store_lang"]
+                    if isinstance(loaded.get("mangadex_langs"), list) and loaded["mangadex_langs"]:
+                        self.cfg["mangadex_langs"] = loaded["mangadex_langs"]
                     if isinstance(loaded.get("local_dirs"), list):
                         self.cfg["local_dirs"] = loaded["local_dirs"]
             except Exception:
@@ -901,6 +917,13 @@ class StoreBackend:
             )
             vols = self._nh_load_gallery(e)
             return e if vols else None
+        if HAS_MULTI_SOURCES and multi_sources is not None and self.session:
+            try:
+                ri = multi_sources.fetch_item_detail(self.session, source_kind, canon)
+                if ri:
+                    return self._remote_item_to_entry(ri, load_volumes=True)
+            except Exception as exc:
+                print(f"[MULTI URL] errore {source_kind}: {exc}")
         return None
 
     def rescan_local(self, reload_config: bool = False) -> int:
@@ -1169,11 +1192,14 @@ class StoreBackend:
             print(f"[MD fetch] errore: {exc}")
             return None
 
-    def search_mangadex(self, query: str, page: int = 1) -> Tuple[List[MangaEntry], bool]:
+    def search_mangadex(self, query: str, page: int = 1, lang_override: Optional[str] = None) -> Tuple[List[MangaEntry], bool]:
         if not (self.cfg.get("enable_mangadex", True) and self.session):
             return [], False
         page = max(1, page)
-        allowed_langs = [str(x).lower() for x in (self.cfg.get("mangadex_langs") or ["it"])]
+        if lang_override in ("it", "en", "fr"):
+            allowed_langs = [lang_override]
+        else:
+            allowed_langs = [str(x).lower() for x in (self.cfg.get("mangadex_langs") or ["it"])]
         qkey = query.strip().lower()
         raw_offset = 0 if page == 1 else self.md_page_cursor.get((qkey, page - 1), (page - 1) * 25)
         raw_batch_size = 25
@@ -1897,12 +1923,123 @@ class StoreBackend:
         has_next = bool(batch) and (page < num_pages if num_pages else len(batch) >= 20)
         return entries, has_next
 
+    # ---- Multi-sources EN/FR (sostituiscono MangaWorld su build EN/FR) ----
+    def _remote_item_to_entry(self, ri: Any, load_volumes: bool = False) -> MangaEntry:
+        eid = short_id("ms", f"{ri.source}|{ri.url}")
+        entry = MangaEntry(
+            id=eid,
+            title=ri.title,
+            source=ri.source,
+            genres=ri.genres or "",
+            desc=ri.desc or f"{ri.source} ({ri.lang})",
+            status=ri.status or "",
+            lang=ri.lang or "",
+            info=ri.source if not ri.chapters else f"{len(ri.chapters)} cap. ({ri.lang})",
+            cover_url=ri.cover_url or "",
+            remote_url=ri.url,
+            writer=ri.writer or "",
+            artist=ri.artist or "",
+            original_lang=ri.original_lang or "ja",
+        )
+        if load_volumes and ri.chapters:
+            vols = self._pack_remote_chapters(ri, eid)
+            entry.volumes = vols
+            entry.info = f"{len(vols)} {'volume' if len(vols) == 1 else 'volumi'}" if vols else "Nessun volume"
+            with self.lock:
+                for v in vols:
+                    self.volumes[v.id] = v
+        return entry
+
+    def _pack_remote_chapters(self, ri: Any, entry_id: str) -> List[VolumeEntry]:
+        chs = list(ri.chapters or [])
+        if not chs:
+            return []
+        vols: List[VolumeEntry] = []
+        folder = clean_sd_name(ri.title)
+        batches = [chs[i : i + 15] for i in range(0, len(chs), 15)] if len(chs) > 20 else [chs]
+        for bi, b in enumerate(batches, 1):
+            c0 = (b[0].chapter_num or str((bi - 1) * 15 + 1)).strip()
+            c1 = (b[-1].chapter_num or str((bi - 1) * 15 + len(b))).strip()
+            if len(batches) > 1:
+                base_label = f"Capitoli {c0}-{c1}" if c0 != c1 else f"Capitolo {c0}"
+            elif len(b) > 1:
+                base_label = f"Capitoli {c0}-{c1}" if (c0 and c1 and c0 != c1) else "Volume Unico"
+            else:
+                base_label = b[0].name or "Capitolo 1"
+            label = f"{base_label} ({len(b)} cap.)" if len(b) > 1 else base_label
+            fname = clean_sd_name(f"{ri.title} - {base_label}") + ".cbz"
+            refs = [(c.url, c.name) for c in b]
+            vid = short_id("msvol", f"{ri.source}|{ri.url}|{base_label}|{len(b)}|{refs[0][0]}")
+            vols.append(
+                VolumeEntry(
+                    id=vid,
+                    label=label,
+                    folder=folder,
+                    filename=fname,
+                    source=f"ms:{ri.source}",
+                    remote_ref=refs[0][0],
+                    referer=ri.url,
+                    manga_id=entry_id,
+                    chapter_refs=refs,
+                    cover_url=ri.cover_url or "",
+                    chapter_num=f"{c0}-{c1}" if (c0 and c1 and c0 != c1) else c0,
+                )
+            )
+        return vols
+
+    def _ms_load_chapters(self, entry: MangaEntry) -> List[VolumeEntry]:
+        if not (HAS_MULTI_SOURCES and multi_sources is not None and self.session and entry.remote_url):
+            return []
+        try:
+            ri = multi_sources.fetch_item_detail(self.session, entry.source, entry.remote_url)
+        except Exception as exc:
+            print(f"[MULTI item] {entry.source} errore: {exc}")
+            return []
+        if not ri:
+            return []
+        entry.title = ri.title or entry.title
+        if ri.genres:
+            entry.genres = ri.genres
+        if ri.desc:
+            entry.desc = ri.desc
+        if ri.cover_url:
+            entry.cover_url = ri.cover_url
+        if ri.writer:
+            entry.writer = ri.writer
+        if ri.artist:
+            entry.artist = ri.artist
+        vols = self._pack_remote_chapters(ri, entry.id)
+        entry.volumes = vols
+        entry.info = f"{len(vols)} {'volume' if len(vols) == 1 else 'volumi'}" if vols else "Nessun volume"
+        with self.lock:
+            for v in vols:
+                self.volumes[v.id] = v
+        return vols
+
+    def search_localized(self, lang: str, query: str, page: int = 1) -> Tuple[List[MangaEntry], bool]:
+        if not (HAS_MULTI_SOURCES and multi_sources is not None and self.session):
+            return [], False
+        raw_items, has_next = multi_sources.search_localized_catalog(self.session, lang, query, page=page)
+        entries: List[MangaEntry] = []
+        with self.lock:
+            for ri in raw_items:
+                e = self._remote_item_to_entry(ri, load_volumes=False)
+                prev = self.items.get(e.id)
+                if prev and prev.volumes:
+                    e.volumes = prev.volumes
+                self.items[e.id] = e
+                entries.append(e)
+        return entries, has_next
+
     # ---- Catalog / item / cover / prepare ----
-    def catalog(self, src: str, query: str, page: int = 1) -> Tuple[List[MangaEntry], bool]:
+    def catalog(self, src: str, query: str, page: int = 1, lang: Optional[str] = None) -> Tuple[List[MangaEntry], bool]:
         src = (src or "all").lower()
         q = (query or "").strip()
         ql = q.lower()
         page = max(1, page)
+        active_lang = (lang or self.cfg.get("store_lang") or "it").lower()
+        if active_lang not in ("it", "en", "fr"):
+            active_lang = "it"
         out: List[MangaEntry] = []
         has_next = False
 
@@ -1930,24 +2067,28 @@ class StoreBackend:
                         continue
                     out.append(e)
 
-        if src == "mangaworld":
-            mw_items, mw_next = self.search_mangaworld(q, page=page)
-            return mw_items, mw_next
+        if src in ("mangaworld", "localized", "en", "fr"):
+            loc_lang = src if src in ("en", "fr") else active_lang
+            if loc_lang == "it":
+                return self.search_mangaworld(q, page=page)
+            return self.search_localized(loc_lang, q, page=page)
 
         if src == "mangadex":
-            md_items, md_next = self.search_mangadex(q, page=page)
-            return md_items, md_next
+            # MangaDex resta fisso come catalogo multi-lingua
+            return self.search_mangadex(q, page=page, lang_override=active_lang)
 
         if src == "nhentai":
-            nh_items, nh_next = self.search_nhentai(q, page=page)
-            return nh_items, nh_next
+            return self.search_nhentai(q, page=page)
 
-        # src == "all": scorri prima MangaWorld (IT, 168+ pagine) + MangaDex (IT) insieme
-        mw_items, mw_next = self.search_mangaworld(q, page=page)
-        out.extend(mw_items)
-        md_items, md_next = self.search_mangadex(q, page=page)
+        # src == "all": sorgente localizzata (MangaWorld IT oppure siti EN/FR) + MangaDex fisso
+        if active_lang == "it":
+            loc_items, loc_next = self.search_mangaworld(q, page=page)
+        else:
+            loc_items, loc_next = self.search_localized(active_lang, q, page=page)
+        out.extend(loc_items)
+        md_items, md_next = self.search_mangadex(q, page=page, lang_override=active_lang)
         out.extend(md_items)
-        has_next = mw_next or md_next
+        has_next = loc_next or md_next
         return out, has_next
 
     def get_item(self, eid: str) -> Optional[MangaEntry]:
@@ -1962,6 +2103,8 @@ class StoreBackend:
                 self._mw_load_chapters(e)
             elif e.source == "nHentai" and e.remote_id:
                 self._nh_load_gallery(e)
+            elif HAS_MULTI_SOURCES and e.remote_url:
+                self._ms_load_chapters(e)
         return e
 
     def get_cover(self, eid: str, small: bool = False) -> Optional[bytes]:
@@ -2052,6 +2195,8 @@ class StoreBackend:
                     urls = [f"{base}/data/{h}/{f}" for f in files]
                 elif v.source == "mangaworld" and self.mw_scraper:
                     urls = self.mw_scraper.fetch_chapter_pages(cref)
+                elif v.source.startswith("ms:") and HAS_MULTI_SOURCES and multi_sources is not None and self.session:
+                    urls = multi_sources.fetch_chapter_pages(self.session, v.source[3:], cref)
                 elif v.source == "nhentai":
                     nh_data = self._nh_fetch_detail(cref)
                     if nh_data:
@@ -2114,7 +2259,7 @@ class StoreBackend:
                 for ci, (cref, urls) in enumerate(ch_pages):
                     headers = (
                         {"Referer": cref}
-                        if v.source == "mangaworld"
+                        if (v.source == "mangaworld" or v.source.startswith("ms:"))
                         else ({"Referer": "https://nhentai.net/"} if v.source == "nhentai" else {})
                     )
                     ch_results: Dict[int, List[Tuple[str, bytes, int, int]]] = {}
@@ -2296,11 +2441,12 @@ class StoreHandler(BaseHTTPRequestHandler):
                 return
             src = (qs.get("src") or ["all"])[0]
             q = (qs.get("q") or [""])[0]
+            req_lang = (qs.get("lang") or [None])[0]
             try:
                 page = max(1, int((qs.get("page") or ["1"])[0]))
             except ValueError:
                 page = 1
-            entries, has_next = BACKEND.catalog(src, q, page=page)
+            entries, has_next = BACKEND.catalog(src, q, page=page, lang=req_lang)
             lines = [f"OK {len(entries)} {page} {1 if has_next else 0}"]
             for e in entries:
                 lines.append(format_item(e))
