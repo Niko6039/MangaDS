@@ -98,6 +98,24 @@ class StoreHandler(BaseHTTPRequestHandler):
         )
         return False
 
+    def _send_item_detail(self, e: MangaEntry) -> None:
+        lines = ["OK", format_item(e)]
+        for v in e.volumes:
+            lines.extend(
+                [
+                    "@VOL",
+                    f"id={v.id}",
+                    f"label={clean_field(v.label, 80)}",
+                    f"folder={clean_field(v.folder, 80)}",
+                    f"filename={clean_field(v.filename, 90)}",
+                    f"size={v.size}",
+                    f"pages={v.pages}",
+                    f"chapters={v.chapters}",
+                    "@END",
+                ]
+            )
+        self._send_text("\n".join(lines) + "\n")
+
     def do_GET(self) -> None:
         backend = self.backend
         assert backend is not None
@@ -199,22 +217,21 @@ class StoreHandler(BaseHTTPRequestHandler):
             if not e:
                 self._send_text("ERR Non trovato\n", 404)
                 return
-            lines = ["OK", format_item(e)]
-            for v in e.volumes:
-                lines.extend(
-                    [
-                        "@VOL",
-                        f"id={v.id}",
-                        f"label={clean_field(v.label, 80)}",
-                        f"folder={clean_field(v.folder, 80)}",
-                        f"filename={clean_field(v.filename, 90)}",
-                        f"size={v.size}",
-                        f"pages={v.pages}",
-                        f"chapters={v.chapters}",
-                        "@END",
-                    ]
-                )
-            self._send_text("\n".join(lines) + "\n")
+            self._send_item_detail(e)
+            return
+
+        if path == "/resolve_sd":
+            if not self._require_auth(qs):
+                return
+            web = (qs.get("web") or [""])[0]
+            src_hint = (qs.get("src") or [""])[0]
+            title = (qs.get("title") or [""])[0]
+            req_lang = (qs.get("lang") or [""])[0]
+            e = backend.resolve_sd_item(web=web, src_hint=src_hint, title=title, lang=req_lang)
+            if not e:
+                self._send_text("ERR Sorgente o volumi non trovati\n", 404)
+                return
+            self._send_item_detail(e)
             return
 
         if path.startswith("/cover/"):

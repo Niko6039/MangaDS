@@ -658,13 +658,13 @@ class StoreBackend:
             age_rating=age_rating,
         )
 
-    def _md_fetch_manga(self, mid: str) -> Optional[MangaEntry]:
+    def _md_fetch_manga(self, mid: str, prefer_lang: str = "") -> Optional[MangaEntry]:
         try:
             data = self._md_get(
                 f"https://api.mangadex.org/manga/{mid}",
                 [("includes[]", "cover_art"), ("includes[]", "author"), ("includes[]", "artist")],
             )
-            return self._md_entry_from_obj(data["data"])
+            return self._md_entry_from_obj(data["data"], prefer_lang=prefer_lang)
         except Exception as exc:
             print(f"[MD fetch] errore: {exc}")
             return None
@@ -1950,6 +1950,139 @@ class StoreBackend:
                 break
             idx += 1
         return out, has_next
+
+    @staticmethod
+    def _match_title_score(target: str, candidate: str) -> float:
+        a = re.sub(r"\s+", " ", (target or "").strip().lower())
+        b = re.sub(r"\s+", " ", (candidate or "").strip().lower())
+        if not a or not b:
+            return 0.0
+        if a == b:
+            return 100.0
+        an = re.sub(r"[^a-z0-9]+", " ", a).strip()
+        bn = re.sub(r"[^a-z0-9]+", " ", b).strip()
+        if an and an == bn:
+            return 90.0
+        if an and bn and (an in bn or bn in an):
+            return 70.0 - min(20.0, abs(len(an) - len(bn)) * 0.3)
+        ta = {t for t in an.split() if len(t) > 1}
+        tb = {t for t in bn.split() if len(t) > 1}
+        if not ta or not tb:
+            return 0.0
+        return 50.0 * (len(ta & tb) / max(1, len(ta | tb)))
+
+    def resolve_sd_item(
+        self,
+        web: str = "",
+        src_hint: str = "",
+        title: str = "",
+        lang: str = "",
+    ) -> Optional[MangaEntry]:
+        """Risolve un manga salvato su SD alla sorgente originale e ne carica tutti i volumi."""
+        self._maybe_reload_config()
+        raw_web = (web or "").strip()
+        req_lang = (lang or "").strip().lower()
+        if req_lang not in ("it", "en", "fr"):
+            req_lang = ""
+
+        # Estrae il nome sorgente da eventuale <Notes> ComicInfo ("Prepared by MangaDS Store (Sorgente)")
+        raw_hint = (src_hint or "").strip()
+        m_notes = re.search(r"Prepared by MangaDS Store\s*\(([^)]+)\)", raw_hint, re.I)
+        if m_notes:
+            raw_hint = m_notes.group(1).strip()
+
+        clean_title = (title or "").strip()
+        clean_title = re.sub(
+            r"\s*[-:]\s*(?:vol(?:ume)?\.?\s*\d+|cap(?:itol[oi])?\.?\s*[\d.-]+|volume unico|capitolo\s*\d+).*$",
+            "",
+            clean_title,
+            flags=re.I,
+        ).strip() or clean_title
+
+        def register_entry(e: Optional[MangaEntry]) -> Optional[MangaEntry]:
+            if not e:
+                return None
+            if not e.volumes:
+                if e.source == "MangaDex" and e.remote_id:
+                    self._md_load_chapters(e)
+                elif e.source in ("MangaWorld", "MangaWorldAdult") and e.remote_url:
+                    self._mw_load_chapters(e)
+                elif e.source == "nHentai" and e.remote_id:
+                    self._nh_load_gallery(e)
+                elif HAS_MULTI_SOURCES and e.remote_url:
+                    self._ms_load_chapters(e)
+            if not e.volumes:
+                return None
+            with self.lock:
+                self.items[e.id] = e
+                for v in e.volumes:
+                    self.volumes[v.id] = v
+            return e
+
+        # 1) Risoluzione diretta tramite URL salvato in <Web>
+        if raw_web:
+            m_md = _UUID_SEARCH_RE.search(raw_web) if "mangadex" in raw_web.lower() else None
+            if m_md:
+                entry = register_entry(self._md_fetch_manga(m_md.group(1).lower(), prefer_lang=req_lang))
+                if entry:
+                    return entry
+            entry = register_entry(self._fetch_url_entry(raw_web))
+            if entry:
+                return entry
+
+        # 2) Fallback per sorgente indicata in <Notes> + titolo
+        if not clean_title:
+            return None
+
+        src_key = re.sub(r"[^a-z0-9]+", "", raw_hint.lower())
+        best_entry: Optional[MangaEntry] = None
+
+        def pick_best(cands: List[MangaEntry], min_score: float = 20.0) -> Optional[MangaEntry]:
+            best_sc = 0.0
+            best_it: Optional[MangaEntry] = None
+            for it in cands:
+                sc = self._match_title_score(clean_title, it.title)
+                if sc > best_sc:
+                    best_sc = sc
+                    best_it = it
+            return best_it if best_sc >= min_score else (cands[0] if (min_score <= 0 and cands) else None)
+
+        if src_key == "mangadex":
+            for lg in ([req_lang, "all"] if req_lang else ["it", "all"]):
+                cands, _ = self.search_mangadex(clean_title, page=1, lang_override=lg)
+                best_entry = pick_best(cands, 25.0)
+                if best_entry:
+                    break
+        elif src_key in ("mangaworld", "mangaworldadult"):
+            cands, _ = self.search_mangaworld(clean_title, page=1)
+            best_entry = pick_best(cands, 25.0)
+        elif HAS_MULTI_SOURCES and multi_sources is not None and self.session:
+            site_map = {s.lower(): s for s in multi_sources.ALL_LOCALIZED_SOURCES}
+            if src_key in site_map:
+                site_name = site_map[src_key]
+                raw_items, _ = multi_sources.search_single_source(
+                    self.session,
+                    site_name,
+                    clean_title,
+                    page=1,
+                    lang=("fr" if req_lang == "fr" else "en"),
+                )
+                cands = self._cache_remote_entries(raw_items)
+                best_entry = pick_best(cands, 25.0)
+
+        if best_entry:
+            resolved = register_entry(best_entry)
+            if resolved:
+                return resolved
+
+        # 3) Ultimo fallback: ricerca generale sui server attivi per titolo (es. CBZ senza <Notes>/<Web>)
+        if src_key in ("", "locale", "sd"):
+            cands, _ = self.catalog("all", clean_title, page=1, lang=req_lang or "it")
+            best_entry = pick_best(cands, 45.0)
+            if best_entry:
+                return register_entry(best_entry)
+
+        return None
 
     def get_item(self, eid: str) -> Optional[MangaEntry]:
         with self.lock:

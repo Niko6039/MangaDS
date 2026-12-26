@@ -436,6 +436,10 @@ inline constexpr const char* const kStoreExitCancel = I18N_TR("Esci e annulla", 
 inline constexpr const char* const kStoreStay = I18N_TR("Resta nello Store", "Stay in Store", "Rester");
 inline constexpr const char* const kStoreExistsOnSdNote = I18N_TR("File già presente sulla SD.", "File already exists on SD.", "Fichier déjà présent sur la SD.");
 inline constexpr const char* const kStoreRedownload = I18N_TR("Riscarica e sovrascrivi", "Redownload and overwrite", "Retélécharger et écraser");
+inline constexpr const char* const kStoreReadLocal = I18N_TR("Leggi (su SD)", "Read (on SD)", "Lire (sur SD)");
+inline constexpr const char* const kStoreSdChecking = I18N_TR("Controllo sorgente...", "Checking source...", "Vérif. source...");
+inline constexpr const char* const kStoreSdCheckNotFound = I18N_TR("Sorgente o altri volumi non trovati sul server.", "Source or other volumes not found on server.", "Source ou autres tomes introuvables.");
+inline constexpr const char* const kStoreSdCheckOfflineNoSrc = I18N_TR("PC Store offline. Connettiti al PC per controllare altri volumi.", "PC Store offline. Connect to PC to check other volumes.", "PC Store hors ligne. Connectez-vous au PC pour vérifier.");
 inline constexpr const char* const kStoreConnectedPcPrefix = I18N_TR("Connesso al PC: ", "Connected to PC: ", "Connecté au PC : ");
 inline constexpr const char* const kStorePcOfflineDirect = I18N_TR("PC offline \xc2\xb7 Uso Diretto 3DS", "PC offline \xc2\xb7 Using Direct 3DS", "PC hors ligne \xc2\xb7 Mode Direct 3DS");
 inline constexpr const char* const kStorePcOffline = I18N_TR("PC offline", "PC offline", "PC hors ligne");
@@ -562,6 +566,85 @@ inline std::string storeLoadingPageRow(int nextPage) {
 inline std::string storeLoadMoreRow(int nextPage) {
     return std::string(I18N_TR("Carica altri manga (Pag. ", "Load more manga (Page ", "Charger plus (Page ")) +
            std::to_string(nextPage) + ") \xc2\xbb";
+}
+
+inline std::string storeSdCheckOfflineNote(const std::string& src) {
+    if (src.empty()) return kStoreSdCheckOfflineNoSrc;
+#if defined(MANGADS_LANG_FR)
+    return "Source : " + src + " \xc2\xb7 Connectez-vous au PC pour vérifier les autres tomes.";
+#elif defined(MANGADS_LANG_EN)
+    return "Source: " + src + " \xc2\xb7 Connect to PC to check missing volumes.";
+#else
+    return "Fonte: " + src + " \xc2\xb7 Connettiti al PC per controllare altri volumi.";
+#endif
+}
+
+inline std::string storeSdCheckResultAllHave(const std::string& src, const std::string& lang, int total) {
+    std::string hdr = src + (lang.empty() ? "" : " (" + lang + ")");
+#if defined(MANGADS_LANG_FR)
+    return "Source : " + hdr + " \xc2\xb7 Vous avez déjà les " + std::to_string(total) + " tomes !";
+#elif defined(MANGADS_LANG_EN)
+    return "Source: " + hdr + " \xc2\xb7 You already have all " + std::to_string(total) + " volumes!";
+#else
+    return "Fonte: " + hdr + " \xc2\xb7 Hai già tutti i " + std::to_string(total) + " volumi!";
+#endif
+}
+
+inline std::string storeSdCheckResultMissing(const std::string& src, const std::string& lang,
+                                             int missing, int total, const std::string& preview) {
+    std::string hdr = src + (lang.empty() ? "" : " (" + lang + ")");
+    std::string tail = preview.empty() ? "." : (": " + preview);
+#if defined(MANGADS_LANG_FR)
+    return "Source : " + hdr + " \xc2\xb7 Il manque " + std::to_string(missing) + "/" + std::to_string(total) + tail;
+#elif defined(MANGADS_LANG_EN)
+    return "Source: " + hdr + " \xc2\xb7 Missing " + std::to_string(missing) + " of " + std::to_string(total) + tail;
+#else
+    return "Fonte: " + hdr + " \xc2\xb7 Ti mancano " + std::to_string(missing) + " su " + std::to_string(total) + tail;
+#endif
+}
+
+inline std::string storeSdReadVol(const std::string& label) {
+    return std::string(I18N_TR("Leggi: ", "Read: ", "Lire : ")) + label;
+}
+
+inline std::string storeSdShowMissing(int n) {
+#if defined(MANGADS_LANG_FR)
+    return "Voir tomes manquants (" + std::to_string(n) + ")";
+#elif defined(MANGADS_LANG_EN)
+    return "Show missing volumes (" + std::to_string(n) + ")";
+#else
+    return "Vedi volumi mancanti (" + std::to_string(n) + ")";
+#endif
+}
+
+inline std::string storeSdShowAllVols(int n) {
+#if defined(MANGADS_LANG_FR)
+    return "Voir tous les tomes (" + std::to_string(n) + ")";
+#elif defined(MANGADS_LANG_EN)
+    return "Show all volumes (" + std::to_string(n) + ")";
+#else
+    return "Vedi tutti i volumi (" + std::to_string(n) + ")";
+#endif
+}
+
+inline std::string storeSdDownloadAllMissing(int n) {
+#if defined(MANGADS_LANG_FR)
+    return "Tout télécharger (" + std::to_string(n) + ")";
+#elif defined(MANGADS_LANG_EN)
+    return "Download all missing (" + std::to_string(n) + ")";
+#else
+    return "Scarica tutti i mancanti (" + std::to_string(n) + ")";
+#endif
+}
+
+inline std::string storeSdMissingStatus(int n, const std::string& src) {
+#if defined(MANGADS_LANG_FR)
+    return std::to_string(n) + " manquants \xc2\xb7 " + src;
+#elif defined(MANGADS_LANG_EN)
+    return std::to_string(n) + " missing \xc2\xb7 " + src;
+#else
+    return std::to_string(n) + " mancanti \xc2\xb7 " + src;
+#endif
 }
 
 // ---- Core: Pages & CBZ (pages.cpp, core/cbz.cpp)

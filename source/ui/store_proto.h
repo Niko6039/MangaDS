@@ -43,7 +43,7 @@ struct CoverImg {
     std::vector<uint16_t> pixels;  // kCoverW * kCoverH RGB565
 };
 
-enum class JobKind { None, Connect, Catalog, Item, Cover, Download };
+enum class JobKind { None, Connect, Catalog, Item, ResolveSd, Cover, Download };
 
 enum class NhMode { Auto = 0, PcOnly = 1, DirectOnly = 2 };
 
@@ -72,6 +72,9 @@ struct JobReq {
     StoreFilters filters;
     std::string itemId;
     std::string coverId;
+    std::string sdWeb;
+    std::string sdSrcHint;
+    std::string sdLang;
     StoreVol vol;
     bool forceDiscover = false;
     std::string manualHost;

@@ -34,6 +34,177 @@ const int kFootY = 210;
 const size_t kMaxCoverCache = 20;
 const Color kInk = {18, 32, 42};
 
+std::string toLowerAscii(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) out += (char)tolower(c);
+    return out;
+}
+
+std::string stripVolDecor(const std::string& s) {
+    std::string t = s;
+    // Strip leading "[IT] ", "[EN] ", "[FR] "
+    if (t.size() >= 5 && t[0] == '[') {
+        size_t cl = t.find(']');
+        if (cl != std::string::npos && cl <= 6) {
+            t = t.substr(cl + 1);
+            while (!t.empty() && t.front() == ' ') t.erase(t.begin());
+        }
+    }
+    // Strip trailing " (N cap.)"
+    size_t paren = t.rfind(" (");
+    if (paren != std::string::npos && t.find("cap.)", paren) != std::string::npos) {
+        t = t.substr(0, paren);
+    }
+    std::string norm;
+    for (unsigned char c : t) {
+        char lc = (char)tolower(c);
+        if (lc == ' ' && (norm.empty() || norm.back() == ' ')) continue;
+        norm += lc;
+    }
+    while (!norm.empty() && norm.back() == ' ') norm.pop_back();
+    return norm;
+}
+
+std::string extractVolNumber(const std::string& s) {
+    std::string low = toLowerAscii(stripVolDecor(s));
+    size_t pos = low.find("volume ");
+    size_t skip = 7;
+    if (pos == std::string::npos) {
+        pos = low.find("vol.");
+        skip = 4;
+    }
+    if (pos == std::string::npos) return "";
+    size_t i = pos + skip;
+    while (i < low.size() && (low[i] == ' ' || low[i] == '.')) i++;
+    std::string num;
+    while (i < low.size() && (isdigit((unsigned char)low[i]) || low[i] == '.')) num += low[i++];
+    while (num.size() > 1 && num.front() == '0' && num[1] != '.') num.erase(num.begin());
+    return num;
+}
+
+struct LocalCbzMeta {
+    std::string path;
+    std::string lowerBase;
+    uint64_t key = 0;
+    std::string xmlTitle;
+    std::string xmlVol;
+    std::string xmlSeries;
+    std::string xmlWeb;
+    std::string xmlNotes;
+    std::string xmlLang;
+};
+
+LocalCbzMeta readCbzMeta(const std::string& path, uint64_t key = 0) {
+    LocalCbzMeta m;
+    m.path = path;
+    m.lowerBase = toLowerAscii(baseName(path));
+    m.key = key;
+    Cbz book;
+    std::string err;
+    std::vector<uint8_t> infoRaw;
+    if (book.open(path, err) && book.readInfo(infoRaw) && !infoRaw.empty()) {
+        std::string xml(infoRaw.begin(), infoRaw.end());
+        m.xmlTitle = xmlTag(xml, "Title");
+        m.xmlVol = xmlTag(xml, "Volume");
+        while (m.xmlVol.size() > 1 && m.xmlVol.front() == '0' && m.xmlVol[1] != '.') m.xmlVol.erase(m.xmlVol.begin());
+        m.xmlSeries = xmlTag(xml, "Series");
+        m.xmlWeb = xmlTag(xml, "Web");
+        m.xmlNotes = xmlTag(xml, "Notes");
+        m.xmlLang = toLowerAscii(xmlTag(xml, "LanguageISO"));
+    }
+    return m;
+}
+
+void extractSdSourceMeta(const StoreVol& vol, const StoreItem& detailItem,
+                         const std::vector<StoreVol>& allVols,
+                         std::string& outWeb, std::string& outSrc,
+                         std::string& outSeries, std::string& outLang) {
+    LocalCbzMeta primary = readCbzMeta(vol.sdPath, vol.sdKey);
+    outWeb = primary.xmlWeb;
+    outSrc = primary.xmlNotes;
+    outSeries = primary.xmlSeries;
+    outLang = primary.xmlLang;
+    for (const auto& sv : allVols) {
+        if (!sv.localSd || sv.sdPath.empty() || sv.sdPath == vol.sdPath) continue;
+        if (!outWeb.empty() && !outSrc.empty() && !outSeries.empty()) break;
+        LocalCbzMeta sib = readCbzMeta(sv.sdPath, sv.sdKey);
+        if (outWeb.empty()) outWeb = sib.xmlWeb;
+        if (outSrc.empty()) outSrc = sib.xmlNotes;
+        if (outSeries.empty()) outSeries = sib.xmlSeries;
+        if (outLang.empty()) outLang = sib.xmlLang;
+    }
+    if (outSeries.empty()) outSeries = detailItem.title;
+    if (outSeries.empty()) outSeries = vol.label;
+    if (outLang == "sd") outLang.clear();
+}
+
+void matchSdVolumes(std::vector<StoreVol>& remoteVols, const StoreItem& remoteItem,
+                    const std::string& sdOriginPath) {
+    std::vector<std::string> dirs;
+    std::vector<LocalCbzMeta> locals;
+    auto scanDir = [&](const std::string& d) {
+        if (d.empty()) return;
+        for (const auto& d0 : dirs) if (d0 == d) return;
+        dirs.push_back(d);
+        for (const auto& e : listFolder(d)) {
+            if (!e.folder) locals.push_back(readCbzMeta(e.path, e.key));
+        }
+    };
+    if (!sdOriginPath.empty()) {
+        std::string lowP = toLowerAscii(sdOriginPath);
+        if (lowP.size() >= 4 && lowP.compare(lowP.size() - 4, 4, ".cbz") == 0) {
+            locals.push_back(readCbzMeta(sdOriginPath, bookKey(sdOriginPath, fileSize(sdOriginPath))));
+            scanDir(parentOf(sdOriginPath));
+        } else {
+            scanDir(sdOriginPath);
+        }
+    }
+    std::string remoteDir = std::string(plat::kMangaDir) + "/" + cleanName(remoteItem.title);
+    scanDir(remoteDir);
+
+    for (auto& rv : remoteVols) {
+        std::string cleanFn = toLowerAscii(cleanName(rv.filename));
+        std::string normLbl = stripVolDecor(rv.label);
+        std::string rVolNum = extractVolNumber(rv.label);
+        for (const auto& loc : locals) {
+            bool hit = false;
+            if (!cleanFn.empty() && loc.lowerBase == cleanFn) hit = true;
+            else if (!loc.xmlTitle.empty() && stripVolDecor(loc.xmlTitle) == normLbl) hit = true;
+            else if (!rVolNum.empty() && !loc.xmlVol.empty() && loc.xmlVol == rVolNum) hit = true;
+            if (hit) {
+                rv.existsOnSd = true;
+                rv.sdPath = loc.path;
+                rv.sdKey = loc.key;
+                break;
+            }
+        }
+    }
+}
+
+std::string compactMissingPreview(const std::vector<StoreVol>& missing) {
+    std::string out;
+    size_t lim = std::min<size_t>(missing.size(), 3);
+    for (size_t i = 0; i < lim; i++) {
+        std::string t = missing[i].label;
+        if (t.size() >= 5 && t[0] == '[') {
+            size_t cl = t.find(']');
+            if (cl != std::string::npos && cl <= 6) {
+                t = t.substr(cl + 1);
+                while (!t.empty() && t.front() == ' ') t.erase(t.begin());
+            }
+        }
+        size_t paren = t.rfind(" (");
+        if (paren != std::string::npos && t.find("cap.)", paren) != std::string::npos) {
+            t = t.substr(0, paren);
+        }
+        if (!out.empty()) out += ", ";
+        out += t;
+    }
+    if (missing.size() > 3) out += "...";
+    return out;
+}
+
 class Store : public Screen {
 public:
     Store(App& app, bool nhentaiOnly);
@@ -62,7 +233,9 @@ private:
     void startConnect(bool forceDiscover, const std::string& host = "", int port = kDefaultPort);
     void startCatalog(bool append = false);
     void loadSdCatalog();
-    void openSdItem(const StoreItem& it);
+    void openSdItem(const StoreItem& it, bool keepSavedPos = false);
+    void activateVolume(int idx);
+    void startCheckSdMissing(const StoreVol& vol);
     int listCount() const;
     void maybeLoadMore();
     void startOpenItem();
@@ -106,6 +279,8 @@ private:
     StoreFilters filters_;
     std::vector<StoreItem> items_;
     StoreItem detailItem_;
+    StoreItem sdOriginItem_;
+    bool sdDirty_ = false;
     std::vector<StoreVol> vols_;
     int sel_ = 0, first_ = 0, savedSel_ = 0, savedFirst_ = 0;
     float wipe_ = 1.f;
@@ -160,8 +335,10 @@ private:
     bool resCatHasNext_ = false;
     std::vector<StoreItem> resItems_;
     bool resItemDone_ = false;
+    bool resSdCheckDone_ = false;
     StoreItem resDetail_;
     std::vector<StoreVol> resVols_;
+    StoreVol resSdCheckedVol_;
     bool resCoverDone_ = false;
     std::string resCoverId_;
     CoverImg resCover_;
@@ -611,6 +788,44 @@ void Store::runJob(const JobReq& req) {
         return;
     }
 
+    if (req.kind == JobKind::ResolveSd) {
+        std::string rawPath = std::string("/resolve_sd?web=") + net::urlEncode(req.sdWeb) +
+                              "&src=" + net::urlEncode(req.sdSrcHint) +
+                              "&title=" + net::urlEncode(req.query) +
+                              "&lang=" + net::urlEncode(req.sdLang);
+        std::string path = withPw(rawPath, pw);
+        std::vector<uint8_t> body;
+        std::map<std::string, std::string> hdr;
+        int status = 0;
+        std::string err;
+        bool ok = net::httpGet(h, p, path, body, hdr, status, err, 25000, 1u << 20);
+        StoreItem item;
+        std::vector<StoreVol> vols;
+        if (ok && status == 200 && parseItemDetail(body, item, vols)) {
+            S_LOCK();
+            resSdCheckDone_ = true;
+            resDetail_ = std::move(item);
+            resVols_ = std::move(vols);
+            resSdCheckedVol_ = req.vol;
+            resErr_.clear();
+            S_UNLOCK();
+        } else {
+            bool unauth = (ok && status == 401);
+            if (unauth) err = i18n::kStorePasswordRequired;
+            else if (err.empty()) err = i18n::kStoreSdCheckNotFound;
+            S_LOCK();
+            resSdCheckDone_ = true;
+            resDetail_ = StoreItem();
+            resVols_.clear();
+            resSdCheckedVol_ = req.vol;
+            if (unauth) resUnauthorized_ = true;
+            resErr_ = err;
+            S_UNLOCK();
+        }
+        hasResult_ = true;
+        return;
+    }
+
     if (req.kind == JobKind::Cover) {
         std::vector<uint8_t> body;
         std::map<std::string, std::string> hdr;
@@ -977,33 +1192,100 @@ void Store::loadSdCatalog() {
     syncCoverCache();
 }
 
-void Store::openSdItem(const StoreItem& it) {
-    if (!it.sdFolder) {
-        app.worker.clearQueue();
-        app.push(makeReader(app, it.sdPath, it.sdKey));
-        return;
-    }
+void Store::openSdItem(const StoreItem& it, bool keepSavedPos) {
+    if (it.source == "SD") sdOriginItem_ = it;
     detailItem_ = it;
     vols_.clear();
-    for (const auto& entry : listFolder(it.sdPath)) {
-        if (entry.folder) continue;
+    if (!it.sdFolder) {
         StoreVol v;
-        v.id = "sdv:" + entry.path;
-        v.label = entry.name;
-        v.folder = it.title;
-        v.filename = baseName(entry.path);
-        v.size = entry.size;
+        v.id = "sdv:" + it.sdPath;
+        v.label = it.title;
+        v.folder = "";
+        v.filename = baseName(it.sdPath);
+        v.size = fileSize(it.sdPath);
         v.existsOnSd = true;
         v.localSd = true;
-        v.sdKey = entry.key;
-        v.sdPath = entry.path;
+        v.sdKey = it.sdKey;
+        v.sdPath = it.sdPath;
         vols_.push_back(std::move(v));
+    } else {
+        for (const auto& entry : listFolder(it.sdPath)) {
+            if (entry.folder) continue;
+            StoreVol v;
+            v.id = "sdv:" + entry.path;
+            v.label = entry.name;
+            v.folder = it.title;
+            v.filename = baseName(entry.path);
+            v.size = entry.size;
+            v.existsOnSd = true;
+            v.localSd = true;
+            v.sdKey = entry.key;
+            v.sdPath = entry.path;
+            vols_.push_back(std::move(v));
+        }
     }
-    savedSel_ = sel_;
-    savedFirst_ = first_;
+    if (!keepSavedPos) {
+        savedSel_ = sel_;
+        savedFirst_ = first_;
+    }
     sel_ = first_ = 0;
     inDetail_ = true;
     statusText_ = countText((int)vols_.size(), i18n::kVolumeOne, i18n::kVolumeMany);
+    syncCoverCache();
+}
+
+void Store::startCheckSdMissing(const StoreVol& vol) {
+    std::string web, srcHint, series, lang;
+    extractSdSourceMeta(vol, detailItem_, vols_, web, srcHint, series, lang);
+    if (!connected_) {
+        std::string srcName = srcHint;
+        size_t op = srcName.find("Prepared by MangaDS Store (");
+        if (op != std::string::npos) {
+            size_t a = op + 27;
+            size_t cl = srcName.find(')', a);
+            if (cl != std::string::npos) srcName = srcName.substr(a, cl - a);
+        }
+        app.push(new Sheet(app, vol.label, i18n::storeSdCheckOfflineNote(srcName),
+                           {{i18n::storeSdReadVol(vol.label), [this, vol] {
+                                 app.worker.clearQueue();
+                                 app.push(makeReader(app, vol.sdPath, vol.sdKey));
+                             }, nullptr},
+                            {i18n::kStoreDetectPcWifi, [this] { startConnect(true); }, nullptr},
+                            {i18n::kCancel, nullptr, nullptr}}));
+        return;
+    }
+    statusText_ = i18n::kStoreSdChecking;
+    JobReq r;
+    r.kind = JobKind::ResolveSd;
+    r.sdWeb = web;
+    r.sdSrcHint = srcHint;
+    r.query = series;
+    r.sdLang = lang;
+    r.vol = vol;
+    enqueue(r);
+}
+
+void Store::activateVolume(int idx) {
+    if (idx < 0 || idx >= (int)vols_.size()) return;
+    StoreVol v = vols_[idx];
+    if (v.localSd) {
+        startCheckSdMissing(v);
+        return;
+    }
+    if (v.existsOnSd) {
+        std::vector<Sheet::Row> rows;
+        if (!v.sdPath.empty()) {
+            rows.push_back({i18n::kStoreReadLocal, [this, v] {
+                app.worker.clearQueue();
+                app.push(makeReader(app, v.sdPath, v.sdKey));
+            }, nullptr});
+        }
+        rows.push_back({i18n::kStoreRedownload, [this, v] { startDownload(v); }, nullptr});
+        rows.push_back({i18n::kCancel, nullptr, nullptr});
+        app.push(new Sheet(app, v.label, i18n::kStoreExistsOnSdNote, std::move(rows)));
+        return;
+    }
+    startDownload(v);
 }
 
 std::string Store::currentSrcId() const {
@@ -1658,9 +1940,24 @@ void Store::openServerMenu() {
 void Store::back() {
     if (inDetail_) {
         app.sound.play(Sfx::Back);
+        if (!sdOriginItem_.id.empty() && detailItem_.id != sdOriginItem_.id) {
+            openSdItem(sdOriginItem_, true);
+            return;
+        }
+        sdOriginItem_ = StoreItem();
         inDetail_ = false;
-        sel_ = savedSel_;
-        first_ = savedFirst_;
+        if (sdDirty_ && !nhentaiOnly_ && currentSrcId() == "sd") {
+            sdDirty_ = false;
+            int oldS = savedSel_, oldF = savedFirst_;
+            loadSdCatalog();
+            if (!items_.empty()) {
+                sel_ = std::max(0, std::min(oldS, (int)items_.size() - 1));
+                first_ = std::max(0, std::min(oldF, std::max(0, (int)items_.size() - kRows)));
+            }
+        } else {
+            sel_ = savedSel_;
+            first_ = savedFirst_;
+        }
         syncCoverCache();
         return;
     }
@@ -1767,17 +2064,7 @@ int Store::touch(const Input& in) {
             if (idx == sel_) {
                 app.sound.play(Sfx::Open);
                 if (inDetail_) {
-                    StoreVol v = vols_[sel_];
-                    if (v.localSd) {
-                        app.worker.clearQueue();
-                        app.push(makeReader(app, v.sdPath, v.sdKey));
-                    } else if (v.existsOnSd) {
-                        app.push(new Sheet(app, v.label, i18n::kStoreExistsOnSdNote,
-                                           {{i18n::kStoreRedownload, [this, v] { startDownload(v); }, nullptr},
-                                            {i18n::kCancel, nullptr, nullptr}}));
-                    } else {
-                        startDownload(v);
-                    }
+                    activateVolume(sel_);
                 } else {
                     startOpenItem();
                 }
@@ -1797,13 +2084,14 @@ int Store::update(const Input& in) {
 
     // Drain async results from the network thread.
     if (hasResult_.exchange(false)) {
-        bool cDone, cOk, cNeedsAuth, catDone, catAppend, catHasNext, itDone, covDone, dlDone, dlOk, tBad, unauth;
+        bool cDone, cOk, cNeedsAuth, catDone, catAppend, catHasNext, itDone, sdCheckDone, covDone, dlDone, dlOk, tBad, unauth;
         std::string h, err, st, toast, covId, dlVid;
         int p = kDefaultPort, catPage = 1;
         std::vector<StoreSourceTab> newSources;
         std::vector<StoreItem> newItems;
         StoreItem newDetail;
         std::vector<StoreVol> newVols;
+        StoreVol checkedVol;
         CoverImg newCov;
 
         S_LOCK();
@@ -1816,7 +2104,9 @@ int Store::update(const Input& in) {
         catAppend = resCatAppend_; catPage = resCatPage_; catHasNext = resCatHasNext_;
         if (catDone) newItems.swap(resItems_);
         itDone = resItemDone_; resItemDone_ = false;
-        if (itDone) { newDetail = std::move(resDetail_); newVols.swap(resVols_); }
+        sdCheckDone = resSdCheckDone_; resSdCheckDone_ = false;
+        if (itDone || sdCheckDone) { newDetail = std::move(resDetail_); newVols.swap(resVols_); }
+        if (sdCheckDone) checkedVol = std::move(resSdCheckedVol_);
         covDone = resCoverDone_; resCoverDone_ = false;
         if (covDone) { covId = resCoverId_; newCov = std::move(resCover_); }
         dlDone = resDlDone_; resDlDone_ = false; dlOk = resDlOk_; dlVid = resDlVolId_;
@@ -1918,6 +2208,7 @@ int Store::update(const Input& in) {
             dirty |= kBoth;
         }
         if (itDone) {
+            sdOriginItem_ = StoreItem();
             if (!newDetail.id.empty()) {
                 detailItem_ = std::move(newDetail);
                 vols_ = std::move(newVols);
@@ -1926,6 +2217,64 @@ int Store::update(const Input& in) {
                 if (detailItem_.hasCover && !covers_.count(detailItem_.id)) requestCover(detailItem_);
             } else {
                 statusText_ = i18n::kStoreLoadError;
+            }
+            dirty |= kBoth;
+        }
+        if (sdCheckDone) {
+            if (!newDetail.id.empty()) {
+                std::string sdPathHint = sdOriginItem_.sdFolder ? sdOriginItem_.sdPath : checkedVol.sdPath;
+                matchSdVolumes(newVols, newDetail, sdPathHint);
+                std::vector<StoreVol> missingVols;
+                for (const auto& rv : newVols) {
+                    if (!rv.existsOnSd) missingVols.push_back(rv);
+                }
+                int totalCnt = (int)newVols.size();
+                int missCnt = (int)missingVols.size();
+                int haveCnt = totalCnt - missCnt;
+                statusText_ = missCnt > 0 ? i18n::storeSdMissingStatus(missCnt, newDetail.source)
+                                          : countText((int)vols_.size(), i18n::kVolumeOne, i18n::kVolumeMany);
+                std::string note = missCnt == 0
+                                       ? i18n::storeSdCheckResultAllHave(newDetail.source, newDetail.lang, totalCnt)
+                                       : i18n::storeSdCheckResultMissing(newDetail.source, newDetail.lang, missCnt, totalCnt,
+                                                                         compactMissingPreview(missingVols));
+                std::vector<Sheet::Row> rows;
+                if (missCnt > 0) {
+                    rows.push_back({i18n::storeSdShowMissing(missCnt), [this, newDetail, missingVols] {
+                                        detailItem_ = newDetail;
+                                        vols_ = missingVols;
+                                        inDetail_ = true;
+                                        sel_ = first_ = 0;
+                                        statusText_ = i18n::storeSdMissingStatus((int)vols_.size(), detailItem_.source);
+                                        syncCoverCache();
+                                    }, nullptr});
+                    if (haveCnt > 0) {
+                        rows.push_back({i18n::storeSdShowAllVols(totalCnt), [this, newDetail, newVols] {
+                                            detailItem_ = newDetail;
+                                            vols_ = newVols;
+                                            inDetail_ = true;
+                                            sel_ = first_ = 0;
+                                            statusText_ = countText((int)vols_.size(), i18n::kVolumeOne, i18n::kVolumeMany);
+                                            syncCoverCache();
+                                        }, nullptr});
+                    }
+                    rows.push_back({i18n::storeSdDownloadAllMissing(missCnt), [this, missingVols] {
+                                        for (const auto& mv : missingVols) startDownload(mv);
+                                    }, nullptr});
+                }
+                rows.push_back({i18n::storeSdReadVol(checkedVol.label), [this, checkedVol] {
+                                    app.worker.clearQueue();
+                                    app.push(makeReader(app, checkedVol.sdPath, checkedVol.sdKey));
+                                }, nullptr});
+                rows.push_back({i18n::kCancel, nullptr, nullptr});
+                app.push(new Sheet(app, newDetail.source + " \xc2\xb7 " + newDetail.title, note, std::move(rows)));
+            } else {
+                statusText_ = countText((int)vols_.size(), i18n::kVolumeOne, i18n::kVolumeMany);
+                app.push(new Sheet(app, checkedVol.label, err.empty() ? std::string(i18n::kStoreSdCheckNotFound) : err,
+                                   {{i18n::storeSdReadVol(checkedVol.label), [this, checkedVol] {
+                                         app.worker.clearQueue();
+                                         app.push(makeReader(app, checkedVol.sdPath, checkedVol.sdKey));
+                                     }, nullptr},
+                                    {i18n::kCancel, nullptr, nullptr}}));
             }
             dirty |= kBoth;
         }
@@ -1952,8 +2301,13 @@ int Store::update(const Input& in) {
         }
         if (dlDone) {
             if (dlOk) {
-                if (!nhentaiOnly_ && currentSrcId() == "sd" && !inDetail_) loadSdCatalog();
-                else refreshSdFlags();
+                sdDirty_ = true;
+                if (!nhentaiOnly_ && currentSrcId() == "sd" && !inDetail_) {
+                    sdDirty_ = false;
+                    loadSdCatalog();
+                } else {
+                    refreshSdFlags();
+                }
             }
             dirty |= kBoth;
         }
@@ -2005,17 +2359,7 @@ int Store::update(const Input& in) {
         if (!inDetail_ && sel_ == (int)items_.size()) {
             startCatalog(true);
         } else if (inDetail_) {
-            StoreVol v = vols_[sel_];
-            if (v.localSd) {
-                app.worker.clearQueue();
-                app.push(makeReader(app, v.sdPath, v.sdKey));
-            } else if (v.existsOnSd) {
-                app.push(new Sheet(app, v.label, i18n::kStoreExistsOnSdNote,
-                                   {{i18n::kStoreRedownload, [this, v] { startDownload(v); }, nullptr},
-                                    {i18n::kCancel, nullptr, nullptr}}));
-            } else {
-                startDownload(v);
-            }
+            activateVolume(sel_);
         } else {
             startOpenItem();
         }
