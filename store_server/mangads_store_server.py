@@ -31,6 +31,7 @@ from store_common import (
     DEFAULT_ENABLED_SITES,
     HAS_MULTI_SOURCES,
     PINNED_PATH,
+    PW_TXT_CANDIDATES,
     MangaEntry,
     PrepareJob,
     VolumeEntry,
@@ -185,6 +186,7 @@ class StoreBackend:
         self.cloud_mode = is_cloud_mode()
         self.prep_sem = threading.Semaphore(1 if self.cloud_mode else 2)  # in cloud mantiene RAM entro 512 MB
         self._config_mtime: int = CONFIG_PATH.stat().st_mtime_ns if CONFIG_PATH.is_file() else 0
+        self._pw_txt_sig: Tuple[Tuple[str, int], ...] = self._pw_txt_signature()
 
         self.rescan_local()
 
@@ -248,14 +250,28 @@ class StoreBackend:
             return False
         return hmac.compare_digest(expected.encode("utf-8"), str(candidate).encode("utf-8"))
 
+    def _pw_txt_signature(self) -> Tuple[Tuple[str, int], ...]:
+        if is_cloud_mode():
+            return ()
+        sig: List[Tuple[str, int]] = []
+        for p in PW_TXT_CANDIDATES:
+            try:
+                if p.is_file():
+                    sig.append((str(p), p.stat().st_mtime_ns))
+            except OSError:
+                pass
+        return tuple(sig)
+
     def _maybe_reload_config(self) -> None:
-        if not CONFIG_PATH.is_file():
-            return
-        try:
-            st = CONFIG_PATH.stat().st_mtime_ns
-        except OSError:
-            return
-        if st != self._config_mtime:
+        cfg_st = 0
+        if CONFIG_PATH.is_file():
+            try:
+                cfg_st = CONFIG_PATH.stat().st_mtime_ns
+            except OSError:
+                cfg_st = self._config_mtime
+        pw_sig = self._pw_txt_signature()
+        if cfg_st != self._config_mtime or pw_sig != self._pw_txt_sig:
+            self._pw_txt_sig = pw_sig
             self._reload_runtime_config()
 
     def _reload_runtime_config(self) -> None:
@@ -283,9 +299,9 @@ class StoreBackend:
                     need_mw = self.cfg.get("enable_mangaworld", True) or self.cfg.get("enable_mangaworldadult", True)
                     if need_mw and self.mw_scraper is None and HAS_MANGAWORLD:
                         self.mw_scraper = MangaWorldScraper(timeout=25)
-                    apply_runtime_env_overrides(self.cfg)
             except Exception:
                 pass
+        apply_runtime_env_overrides(self.cfg)
         self.pinned_urls = self._load_pinned()
 
     def _enabled_localized_sites(self) -> set:

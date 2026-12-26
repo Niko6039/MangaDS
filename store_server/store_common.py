@@ -22,6 +22,7 @@ except Exception:
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "store_config.json"
 PINNED_PATH = BASE_DIR / "pinned_urls.json"
+PW_TXT_CANDIDATES: Tuple[Path, ...] = (BASE_DIR.parent / "pw.txt", BASE_DIR / "pw.txt")
 
 DEFAULT_ENABLED_SITES: Dict[str, bool] = {
     "DynastyScans": True,
@@ -135,11 +136,67 @@ def is_cloud_mode() -> bool:
     )
 
 
+def _is_six_digits(val: str) -> bool:
+    return len(val) == 6 and val.isdigit()
+
+
+def parse_pw_txt_content(text: str) -> Dict[str, str]:
+    """Analizza pw.txt (una riga semplice oppure pw=/pin=/url=)."""
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    out: Dict[str, str] = {}
+    key_rx = re.compile(r"^(pw|password|store_password|pin|extra_pin|url|server)\s*[=:]\s*(.+)$", re.I)
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        m = key_rx.match(line)
+        if m:
+            k = m.group(1).lower()
+            v = m.group(2).strip()
+            if not v:
+                continue
+            if k in ("pw", "password", "store_password"):
+                out["password"] = v
+            elif k in ("pin", "extra_pin") and _is_six_digits(v):
+                out["extra_pin"] = v
+            elif k in ("url", "server") and "://" in v:
+                out["url"] = v
+            continue
+        low = line.lower()
+        if low.startswith(("http://", "https://")):
+            out.setdefault("url", line)
+        elif "password" not in out:
+            out["password"] = line
+        elif _is_six_digits(line) and "extra_pin" not in out:
+            out["extra_pin"] = line
+    return out
+
+
+def read_pw_txt(candidates: Optional[Tuple[Path, ...]] = None) -> Dict[str, str]:
+    """Restituisce eventuali password/PIN/URL da pw.txt se presente e non vuoto."""
+    for cand in (candidates or PW_TXT_CANDIDATES):
+        try:
+            if not cand.is_file():
+                continue
+            parsed = parse_pw_txt_content(cand.read_text(encoding="utf-8", errors="replace"))
+            if parsed:
+                parsed["source"] = str(cand)
+                return parsed
+        except OSError:
+            continue
+    return {}
+
+
 def apply_runtime_env_overrides(cfg: Dict[str, Any]) -> Dict[str, Any]:
-    """Applica variabili d'ambiente cloud/Render (PORT, MANGADS_STORE_PASSWORD, ecc.) sopra la config."""
+    """Applica pw.txt locale e variabili d'ambiente cloud/Render (PORT, MANGADS_STORE_PASSWORD, ecc.)."""
     env_port = (os.environ.get("PORT") or "").strip()
     if env_port.isdigit() and 1 <= int(env_port) <= 65535:
         cfg["port"] = int(env_port)
+    if not is_cloud_mode():
+        pw_info = read_pw_txt()
+        if "password" in pw_info:
+            cfg["store_password"] = pw_info["password"]
     if "MANGADS_STORE_PASSWORD" in os.environ:
         cfg["store_password"] = os.environ["MANGADS_STORE_PASSWORD"]
     env_lang = (os.environ.get("MANGADS_STORE_LANG") or "").strip().lower()

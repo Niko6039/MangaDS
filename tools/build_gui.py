@@ -48,6 +48,7 @@ from store_common import (
     DEFAULT_ENABLED_SITES,
     PORTABLE_STORE_CONFIG_DEFAULTS,
     SERVER_CHECKBOX_SPECS,
+    read_pw_txt,
     read_store_config_password,
     read_store_server_flags,
     source_to_server_key,
@@ -172,6 +173,8 @@ class BuildGuiWindow(QMainWindow):
         self._loading_ui = False
         self._refresh_sd_status()
         self._update_build_button_label()
+        if getattr(self, "_pw_txt_note", ""):
+            self.log_box.appendPlainText(self._pw_txt_note)
         self.lang_combo.currentIndexChanged.connect(self._on_lang_changed)
 
     def _build_metadata_card(self) -> QFrame:
@@ -385,12 +388,19 @@ class BuildGuiWindow(QMainWindow):
 
     def _load_store_fields(self) -> None:
         store = self._presets.get("_store", {})
-        self.store_url_edit.setText(str(store.get("url") or ""))
+        pw_info = read_pw_txt()
+        self._pw_txt_note = ""
+        url_val = str(pw_info.get("url") or store.get("url") or "")
+        self.store_url_edit.setText(url_val)
         cfg_pw = read_store_config_password(STORE_CONFIG_PATH)
         meta_pw = str(store.get("password") or "")
-        self.store_pass_edit.setText(cfg_pw if cfg_pw else meta_pw)
-        raw_pin = str(store.get("extra_pin") or "277353").strip()
+        pw_val = pw_info["password"] if "password" in pw_info else (cfg_pw if cfg_pw else meta_pw)
+        self.store_pass_edit.setText(pw_val)
+        raw_pin = str(pw_info.get("extra_pin") or store.get("extra_pin") or "277353").strip()
         self.extra_pin_edit.setText(raw_pin if len(raw_pin) == 6 and raw_pin.isdigit() else "277353")
+        if pw_info:
+            loaded_keys = [k for k in ("password", "extra_pin", "url") if k in pw_info]
+            self._pw_txt_note = f"[PW.TXT] Caricati ({', '.join(loaded_keys)}) da {pw_info['source']}"
         cfg_flags = read_store_server_flags(STORE_CONFIG_PATH)
         meta_servers = store.get("servers") if isinstance(store.get("servers"), dict) else {}
         self._loading_ui = True

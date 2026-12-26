@@ -8,6 +8,35 @@ param(
 $root = Split-Path $PSScriptRoot
 $lang = if ($Lang) { $Lang.Trim().ToLowerInvariant() } else { "it" }
 if ($lang -notin @("it", "en", "fr")) { $lang = "it" }
+
+# Fallback automatico da pw.txt (repo root o store_server/) se i parametri CLI sono vuoti
+foreach ($pwFile in @((Join-Path $root "pw.txt"), (Join-Path $root "store_server\pw.txt"))) {
+    if (Test-Path $pwFile) {
+        $rawLines = Get-Content -Path $pwFile -Encoding UTF8 -ErrorAction SilentlyContinue
+        $posPw = $null; $posPin = $null; $posUrl = $null
+        foreach ($rline in $rawLines) {
+            $ln = ([string]$rline).Trim().TrimStart([char]0xFEFF)
+            if (-not $ln -or $ln.StartsWith("#") -or $ln.StartsWith(";")) { continue }
+            if ($ln -match '^(?i)(pw|password|store_password|pin|extra_pin|url|server)\s*[=:]\s*(.+)$') {
+                $k = $Matches[1].ToLowerInvariant()
+                $v = $Matches[2].Trim()
+                if ($k -in @("pw", "password", "store_password") -and $v) { $posPw = $v }
+                elseif ($k -in @("pin", "extra_pin") -and $v -match '^\d{6}$') { $posPin = $v }
+                elseif ($k -in @("url", "server") -and $v -like "*://*") { $posUrl = $v }
+            } elseif ($ln -match '^(?i)https?://') {
+                if (-not $posUrl) { $posUrl = $ln }
+            } elseif ($null -eq $posPw) {
+                $posPw = $ln
+            } elseif ($ln -match '^\d{6}$' -and $null -eq $posPin) {
+                $posPin = $ln
+            }
+        }
+        if (-not $StorePassword -and $posPw) { $StorePassword = $posPw }
+        if (-not $ExtraPin -and $posPin) { $ExtraPin = $posPin }
+        if (-not $StoreUrl -and $posUrl) { $StoreUrl = $posUrl }
+        if ($posPw -or $posPin -or $posUrl) { break }
+    }
+}
 $pwHex = ""
 if ($StorePassword) {
     $bytes = [System.Text.Encoding]::UTF8.GetBytes($StorePassword)

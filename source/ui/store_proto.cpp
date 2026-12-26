@@ -118,6 +118,103 @@ void parseLines(const std::vector<uint8_t>& body, std::vector<std::string>& line
     if (!cur.empty()) lines.push_back(cur);
 }
 
+static bool isSixDigitsStr(const std::string& s) {
+    if (s.size() != 6) return false;
+    for (unsigned char ch : s) {
+        if (ch < '0' || ch > '9') return false;
+    }
+    return true;
+}
+
+static std::string trimWs(const std::string& s) {
+    size_t b = 0;
+    while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) b++;
+    size_t e = s.size();
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) e--;
+    return s.substr(b, e - b);
+}
+
+static std::string lowerAsciiStr(const std::string& s) {
+    std::string out = s;
+    for (char& ch : out) ch = (char)std::tolower((unsigned char)ch);
+    return out;
+}
+
+PwTxtOverride parsePwTxtContent(const std::string& content) {
+    PwTxtOverride ov;
+    std::string raw = content;
+    if (raw.size() >= 3 && (unsigned char)raw[0] == 0xEF && (unsigned char)raw[1] == 0xBB &&
+        (unsigned char)raw[2] == 0xBF) {
+        raw.erase(0, 3);
+    }
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t nl = raw.find('\n', pos);
+        std::string line = trimWs((nl == std::string::npos) ? raw.substr(pos) : raw.substr(pos, nl - pos));
+        pos = (nl == std::string::npos) ? raw.size() : nl + 1;
+        if (line.empty() || line[0] == '#' || line[0] == ';') continue;
+
+        size_t sep = line.find_first_of("=:");
+        bool matchedKey = false;
+        if (sep != std::string::npos) {
+            std::string key = lowerAsciiStr(trimWs(line.substr(0, sep)));
+            std::string val = trimWs(line.substr(sep + 1));
+            if (key == "pw" || key == "password" || key == "store_password") {
+                matchedKey = true;
+                if (!val.empty()) {
+                    ov.hasPassword = true;
+                    ov.password = val;
+                }
+            } else if (key == "pin" || key == "extra_pin") {
+                matchedKey = true;
+                if (isSixDigitsStr(val)) {
+                    ov.hasExtraPin = true;
+                    ov.extraPin = val;
+                }
+            } else if (key == "url" || key == "server") {
+                matchedKey = true;
+                if (val.find("://") != std::string::npos) {
+                    ov.hasUrl = true;
+                    ov.url = val;
+                }
+            }
+        }
+        if (matchedKey) continue;
+
+        std::string low = lowerAsciiStr(line);
+        if (low.rfind("http://", 0) == 0 || low.rfind("https://", 0) == 0) {
+            if (!ov.hasUrl) {
+                ov.hasUrl = true;
+                ov.url = line;
+            }
+        } else if (!ov.hasPassword) {
+            ov.hasPassword = true;
+            ov.password = line;
+        } else if (isSixDigitsStr(line) && !ov.hasExtraPin) {
+            ov.hasExtraPin = true;
+            ov.extraPin = line;
+        }
+    }
+    return ov;
+}
+
+PwTxtOverride loadPwTxtOverride() {
+    const std::string cands[2] = {
+        std::string(plat::kDataDir) + "/pw.txt",
+        "sdmc:/pw.txt",
+    };
+    std::vector<uint8_t> bytes;
+    for (const std::string& p : cands) {
+        bytes.clear();
+        if (readSmallFile(p, bytes, 4096) && !bytes.empty()) {
+            std::string text((const char*)bytes.data(), bytes.size());
+            PwTxtOverride ov = parsePwTxtContent(text);
+            if (ov.hasPassword || ov.hasExtraPin || ov.hasUrl) return ov;
+        }
+    }
+    return PwTxtOverride();
+}
+
 void loadStoreCfg(std::string& host, int& port, NhMode& nhMode, std::string& password) {
     host.clear();
     port = kDefaultPort;
@@ -157,6 +254,17 @@ void loadStoreCfg(std::string& host, int& port, NhMode& nhMode, std::string& pas
         if (!defUrl.empty()) net::parseEndpoint(defUrl, host, port, kDefaultPort);
     }
     if (!hasPwLine && password.empty()) password = defaultStorePassword();
+
+    PwTxtOverride ov = loadPwTxtOverride();
+    if (ov.hasUrl) {
+        std::string parsedH;
+        int parsedP = kDefaultPort;
+        if (net::parseEndpoint(ov.url, parsedH, parsedP, kDefaultPort)) {
+            host = parsedH;
+            port = parsedP;
+        }
+    }
+    if (ov.hasPassword) password = ov.password;
 }
 
 void saveStoreCfg(const std::string& host, int port, NhMode nhMode, const std::string& password) {

@@ -316,19 +316,30 @@ int Home::hitAt(int x, int y) const {
     return -1;
 }
 
+bool checkPwTxtExtraUnlock(const std::string& expectedPin) {
+    store_proto::PwTxtOverride ov = store_proto::loadPwTxtOverride();
+    if (ov.hasExtraPin) return ov.extraPin == expectedPin;
+    if (ov.hasPassword && ov.password == expectedPin) return true;
+    return false;
+}
+
 void Home::setPage(int p) {
     if (p == page_) return;
     if (p == 1 && !extraUnlocked_) {
-        app.sound.play(Sfx::Open);
-        app.push(new PinGate(app, [this] {
+        if (checkPwTxtExtraUnlock(extraPinValue())) {
             extraUnlocked_ = true;
-            oldPage_ = page_;
-            oldSel_ = sel_;
-            page_ = 1;
-            wipe_ = 0.f;
-            app.sound.play(Sfx::Toggle);
-        }));
-        return;
+        } else {
+            app.sound.play(Sfx::Open);
+            app.push(new PinGate(app, [this] {
+                extraUnlocked_ = true;
+                oldPage_ = page_;
+                oldSel_ = sel_;
+                page_ = 1;
+                wipe_ = 0.f;
+                app.sound.play(Sfx::Toggle);
+            }));
+            return;
+        }
     }
     oldPage_ = page_;
     oldSel_ = sel_;

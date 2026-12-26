@@ -87,6 +87,18 @@ const std::vector<std::string>& standardGenres();
 const std::vector<std::string>& popularNhTags();
 std::vector<std::string> parseSuggestLines(const std::vector<uint8_t>& body);
 
+struct PwTxtOverride {
+    bool hasPassword = false;
+    std::string password;
+    bool hasExtraPin = false;
+    std::string extraPin;
+    bool hasUrl = false;
+    std::string url;
+};
+
+PwTxtOverride parsePwTxtContent(const std::string& content);
+PwTxtOverride loadPwTxtOverride();
+
 std::string defaultStorePassword();
 std::string defaultStoreUrl();
 std::string defaultExtraPin();

@@ -14,6 +14,8 @@ store_server/launcher_rs/target/
 store_server/cache/
 store_server/pinned_urls.json
 store_server/store_config.json
+pw.txt
+store_server/pw.txt
 tools/build_meta.json
 MangaDS_Store.lnk
 pw.txt
