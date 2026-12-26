@@ -139,11 +139,18 @@ class BuildGuiWindow(QMainWindow):
         self.title_edit = QLineEdit()
         self.desc_edit = QLineEdit()
         self.author_edit = QLineEdit()
+        self.store_url_edit = QLineEdit()
+        self.store_url_edit.setPlaceholderText("http://127.0.0.1:8787  oppure URL del Manga Store")
+        self.store_pass_edit = QLineEdit()
+        self.store_pass_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.store_pass_edit.setPlaceholderText("Password opzionale dello store")
 
         for lbl, widget in (
             ("Titolo (APP_TITLE):", self.title_edit),
             ("Descrizione (APP_DESCRIPTION):", self.desc_edit),
             ("Autore (APP_AUTHOR):", self.author_edit),
+            ("Link Manga Store:", self.store_url_edit),
+            ("Password Store:", self.store_pass_edit),
         ):
             r = QHBoxLayout()
             l = QLabel(lbl)
@@ -181,7 +188,11 @@ class BuildGuiWindow(QMainWindow):
             self._presets[code]["title"] = self.title_edit.text().strip() or "MangaDS"
             self._presets[code]["description"] = self.desc_edit.text().strip() or "MangaDS"
             self._presets[code]["author"] = self.author_edit.text().strip() or "MangaDS"
-            META_PATH.write_text(json.dumps(self._presets, indent=2, ensure_ascii=False), encoding="utf-8")
+        self._presets["_store"] = {
+            "url": self.store_url_edit.text().strip(),
+            "password": self.store_pass_edit.text(),
+        }
+        META_PATH.write_text(json.dumps(self._presets, indent=2, ensure_ascii=False), encoding="utf-8")
 
     def _on_lang_changed(self) -> None:
         code = self.lang_combo.currentData()
@@ -189,6 +200,9 @@ class BuildGuiWindow(QMainWindow):
         self.title_edit.setText(info["title"])
         self.desc_edit.setText(info["description"])
         self.author_edit.setText(info["author"])
+        store = self._presets.get("_store", {})
+        self.store_url_edit.setText(store.get("url", ""))
+        self.store_pass_edit.setText(store.get("password", ""))
 
     def _on_build(self) -> None:
         self._save_current_preset()
