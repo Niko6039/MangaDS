@@ -92,6 +92,7 @@ void loadStoreCfg(std::string& host, int& port, NhMode& nhMode, std::string& pas
 void saveStoreCfg(const std::string& host, int port, NhMode nhMode, const std::string& password);
 
 std::string unescapeField(const std::string& s);
+std::string cleanRelPath(const std::string& path);
 std::string xmlTag(const std::string& xml, const char* tag);
 bool containsLower(const std::string& hay, const std::string& needleLower);
 void parseLines(const std::vector<uint8_t>& body, std::vector<std::string>& lines);

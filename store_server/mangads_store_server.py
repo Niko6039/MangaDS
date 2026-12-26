@@ -1059,19 +1059,21 @@ class StoreBackend:
                 self.volumes[v.id] = v
         return vols
 
-    # ---- MangaWorld ----
-    def search_mangaworld(
+    # ---- MangaWorld & MangaWorldAdult ----
+    def _search_mangaworld_site(
         self,
+        base_url: str,
+        source_name: str,
         query: str,
         page: int = 1,
         genres: Optional[List[str]] = None,
         min_rating: float = 0.0,
         sort_by: str = "",
     ) -> Tuple[List[MangaEntry], bool]:
-        if not (self.cfg.get("enable_mangaworld", True) and self.session and self.mw_scraper):
+        if not (self.session and self.mw_scraper):
             return [], False
         page = max(1, page)
-        url = "https://www.mangaworld.me/archive"
+        url = f"{base_url}/archive"
         params: List[Tuple[str, str]] = []
         if query.strip():
             params.append(("keyword", query.strip()))
@@ -1093,17 +1095,19 @@ class StoreBackend:
             resp.raise_for_status()
             text = resp.text
         except Exception as exc:
-            print(f"[MW search] errore: {exc}")
+            print(f"[{source_name} search] errore: {exc}")
             return [], False
 
         entries: List[MangaEntry] = []
         seen = set()
-        # Estrae tutte le schede <article class="card archive-card"> della pagina MangaWorld
+        host = re.sub(r"^https?://", "", base_url.rstrip("/")).lower()
+        host_bare = host[4:] if host.startswith("www.") else host
         blocks = re.findall(r'<article[^>]*class="[^"]*archive-card[^"]*"[^>]*>(.*?)</article>', text, re.S | re.I)
         link_re = re.compile(
-            r'href="(https?://www\.mangaworld\.me/manga/[^"]+)"[^>]*title="([^"]*)"',
+            rf'href="(https?://(?:www\.)?{re.escape(host_bare)}/manga/[^"]+)"[^>]*title="([^"]*)"',
             re.I,
         )
+        is_adult = source_name == "MangaWorldAdult"
         for blk in blocks:
             m = link_re.search(blk)
             if not m:
@@ -1128,19 +1132,20 @@ class StoreBackend:
             entry_genres = ", ".join(html_lib.unescape(g).strip() for g in gm[:6])
             dm = re.search(r'class="[^"]*archive-plot[^"]*"[^>]*>(.*?)</p>', blk, re.S | re.I)
             desc = re.sub(r"<[^>]+>", "", html_lib.unescape(dm.group(1))).strip() if dm else ""
-            eid = short_id("mw", murl)
+            eid = short_id("mwa" if is_adult else "mw", murl)
             e = MangaEntry(
                 id=eid,
                 title=title,
-                source="MangaWorld",
+                source=source_name,
                 genres=entry_genres,
-                desc=desc or "Apri per scaricare dettagli e volumi da MangaWorld.",
+                desc=desc or f"Apri per scaricare dettagli e volumi da {source_name}.",
                 status=status,
                 lang="IT",
-                info=status or "MangaWorld",
+                info=status or source_name,
                 cover_url=cover_url,
                 remote_url=murl,
                 rating=rating_str,
+                age_rating="Adults Only 18+" if is_adult else "",
             )
             entries.append(e)
 
@@ -1158,9 +1163,42 @@ class StoreBackend:
                 self.items[e.id] = e
         return entries, has_next
 
+    def search_mangaworld(
+        self,
+        query: str,
+        page: int = 1,
+        genres: Optional[List[str]] = None,
+        min_rating: float = 0.0,
+        sort_by: str = "",
+    ) -> Tuple[List[MangaEntry], bool]:
+        if not self.cfg.get("enable_mangaworld", True):
+            return [], False
+        return self._search_mangaworld_site(
+            "https://www.mangaworld.me", "MangaWorld", query,
+            page=page, genres=genres, min_rating=min_rating, sort_by=sort_by,
+        )
+
+    def search_mangaworldadult(
+        self,
+        query: str,
+        page: int = 1,
+        genres: Optional[List[str]] = None,
+        min_rating: float = 0.0,
+        sort_by: str = "",
+    ) -> Tuple[List[MangaEntry], bool]:
+        if not self.cfg.get("enable_mangaworldadult", True):
+            return [], False
+        return self._search_mangaworld_site(
+            "https://www.mangaworldadult.org", "MangaWorldAdult", query,
+            page=page, genres=genres, min_rating=min_rating, sort_by=sort_by,
+        )
+
     def _pack_mw_volumes(self, info: Any, entry_id: str) -> List[VolumeEntry]:
         vols: List[VolumeEntry] = []
-        folder = clean_sd_name(info.title)
+        is_adult = getattr(info, "is_adult", False) or "mangaworldadult.org" in (getattr(info, "url", "") or "").lower()
+        clean_title = clean_sd_name(info.title)
+        folder = f"nHentai/{clean_title}" if is_adult else clean_title
+        vol_source = "mangaworldadult" if is_adult else "mangaworld"
         sorted_vols = sorted(info.volumes, key=lambda v: v.number_key)
         for vol in sorted_vols:
             chs = sorted(vol.chapters, key=lambda c: c.number_key)
@@ -1191,7 +1229,7 @@ class StoreBackend:
                             label=label,
                             folder=folder,
                             filename=fname,
-                            source="mangaworld",
+                            source=vol_source,
                             chapters=len(b),
                             remote_ref=refs[0][0],
                             referer=info.url,
@@ -1225,7 +1263,7 @@ class StoreBackend:
                     label=label,
                     folder=folder,
                     filename=fname,
-                    source="mangaworld",
+                    source=vol_source,
                     chapters=len(chs),
                     remote_ref=refs[0][0],
                     referer=info.url,
@@ -1779,9 +1817,11 @@ class StoreBackend:
 
         # Prima suggerimenti istantanei già presenti in cache per quella sorgente
         src_match = {
-            "mangaworld": ("mangaworld", "mangaworldadult"),
+            "mangaworld": ("mangaworld",),
+            "mangaworldadult": ("mangaworldadult",),
             "mangadex": ("mangadex",),
             "nhentai": ("nhentai",),
+            "extra": ("nhentai", "mangaworldadult"),
         }
         with self.lock:
             for e in self.items.values():
@@ -1813,6 +1853,17 @@ class StoreBackend:
                     push_title(e.title)
             elif src == "mangaworld":
                 items, _ = self.search_mangaworld(q, page=1)
+                for e in items:
+                    push_title(e.title)
+            elif src == "mangaworldadult":
+                items, _ = self.search_mangaworldadult(q, page=1)
+                for e in items:
+                    push_title(e.title)
+            elif src == "extra":
+                for tg in ("doujinshi", "ecchi", "full color", "uncensored", "vanilla", "harem", "yuri"):
+                    if not ql or ql in tg:
+                        push_title(tg)
+                items, _ = self.catalog("extra", q, page=1, lang=active_lang)
                 for e in items:
                     push_title(e.title)
             elif src == "mangadex":
@@ -1903,6 +1954,72 @@ class StoreBackend:
             return self.search_nhentai(
                 q, page=page, tags=genres, lang_filter=nh_lang, min_fav=nh_fav, sort_by=nh_sort
             )
+
+        if src == "mangaworldadult":
+            if raw_lang in ("en", "fr", "english", "japanese", "chinese"):
+                return [], False
+            mw_min = float(min_rating) if (0 < min_rating <= 10) else 0.0
+            return self.search_mangaworldadult(q, page=page, genres=genres, min_rating=mw_min, sort_by=sort_by)
+
+        if src == "extra":
+            nh_lang = (lang or "").strip().lower()
+            nh_fav = int(min_rating) if min_rating >= 10 else 0
+            nh_sort = "popular" if min_rating >= 1 else sort_by
+            mw_min = float(min_rating) if (0 < min_rating <= 10) else 0.0
+            it_genre_map = {
+                "arti marziali": "martial arts",
+                "avventura": "adventure",
+                "azione": "action",
+                "commedia": "comedy",
+                "drammatico": "drama",
+                "fantascienza": "sci-fi",
+                "mistero": "mystery",
+                "psicologico": "psychological",
+                "romantico": "romance",
+                "scolastico": "school life",
+                "soprannaturale": "supernatural",
+                "storico": "historical",
+                "tragico": "tragedy",
+                "adulti": "",
+                "maturo": "",
+            }
+            nh_tags: List[str] = []
+            for g in genres or []:
+                gl = g.strip().lower()
+                mapped = it_genre_map.get(gl, gl)
+                if mapped:
+                    nh_tags.append(mapped)
+            buckets_x: List[List[MangaEntry]] = []
+            has_next_x = False
+            with ThreadPoolExecutor(max_workers=2) as ex:
+                fut_nh = ex.submit(self.search_nhentai, q, page, nh_tags, nh_lang, nh_fav, nh_sort)
+                fut_mwa = (
+                    ex.submit(self.search_mangaworldadult, q, page, genres, mw_min, sort_by)
+                    if nh_lang in ("", "all", "auto", "it", "italian")
+                    else None
+                )
+                for f in (fut_mwa, fut_nh):
+                    if f is None:
+                        continue
+                    try:
+                        part, pnext = f.result()
+                        if part:
+                            buckets_x.append(part)
+                        has_next_x = has_next_x or pnext
+                    except Exception as exc:
+                        print(f"[CATALOG extra] errore: {exc}")
+            out_x: List[MangaEntry] = []
+            idx_x = 0
+            while True:
+                added_x = False
+                for b in buckets_x:
+                    if idx_x < len(b):
+                        out_x.append(b[idx_x])
+                        added_x = True
+                if not added_x:
+                    break
+                idx_x += 1
+            return out_x, has_next_x
 
         if HAS_MULTI_SOURCES and multi_sources is not None:
             known_sites = {s.lower() for s in multi_sources.ALL_LOCALIZED_SOURCES}
@@ -2053,7 +2170,10 @@ class StoreBackend:
                 best_entry = pick_best(cands, 25.0)
                 if best_entry:
                     break
-        elif src_key in ("mangaworld", "mangaworldadult"):
+        elif src_key == "mangaworldadult":
+            cands, _ = self.search_mangaworldadult(clean_title, page=1)
+            best_entry = pick_best(cands, 25.0)
+        elif src_key == "mangaworld":
             cands, _ = self.search_mangaworld(clean_title, page=1)
             best_entry = pick_best(cands, 25.0)
         elif HAS_MULTI_SOURCES and multi_sources is not None and self.session:
@@ -2201,7 +2321,7 @@ class StoreBackend:
                     h = str(ch.get("hash") or "")
                     files = ch.get("data") or []
                     urls = [f"{base}/data/{h}/{f}" for f in files]
-                elif v.source == "mangaworld" and self.mw_scraper:
+                elif v.source in ("mangaworld", "mangaworldadult") and self.mw_scraper:
                     urls = self.mw_scraper.fetch_chapter_pages(cref)
                 elif v.source.startswith("ms:") and HAS_MULTI_SOURCES and multi_sources is not None and self.session:
                     urls = multi_sources.fetch_chapter_pages(self.session, v.source[3:], cref)
@@ -2267,7 +2387,7 @@ class StoreBackend:
                 for ci, (cref, urls) in enumerate(ch_pages):
                     headers = (
                         {"Referer": cref}
-                        if (v.source == "mangaworld" or v.source.startswith("ms:"))
+                        if (v.source in ("mangaworld", "mangaworldadult") or v.source.startswith("ms:"))
                         else ({"Referer": "https://nhentai.net/"} if v.source == "nhentai" else {})
                     )
                     ch_results: Dict[int, List[Tuple[str, bytes, int, int]]] = {}
@@ -2278,7 +2398,7 @@ class StoreBackend:
                         ref: str = cref,
                         hdr: Dict[str, str] = headers,
                     ) -> Tuple[int, List[Tuple[str, bytes, int, int]]]:
-                        if v.source == "mangaworld" and self.mw_scraper:
+                        if v.source in ("mangaworld", "mangaworldadult") and self.mw_scraper:
                             raw = self.mw_scraper.download_bytes(url, referer=ref)
                         else:
                             r = self.session.get(url, headers=hdr, timeout=25)

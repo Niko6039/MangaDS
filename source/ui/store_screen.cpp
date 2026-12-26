@@ -181,7 +181,10 @@ void matchSdVolumes(std::vector<StoreVol>& remoteVols, const StoreItem& remoteIt
             scanDir(sdOriginPath);
         }
     }
-    std::string remoteDir = std::string(plat::kMangaDir) + "/" + cleanName(remoteItem.title);
+    std::string remoteDir = std::string(plat::kMangaDir) + "/" +
+                            (!remoteVols.empty() && !remoteVols[0].folder.empty()
+                                 ? cleanRelPath(remoteVols[0].folder)
+                                 : cleanName(remoteItem.title));
     scanDir(remoteDir);
 
     for (auto& rv : remoteVols) {
@@ -265,7 +268,11 @@ private:
     void requestCover(const StoreItem& it);
     void syncCoverCache();
     void refreshSdFlags();
-    bool useDirectNh() const { return nhentaiOnly_ && !nhUsePc_; }
+    bool useDirectNh() const {
+        if (!nhentaiOnly_ || nhUsePc_) return false;
+        std::string sid = currentSrcId();
+        return sid == "nhentai" || sid == "extra";
+    }
     const char* nhModeLabel() const;
     void switchNhBackend(bool toPc, bool showToast, const std::string& reason = "");
     void cycleNhMode();
@@ -395,12 +402,22 @@ private:
 
 Store::Store(App& app, bool nhentaiOnly) : Screen(app), nhentaiOnly_(nhentaiOnly) {
     loadStoreCfg(host_, port_, nhMode_, password_);
-    sources_ = {
-        {"sd", i18n::kStoreTabSd},
-        {"all", i18n::kStoreTabAll},
-        {"mangaworld", i18n::kStoreTabLocalized},
-        {"mangadex", "MangaDex"},
-    };
+    if (nhentaiOnly_) {
+        sources_ = {
+            {"sd", i18n::kStoreTabSd},
+            {"extra", i18n::kStoreTabAll},
+            {"nhentai", "nHentai"},
+            {"mangaworldadult", "MangaAdult"},
+        };
+        src_ = (nhMode_ == NhMode::DirectOnly) ? 2 : 1;
+    } else {
+        sources_ = {
+            {"sd", i18n::kStoreTabSd},
+            {"all", i18n::kStoreTabAll},
+            {"mangaworld", i18n::kStoreTabLocalized},
+            {"mangadex", "MangaDex"},
+        };
+    }
 #ifdef __3DS__
     LightLock_Init(&lock_);
     LightEvent_Init(&wake_, RESET_ONESHOT);
@@ -685,7 +702,7 @@ void Store::runJob(const JobReq& req) {
             hasResult_ = true;
             return;
         }
-        std::string srcId = nhentaiOnly_ ? "nhentai" : (req.srcId.empty() ? "all" : req.srcId);
+        std::string srcId = req.srcId.empty() ? (nhentaiOnly_ ? "extra" : "all") : req.srcId;
         std::string reqLang = req.filters.lang.empty()
                                   ? (nhentaiOnly_ ? std::string("") : std::string(i18n::kStoreLangCode))
                                   : req.filters.lang;
@@ -697,7 +714,7 @@ void Store::runJob(const JobReq& req) {
             rawPath += "&genres=" + net::urlEncode(req.filters.termsCsv());
         }
         if (req.filters.ratingLevel > 0) {
-            if (nhentaiOnly_) {
+            if (nhentaiOnly_ && srcId == "nhentai") {
                 static const int kNhFavs[5] = {0, 1, 100, 500, 1000};
                 int lvl = std::max(0, std::min(4, req.filters.ratingLevel));
                 rawPath += "&min_rating=" + std::to_string(kNhFavs[lvl]);
@@ -755,7 +772,7 @@ void Store::runJob(const JobReq& req) {
     }
 
     if (req.kind == JobKind::Item) {
-        if (nhentaiOnly_ && req.itemId.rfind("nh:", 0) == 0) {
+        if (nhentaiOnly_ && req.itemId.rfind("nh:", 0) == 0 && !nhUsePc_) {
             std::string code = req.itemId.substr(3);
             nh::Detail det;
             std::string err;
@@ -1007,7 +1024,7 @@ void Store::runDownload(const StoreVol& vol) {
     prepTotal_ = std::max(1, vol.pages);
 
     std::string err;
-    std::string folder = cleanName(vol.folder);
+    std::string folder = cleanRelPath(vol.folder);
     std::string filename = cleanName(vol.filename);
     bool ready = false;
 
@@ -1026,7 +1043,7 @@ void Store::runDownload(const StoreVol& vol) {
             std::vector<std::string> lines;
             parseLines(body, lines);
             for (const auto& l : lines) {
-                if (l.rfind("folder=", 0) == 0) folder = cleanName(unescapeField(l.substr(7)));
+                if (l.rfind("folder=", 0) == 0) folder = cleanRelPath(unescapeField(l.substr(7)));
                 if (l.rfind("filename=", 0) == 0) filename = cleanName(unescapeField(l.substr(9)));
             }
             ready = true;
@@ -1056,9 +1073,19 @@ void Store::runDownload(const StoreVol& vol) {
     if (ready && !cancelDl_.load()) {
         prepPhase_ = false;
         std::string dir = plat::kMangaDir;
-        if (!folder.empty()) {
-            dir += "/" + folder;
-            mkdir(dir.c_str(), 0777);
+        std::string rel = cleanRelPath(folder);
+        if (!rel.empty()) {
+            size_t pos = 0;
+            while (pos < rel.size()) {
+                size_t slash = rel.find('/', pos);
+                std::string seg = (slash == std::string::npos) ? rel.substr(pos) : rel.substr(pos, slash - pos);
+                if (!seg.empty()) {
+                    dir += "/" + seg;
+                    mkdir(dir.c_str(), 0777);
+                }
+                if (slash == std::string::npos) break;
+                pos = slash + 1;
+            }
         }
         if (filename.empty()) filename = "manga.cbz";
         std::string finalPath = dir + "/" + filename;
@@ -1098,18 +1125,23 @@ const char* Store::nhModeLabel() const {
 
 void Store::switchNhBackend(bool toPc, bool showToast, const std::string& reason) {
     nhUsePc_ = toPc;
-    items_.clear();
-    vols_.clear();
-    covers_.clear();
-    coverOrder_.clear();
-    coverId_.clear();
-    oldCoverId_.clear();
-    inDetail_ = false;
-    sel_ = first_ = savedSel_ = savedFirst_ = 0;
-    page_ = 1;
-    hasNext_ = false;
-    loadingMore_ = false;
-    errText_.clear();
+    if (!toPc && currentSrcId() != "sd" && currentSrcId() != "nhentai") {
+        src_ = 2;
+    }
+    if (currentSrcId() != "sd") {
+        items_.clear();
+        vols_.clear();
+        covers_.clear();
+        coverOrder_.clear();
+        coverId_.clear();
+        oldCoverId_.clear();
+        inDetail_ = false;
+        sel_ = first_ = savedSel_ = savedFirst_ = 0;
+        page_ = 1;
+        hasNext_ = false;
+        loadingMore_ = false;
+        errText_.clear();
+    }
 #ifdef __3DS__
     S_LOCK();
     pendingCover_.clear();
@@ -1119,11 +1151,11 @@ void Store::switchNhBackend(bool toPc, bool showToast, const std::string& reason
 #endif
     if (toPc) {
         if (showToast) app.toast(reason.empty() ? std::string(i18n::kStoreNhPcActive) : reason, App::kGood);
-        startCatalog(false);
+        if (currentSrcId() != "sd") startCatalog(false);
     } else {
         connected_ = true;
         if (showToast) app.toast(reason.empty() ? std::string(i18n::kStoreNhSwitchDirect) : reason, App::kQuiet);
-        startCatalog(false);
+        if (currentSrcId() != "sd") startCatalog(false);
     }
 }
 
@@ -1165,11 +1197,12 @@ void Store::loadSdCatalog() {
     std::string ql;
     for (unsigned char c : query_) ql += (char)tolower(c);
 
-    std::vector<Item> sd = listFolder(plat::kMangaDir);
+    std::string sdRoot = nhentaiOnly_ ? (std::string(plat::kMangaDir) + "/nHentai") : std::string(plat::kMangaDir);
+    std::vector<Item> sd = listFolder(sdRoot);
     std::vector<StoreItem> out;
     out.reserve(sd.size());
     for (const auto& entry : sd) {
-        if (entry.folder) {
+        if (!nhentaiOnly_ && entry.folder) {
             std::string nl;
             for (unsigned char ch : entry.name) nl += (char)tolower(ch);
             if (nl == "nhentai") continue;
@@ -1331,25 +1364,28 @@ void Store::activateVolume(int idx) {
 }
 
 std::string Store::currentSrcId() const {
-    if (nhentaiOnly_) return "nhentai";
-    if (sources_.empty() || src_ < 0 || src_ >= (int)sources_.size()) return "sd";
+    if (sources_.empty() || src_ < 0 || src_ >= (int)sources_.size()) return nhentaiOnly_ ? "extra" : "sd";
     return sources_[src_].id;
 }
 
 std::string Store::currentSrcLabel() const {
-    if (nhentaiOnly_) return "nHentai";
-    if (sources_.empty() || src_ < 0 || src_ >= (int)sources_.size()) return "SD";
+    if (sources_.empty() || src_ < 0 || src_ >= (int)sources_.size()) return nhentaiOnly_ ? "Extra" : "SD";
     return sources_[src_].label;
 }
 
 void Store::selectSourceIndex(int idx) {
     if (sources_.empty()) return;
+    std::string prevId = currentSrcId();
     int total = (int)sources_.size();
     src_ = ((idx % total) + total) % total;
     const int vis = std::min(4, total);
     if (src_ < tabOffset_) tabOffset_ = src_;
     if (src_ >= tabOffset_ + vis) tabOffset_ = src_ - vis + 1;
     tabOffset_ = std::max(0, std::min(tabOffset_, std::max(0, total - vis)));
+    std::string nextId = currentSrcId();
+    if (nhentaiOnly_ && ((prevId == "nhentai") != (nextId == "nhentai"))) {
+        filters_.reset();
+    }
     inDetail_ = false;
     sdOriginItem_ = StoreItem();
     items_.clear();
@@ -1363,8 +1399,22 @@ void Store::selectSourceIndex(int idx) {
 
 void Store::startCatalog(bool append) {
     std::string sid = currentSrcId();
-    if (!nhentaiOnly_ && sid == "sd") {
+    if (sid == "sd") {
         loadSdCatalog();
+        return;
+    }
+    if (nhentaiOnly_ && !nhUsePc_ && sid == "mangaworldadult") {
+        inDetail_ = false;
+        items_.clear();
+        vols_.clear();
+        sel_ = first_ = 0;
+        coverId_.clear();
+        oldCoverId_.clear();
+        page_ = 1;
+        hasNext_ = false;
+        loadingMore_ = false;
+        statusText_ = i18n::kStorePcOffline;
+        errText_ = i18n::kStoreExtraPcRequired;
         return;
     }
     if (!nhentaiOnly_ && !connected_) {
@@ -1518,7 +1568,7 @@ void Store::syncCoverCache() {
 
 void Store::refreshSdFlags() {
     for (auto& v : vols_) {
-        std::string f = cleanName(v.folder), fn = cleanName(v.filename);
+        std::string f = cleanRelPath(v.folder), fn = cleanName(v.filename);
         std::string path = std::string(plat::kMangaDir) + "/" + (f.empty() ? "" : f + "/") + fn;
         v.existsOnSd = !fn.empty() && exists(path);
     }
@@ -1532,8 +1582,8 @@ const StoreItem* Store::currentItem() const {
 
 Color Store::sourceColor(const std::string& src) const {
     const Theme& t = app.theme();
-    if (nhentaiOnly_) return {186, 98, 245};
-    if (src == "MangaWorld" || src == "MangaWorldAdult") return t.accent;
+    if (src == "MangaWorld") return t.accent;
+    if (src == "MangaWorldAdult") return {244, 63, 94};
     if (src == "MangaDex") return {79, 170, 224};
     if (src == "nHentai") return {210, 125, 255};
     if (src == "MangaPill" || src == "ScanVF") return {34, 197, 94};
@@ -1708,7 +1758,7 @@ std::vector<std::string> Store::fetchSuggestionsNow(const std::string& prefix) {
     }
 
     std::string sid = currentSrcId();
-    if (!connected_ || (!nhentaiOnly_ && sid == "sd")) return out;
+    if (!connected_ || sid == "sd") return out;
 
     std::string h, pw;
     int p;
@@ -1716,7 +1766,7 @@ std::vector<std::string> Store::fetchSuggestionsNow(const std::string& prefix) {
     h = host_; p = port_; pw = password_;
     S_UNLOCK();
 
-    std::string sugSrc = nhentaiOnly_ ? std::string("nhentai") : sid;
+    std::string sugSrc = sid;
     std::string reqLang = filters_.lang.empty()
                               ? (nhentaiOnly_ ? std::string("") : std::string(i18n::kStoreLangCode))
                               : filters_.lang;
@@ -1779,7 +1829,7 @@ void Store::openSearch() {
 }
 
 void Store::openTermsGrid() {
-    if (nhentaiOnly_) {
+    if (nhentaiOnly_ && currentSrcId() == "nhentai") {
         std::vector<std::string> pool = popularNhTags();
         for (const auto& sel : filters_.terms) {
             if (std::find(pool.begin(), pool.end(), sel) == pool.end()) pool.insert(pool.begin(), sel);
@@ -1803,7 +1853,7 @@ void Store::openTermsGrid() {
 void Store::openFilterMenu() {
     StoreFilters before = filters_;
     std::vector<Sheet::Row> rows;
-    if (nhentaiOnly_) {
+    if (nhentaiOnly_ && currentSrcId() == "nhentai") {
         rows.push_back({i18n::kStoreFilterPopLabel, [this] {
                             filters_.ratingLevel = (filters_.ratingLevel + 1) % 5;
                             app.sound.play(Sfx::Toggle);
@@ -1951,7 +2001,7 @@ void Store::openServerMenu() {
                         }, nullptr});
     }
     if (nhentaiOnly_) {
-        rows.push_back({i18n::kStoreSearchCodeTag, [this] { openSearch(); }, nullptr});
+        rows.push_back({std::string(i18n::kStoreSwitchSource) + currentSrcLabel(), [this] { openSourceMenu(); }, nullptr});
         rows.push_back({std::string(i18n::kStoreModePrefix) + nhModeLabel(), [this] { cycleNhMode(); }, nullptr});
         if (nhMode_ != NhMode::DirectOnly) {
             rows.push_back({i18n::kStoreDetectPcWifi, [this] {
@@ -1964,7 +2014,7 @@ void Store::openServerMenu() {
                                 (password_.empty() ? i18n::kStorePasswordEmpty : i18n::kStorePasswordSet),
                             [this] { enterStorePassword(true); }, nullptr});
         }
-        rows.push_back({i18n::kStoreReloadRecent, [this] { inDetail_ = false; query_.clear(); startCatalog(); }, nullptr});
+        rows.push_back({i18n::kStoreReloadCatalog, [this] { inDetail_ = false; query_.clear(); startCatalog(); }, nullptr});
         rows.push_back({i18n::kSettings, [this] { app.push(makeSettings(app)); }, nullptr});
         app.push(new Sheet(app, i18n::kStoreExtraSheetTitle, note, rows));
         return;
@@ -1989,7 +2039,7 @@ void Store::back() {
         }
         sdOriginItem_ = StoreItem();
         inDetail_ = false;
-        if (sdDirty_ && !nhentaiOnly_ && currentSrcId() == "sd") {
+        if (sdDirty_ && currentSrcId() == "sd") {
             sdDirty_ = false;
             int oldS = savedSel_, oldF = savedFirst_;
             loadSdCatalog();
@@ -2069,7 +2119,7 @@ int Store::touch(const Input& in) {
         }
         return kBoth;
     }
-    if (!nhentaiOnly_ && !inDetail_ && startY_ >= kTabsY && startY_ < kTabsY + kTabsH) {
+    if (!inDetail_ && startY_ >= kTabsY && startY_ < kTabsY + kTabsH) {
         int total = (int)sources_.size();
         if (total > 4) {
             if (startX_ < 14) {
@@ -2350,7 +2400,7 @@ int Store::update(const Input& in) {
         if (dlDone) {
             if (dlOk) {
                 sdDirty_ = true;
-                if (!nhentaiOnly_ && currentSrcId() == "sd" && !inDetail_) {
+                if (currentSrcId() == "sd" && !inDetail_) {
                     sdDirty_ = false;
                     loadSdCatalog();
                 } else {
@@ -2395,7 +2445,7 @@ int Store::update(const Input& in) {
         app.push(makeSettings(app));
         return kBoth;
     }
-    if (!nhentaiOnly_ && !inDetail_ && (in.down & (kL | kR))) {
+    if (!inDetail_ && (in.down & (kL | kR))) {
         app.sound.play(Sfx::Toggle);
         selectSourceIndex(src_ + ((in.down & kR) ? 1 : -1));
         return kBoth;
@@ -2465,9 +2515,10 @@ void Store::drawTop(Canvas& top) {
                               : (!errText_.empty()
                                      ? (nhentaiOnly_ ? (errText_ + i18n::kStoreRetryHintSuffix)
                                                      : (errText_ + i18n::kStoreServerHintSuffix))
-                                     : (nhentaiOnly_ ? std::string(i18n::kStoreNhConnectingMsg)
-                                                     : (connected_ ? std::string(i18n::kStoreSearchOrFilterMsg)
-                                                                   : std::string(i18n::kStoreSearchingPcMsg))));
+                                     : ((nhentaiOnly_ && useDirectNh())
+                                            ? std::string(i18n::kStoreNhConnectingMsg)
+                                            : (connected_ ? std::string(i18n::kStoreSearchOrFilterMsg)
+                                                          : std::string(i18n::kStoreSearchingPcMsg))));
         int y = 72;
         for (const auto& l : wrapText(bodyFont, msg, w, 7)) {
             top.text(bodyFont, x, y, l, t.dim);
@@ -2589,10 +2640,11 @@ void Store::drawBottom(Canvas& c) {
     } else if (downloading_.load()) {
         drawDownloadBar(c);
     } else {
-        bool isSd = !nhentaiOnly_ && currentSrcId() == "sd";
-        std::string title = inDetail_ ? detailItem_.title
-                                      : (nhentaiOnly_ ? ("Extra \xc2\xb7 P." + std::to_string(page_))
-                                                      : (isSd ? std::string(i18n::kStoreHeaderSd) : (currentSrcLabel() + " \xc2\xb7 P." + std::to_string(page_))));
+        bool isSd = currentSrcId() == "sd";
+        std::string title = inDetail_
+                                ? detailItem_.title
+                                : (isSd ? (nhentaiOnly_ ? std::string(i18n::kStoreHeaderExtraSd) : std::string(i18n::kStoreHeaderSd))
+                                        : (currentSrcLabel() + " \xc2\xb7 P." + std::to_string(page_)));
         bool checking = (statusText_ == i18n::kStoreSdChecking);
         int sw = textWidth(bodyFont, statusText_);
         c.text(bodyFont, 10, 2, fitText(bodyFont, title, std::max(80, 296 - sw)), t.text);
@@ -2601,13 +2653,7 @@ void Store::drawBottom(Canvas& c) {
 
     // Source tabs (catalog) or back hint bar (detail)
     c.fill({0, kTabsY, 320, kTabsH}, t.tone);
-    if (nhentaiOnly_ && !inDetail_) {
-        c.fill({0, kTabsY, 320, kTabsH}, nhUsePc_ ? Color{118, 92, 232} : Color{186, 98, 245});
-        std::string bar = nhUsePc_ ? ("nHentai v5  \xc2\xb7  PC " + host_)
-                                   : std::string(i18n::kStoreNhBarDirect);
-        int lw = textWidth(bodyFont, bar);
-        c.text(bodyFont, (320 - lw) / 2, kTabsY + 3, fitText(bodyFont, bar, 304), {255, 255, 255});
-    } else if (!inDetail_) {
+    if (!inDetail_) {
         int totalTabs = (int)sources_.size();
         if (totalTabs > 4) {
             int vis = 4;
@@ -2643,17 +2689,14 @@ void Store::drawBottom(Canvas& c) {
     // List
     int total = listCount();
     if (total == 0) {
-        std::string empty = nhentaiOnly_
-                                ? (busy_.load() ? (nhUsePc_ ? std::string(i18n::kStoreEmptyNhPc) : std::string(i18n::kStoreEmptyNhDoh))
-                                                : (!errText_.empty() ? errText_ : std::string(i18n::kStoreEmptyNhNone)))
-                                : ((currentSrcId() == "sd" && !inDetail_)
-                                       ? std::string(i18n::kStoreEmptySd)
-                                       : (busy_.load()
-                                              ? std::string(i18n::kStoreEmptyLoading)
-                                              : (!errText_.empty() ? errText_
-                                                                   : (connected_ ? (inDetail_ ? std::string(i18n::kStoreEmptyChapters)
-                                                                                              : std::string(i18n::kStoreEmptySearch))
-                                                                                 : std::string(i18n::kStoreEmptyOffline)))));
+        std::string empty = (currentSrcId() == "sd" && !inDetail_)
+                                ? (nhentaiOnly_ ? std::string(i18n::kStoreEmptyExtraSd) : std::string(i18n::kStoreEmptySd))
+                                : (busy_.load()
+                                       ? (nhentaiOnly_ && useDirectNh() ? std::string(i18n::kStoreEmptyNhDoh) : std::string(i18n::kStoreEmptyLoading))
+                                       : (!errText_.empty() ? errText_
+                                                            : (connected_ ? (inDetail_ ? std::string(i18n::kStoreEmptyChapters)
+                                                                                       : (nhentaiOnly_ ? std::string(i18n::kStoreEmptyNhNone) : std::string(i18n::kStoreEmptySearch)))
+                                                                          : std::string(i18n::kStoreEmptyOffline))));
         int y = 96;
         for (const auto& l : wrapText(bodyFont, empty, 280, 4)) {
             int lw = textWidth(bodyFont, l);
@@ -2726,7 +2769,7 @@ void Store::drawBottom(Canvas& c) {
     static const char* const keys[4] = {"X", "Y", "SEL", "B"};
     const char* const names[4] = {
         i18n::kStoreFootSearch,
-        nhentaiOnly_ ? i18n::kOptions : i18n::kStoreFootServer,
+        i18n::kStoreFootServer,
         i18n::kStoreFootFilters,
         i18n::kBack,
     };

@@ -86,6 +86,23 @@ std::string unescapeField(const std::string& s) {
     return out;
 }
 
+std::string cleanRelPath(const std::string& path) {
+    std::string out;
+    size_t i = 0;
+    while (i < path.size()) {
+        size_t sep = path.find_first_of("/\\", i);
+        std::string seg = (sep == std::string::npos) ? path.substr(i) : path.substr(i, sep - i);
+        std::string cleaned = cleanName(seg);
+        if (!cleaned.empty()) {
+            if (!out.empty()) out += '/';
+            out += cleaned;
+        }
+        if (sep == std::string::npos) break;
+        i = sep + 1;
+    }
+    return out;
+}
+
 void parseLines(const std::vector<uint8_t>& body, std::vector<std::string>& lines) {
     lines.clear();
     std::string cur;
@@ -277,7 +294,7 @@ bool parseItemDetail(const std::vector<uint8_t>& body, StoreItem& outItem, std::
             if (mode == 1) {
                 outItem = item;
             } else if (mode == 2 && !vol.id.empty()) {
-                std::string f = cleanName(vol.folder);
+                std::string f = cleanRelPath(vol.folder);
                 std::string fn = cleanName(vol.filename);
                 std::string path = std::string(plat::kMangaDir) + "/" +
                                    (f.empty() ? "" : f + "/") + fn;

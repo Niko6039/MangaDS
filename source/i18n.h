@@ -77,25 +77,25 @@ inline constexpr const char* const kPinHeader = I18N_TR("Codice", "Code", "Code"
 inline constexpr const char* const kPinFootOk = I18N_TR("Ok", "OK", "OK");
 inline constexpr const char* const kPinFootDel = I18N_TR("Canc", "Del", "Eff.");
 
-inline constexpr const char* const kHomeHeadExtraStore = I18N_TR("Store Extra  \xc2\xb7  nHentai", "Extra Store  \xc2\xb7  nHentai", "Boutique Extra  \xc2\xb7  nHentai");
-inline constexpr const char* const kHomeHeadExtraLib = I18N_TR("Libreria Extra  \xc2\xb7  nHentai", "Extra Library  \xc2\xb7  nHentai", "Bibliothèque Extra  \xc2\xb7  nHentai");
+inline constexpr const char* const kHomeHeadExtraStore = I18N_TR("Store Extra  \xc2\xb7  nHentai & MW Adult", "Extra Store  \xc2\xb7  nHentai & MW Adult", "Boutique Extra  \xc2\xb7  nHentai & MW Adult");
+inline constexpr const char* const kHomeHeadExtraLib = I18N_TR("Libreria Extra  \xc2\xb7  Area +18", "Extra Library  \xc2\xb7  18+ Space", "Bibliothèque Extra  \xc2\xb7  Zone +18");
 inline constexpr const char* const kHomeHeadStore = I18N_TR("Store Wi-Fi", "Wi-Fi Store", "Boutique Wi-Fi");
 inline constexpr const char* const kHomeHeadLib = I18N_TR("Libreria locale", "Local Library", "Bibliothèque locale");
 
 inline constexpr const char* const kHomeDescExtraStore = I18N_TR(
-    "Catalogo nHentai ibrido: usa il server PC se acceso, oppure "
-    "passa in automatico al 3DS diretto (HTTPS + DoH e cache copertine).",
-    "Hybrid nHentai catalog: uses the PC server when online, or "
-    "switches automatically to direct 3DS mode (HTTPS + DoH and cover cache).",
-    "Catalogue nHentai hybride : utilise le serveur PC s'il est allumé, sinon "
-    "bascule en mode 3DS direct (HTTPS + DoH et cache couvertures).");
+    "Sfoglia nHentai e MangaWorldAdult con schede, filtri e copertine: "
+    "usa il server PC o passa in automatico a nHentai diretto 3DS.",
+    "Browse nHentai and MangaWorldAdult with tabs, filters and covers: "
+    "uses PC server or switches automatically to direct 3DS nHentai.",
+    "Parcourez nHentai et MangaWorldAdult avec onglets, filtres et couvertures : "
+    "serveur PC ou nHentai direct 3DS.");
 inline constexpr const char* const kHomeDescExtraLib = I18N_TR(
-    "Apri solo le gallerie salvate in /manga/nHentai sulla scheda SD, "
-    "separate dai manga normali. Funziona completamente offline.",
-    "Open only galleries saved in /manga/nHentai on the SD card, "
-    "separate from regular manga. Works completely offline.",
-    "Ouvre uniquement les galeries enregistrées dans /manga/nHentai sur la SD, "
-    "séparées des mangas normaux. Fonctionne hors ligne.");
+    "Apri i contenuti Extra salvati in /manga/nHentai sulla SD "
+    "(gallerie nHentai e volumi MangaWorldAdult), separati dal resto.",
+    "Open Extra content saved in /manga/nHentai on SD "
+    "(nHentai galleries and MangaWorldAdult volumes), kept separate.",
+    "Ouvrez vos contenus Extra dans /manga/nHentai sur SD "
+    "(galeries nHentai et tomes MangaWorldAdult), séparés du reste.");
 inline constexpr const char* const kHomeDescStore = I18N_TR(
     "Sfoglia manga installati (Tutti), PC (Locali), MangaWorld e "
     "MangaDex in italiano con copertine, generi e trame.",
@@ -120,10 +120,10 @@ inline constexpr const char* const kHomeCardLibTitle = I18N_TR("Libreria", "Libr
 inline constexpr const char* const kHomeCardLibSub1 = I18N_TR("I tuoi manga", "Your manga", "Vos mangas");
 inline constexpr const char* const kHomeCardLibSub2 = I18N_TR(".cbz su SD", ".cbz on SD", ".cbz sur SD");
 inline constexpr const char* const kHomeCardExtraStoreTitle = I18N_TR("Store Extra", "Extra Store", "Boutique Extra");
-inline constexpr const char* const kHomeCardExtraStoreSub1 = I18N_TR("nHentai ibrido", "Hybrid nHentai", "nHentai hybride");
+inline constexpr const char* const kHomeCardExtraStoreSub1 = I18N_TR("nHentai \xc2\xb7 MW Adult", "nHentai \xc2\xb7 MW Adult", "nHentai \xc2\xb7 MW Adult");
 inline constexpr const char* const kHomeCardExtraStoreSub2 = I18N_TR("PC \xc2\xb7 Diretto 3DS", "PC \xc2\xb7 Direct 3DS", "PC \xc2\xb7 Direct 3DS");
 inline constexpr const char* const kHomeCardExtraLibTitle = I18N_TR("Libreria Extra", "Extra Library", "Collection Extra");
-inline constexpr const char* const kHomeCardExtraLibSub1 = I18N_TR("Solo gallerie", "Galleries only", "Galeries seules");
+inline constexpr const char* const kHomeCardExtraLibSub1 = I18N_TR("Contenuti Extra", "Extra content", "Contenus Extra");
 
 // ---- Library & Settings (library_screen.cpp)
 inline constexpr const char* const kLibTitle = I18N_TR("Libreria", "Library", "Bibliothèque");
@@ -428,7 +428,7 @@ inline constexpr const char* const kStoreDetectPcWifi = I18N_TR("Rileva PC su Wi
 inline constexpr const char* const kStoreEnterIpPort = I18N_TR("Inserisci IP:porta", "Enter IP:port", "Saisir IP:port");
 inline constexpr const char* const kStoreReloadRecent = I18N_TR("Ricarica recenti", "Reload recent", "Recharger récents");
 inline constexpr const char* const kStoreReloadCatalog = I18N_TR("Ricarica catalogo", "Reload catalog", "Recharger catalogue");
-inline constexpr const char* const kStoreExtraSheetTitle = I18N_TR("Store Extra \xc2\xb7 nHentai", "Extra Store \xc2\xb7 nHentai", "Boutique Extra \xc2\xb7 nHentai");
+inline constexpr const char* const kStoreExtraSheetTitle = I18N_TR("Store Extra", "Extra Store", "Boutique Extra");
 inline constexpr const char* const kStoreServerSheetTitle = I18N_TR("Server Store", "Store Server", "Serveur Boutique");
 inline constexpr const char* const kStoreDlInProgressTitle = I18N_TR("Download in corso", "Download in progress", "Téléchargement en cours");
 inline constexpr const char* const kStoreDlLeaveNote = I18N_TR("Uscire dallo Store annulla i download attivi.", "Leaving the Store cancels active downloads.", "Quitter la Boutique annule les téléchargements actifs.");
@@ -460,6 +460,7 @@ inline constexpr const char* const kStoreNoDesc = I18N_TR("Nessuna descrizione d
 inline constexpr const char* const kStoreDlBarPagePrefix = I18N_TR("Pag. ", "P. ", "P. ");
 inline constexpr const char* const kStoreDlBarFallback = I18N_TR("Download", "Download", "Téléch.");
 inline constexpr const char* const kStoreHeaderSd = I18N_TR("Store \xc2\xb7 SD", "Store \xc2\xb7 SD", "Boutique \xc2\xb7 SD");
+inline constexpr const char* const kStoreHeaderExtraSd = I18N_TR("Store Extra \xc2\xb7 SD", "Extra Store \xc2\xb7 SD", "Boutique Extra \xc2\xb7 SD");
 inline constexpr const char* const kStoreHeaderPagePrefix = I18N_TR("Store \xc2\xb7 P.", "Store \xc2\xb7 P.", "Boutique \xc2\xb7 P.");
 inline constexpr const char* const kStoreNhBarDirect = I18N_TR("nHentai v5  \xc2\xb7  Diretto 3DS", "nHentai v5  \xc2\xb7  Direct 3DS", "nHentai v5  \xc2\xb7  Direct 3DS");
 inline constexpr const char* const kStoreBackCatalog = I18N_TR("B  Catalogo", "B  Catalog", "B  Catalogue");
@@ -467,6 +468,8 @@ inline constexpr const char* const kStoreEmptyNhPc = I18N_TR("Connessione PC / n
 inline constexpr const char* const kStoreEmptyNhDoh = I18N_TR("Cerco PC / nHentai (DoH)...", "Finding PC / nHentai (DoH)...", "Recherche PC / nHentai (DoH)...");
 inline constexpr const char* const kStoreEmptyNhNone = I18N_TR("Nessun risultato. Premi X per cercare.", "No results. Press X to search.", "Aucun résultat. Appuyez sur X pour chercher.");
 inline constexpr const char* const kStoreEmptySd = I18N_TR("Nessun manga sulla SD. Apri MangaWorld o MangaDex per scaricare.", "No manga on SD. Open MangaWorld or MangaDex to download.", "Aucun manga sur la SD. Ouvrez MangaWorld ou MangaDex pour télécharger.");
+inline constexpr const char* const kStoreEmptyExtraSd = I18N_TR("Nessun contenuto Extra su SD (/manga/nHentai).", "No Extra content on SD (/manga/nHentai).", "Aucun contenu Extra sur SD (/manga/nHentai).");
+inline constexpr const char* const kStoreExtraPcRequired = I18N_TR("Serve il PC Server per questa scheda. Avvia MangaDS_Store.exe e premi Y.", "PC Server needed for this tab. Run MangaDS_Store.exe and press Y.", "Serveur PC requis pour cet onglet. Lancez MangaDS_Store.exe puis Y.");
 inline constexpr const char* const kStoreEmptyLoading = I18N_TR("Caricamento in corso...", "Loading...", "Chargement...");
 inline constexpr const char* const kStoreEmptyChapters = I18N_TR("Nessun capitolo trovato.", "No chapters found.", "Aucun chapitre trouvé.");
 inline constexpr const char* const kStoreEmptySearch = I18N_TR("Nessun risultato. Premi X per cercare o Y per il server.", "No results. Press X to search or Y for server.", "Aucun résultat. Appuyez sur X (chercher) ou Y (serveur).");
