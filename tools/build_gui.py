@@ -400,7 +400,7 @@ class BuildWorker(QObject):
                 self.log.emit(line.rstrip("\r\n"))
             rc = proc.wait()
             if rc == 0:
-                self.finished.emit(True, f"Build completata ({self.lang.upper()}): MangaDS.cia e MangaDS.3dsx pronti.")
+                self.finished.emit(True, f"Build completata ({self.lang.upper()}): release/MangaDS.cia e release/MangaDS.3dsx pronti.")
             else:
                 self.finished.emit(False, f"Build fallita (codice {rc}).")
         except Exception as exc:

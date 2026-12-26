@@ -17,7 +17,7 @@ Serve una console con custom firmware e [FBI](https://www.gamebrew.org/wiki/FBI_
 
 **Con codice QR:** apri FBI, scegli **Remote Install > Scan QR Code** e inquadra questo:
 
-<img src="qr.png" width="260" alt="Codice QR per MangaDS.cia">
+<img src="assets/qr.png" width="260" alt="Codice QR per MangaDS.cia">
 
 **Manualmente:** scarica [MangaDS.cia](https://github.com/NotEther/MangaDS/releases/latest/download/MangaDS.cia), copialo sulla scheda SD e installalo con FBI.
 
@@ -135,7 +135,7 @@ docker build -t mangads-build tools
 docker run --rm -v "$PWD:/work" -w /work mangads-build bash -c "make -j4 && bash tools/make_cia.sh"
 ```
 
-Entrambi generano `MangaDS.cia` per il menu HOME e `MangaDS.3dsx` per l'Homebrew Launcher.
+Entrambi generano `release/MangaDS.cia` per il menu HOME e `release/MangaDS.3dsx` per l'Homebrew Launcher.
 
 Per eseguire i test su PC (serve Python con Pillow per i file di esempio):
 
