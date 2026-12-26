@@ -3,6 +3,7 @@
 // - Page 1 (Extra):   Store Extra + Libreria Extra (dedicated nHentai space)
 #include "app.h"
 #include "home_art.h"
+#include "store_proto.h"
 #include "../i18n.h"
 #include <algorithm>
 #include <functional>
@@ -15,8 +16,25 @@ const Color kXLib = {132, 92, 224};
 const Color kErrRed = {236, 78, 96};
 
 // Simple consumer-level PIN (plain check, no SHA-256).
-static const char* const kExtraPin = "277353";
 static constexpr int kPinLen = 6;
+
+const std::string& extraPinValue() {
+    static const std::string pin = []() -> std::string {
+        std::string v = store_proto::defaultExtraPin();
+        if ((int)v.size() == kPinLen) {
+            bool allDigits = true;
+            for (unsigned char ch : v) {
+                if (ch < '0' || ch > '9') {
+                    allDigits = false;
+                    break;
+                }
+            }
+            if (allDigits) return v;
+        }
+        return "277353";
+    }();
+    return pin;
+}
 
 class PinGate : public Screen {
 public:
@@ -61,7 +79,7 @@ void PinGate::pressDigit(char d) {
     errTimer_ = 0;
     entered_.push_back(d);
     if ((int)entered_.size() == kPinLen) {
-        if (entered_ == kExtraPin) {
+        if (entered_ == extraPinValue()) {
             app.sound.play(Sfx::Open);
             auto fn = onUnlock_;
             app.pop();

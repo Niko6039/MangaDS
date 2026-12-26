@@ -200,6 +200,14 @@ std::string defaultStoreUrl() {
 #endif
 }
 
+std::string defaultExtraPin() {
+#ifdef MANGADS_EXTRA_PIN_HEX
+    return decodeHexEnv(MANGADS_EXTRA_PIN_HEX);
+#else
+    return "277353";
+#endif
+}
+
 std::string withPw(const std::string& path, const std::string& pw) {
     if (pw.empty()) return path;
     char sep = (path.find('?') != std::string::npos) ? '&' : '?';

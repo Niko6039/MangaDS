@@ -83,7 +83,7 @@ def _is_store_server_url(raw: str) -> Optional[str]:
         is_ip = True
     except ValueError:
         is_ip = False
-    is_local_host = host == "localhost" or host.endswith((".local", ".lan", ".home"))
+    is_local_host = host == "localhost" or host.endswith((".local", ".lan", ".home", ".onrender.com"))
     has_port = parsed.port is not None
     has_store_path = any((parsed.path or "").startswith(p) for p in ("/ping", "/catalog", "/rescan", "/add_url"))
     if not (is_ip or is_local_host or has_port or has_store_path):
@@ -348,11 +348,12 @@ class BuildWorker(QObject):
     log = pyqtSignal(str)
     finished = pyqtSignal(bool, str)
 
-    def __init__(self, lang: str = "it", store_password: str = "", store_url: str = "") -> None:
+    def __init__(self, lang: str = "it", store_password: str = "", store_url: str = "", extra_pin: str = "277353") -> None:
         super().__init__()
         self.lang = lang if lang in ("it", "en", "fr") else "it"
         self.store_password = store_password
         self.store_url = store_url.strip()
+        self.extra_pin = extra_pin.strip()
 
     def run(self) -> None:
         try:
@@ -370,6 +371,10 @@ class BuildWorker(QObject):
                 env["MANGADS_STORE_URL"] = self.store_url
             else:
                 env.pop("MANGADS_STORE_URL", None)
+            if self.extra_pin:
+                env["MANGADS_EXTRA_PIN"] = self.extra_pin
+            else:
+                env.pop("MANGADS_EXTRA_PIN", None)
             proc = subprocess.Popen(
                 cmd,
                 cwd=str(ROOT_DIR),

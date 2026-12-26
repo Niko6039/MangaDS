@@ -8,7 +8,8 @@ import json
 import sys
 from typing import Dict, List, Optional, Tuple
 
-from PyQt6.QtCore import QThread
+from PyQt6.QtCore import QRegularExpression, QThread
+from PyQt6.QtGui import QRegularExpressionValidator
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -121,7 +122,7 @@ class BuildGuiWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("MangaDS — Build & Store Configurator (.cia / .3dsx)")
-        self.resize(820, 840)
+        self.resize(840, 880)
         self._presets = self._load_presets()
         self._current_lang: str = "it"
         self._loading_ui: bool = True
@@ -235,20 +236,45 @@ class BuildGuiWindow(QMainWindow):
 
         self.store_pass_edit = QLineEdit()
         self.store_pass_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.store_pass_edit.setPlaceholderText("Password opzionale dello Store (vuota = accesso libero)")
+        self.store_pass_edit.setPlaceholderText("Password HTTP dello Store (vale per Store e Store Extra; vuota = accesso libero)")
+        self.store_pass_edit.setToolTip("Protegge le richieste verso PC / Render sia nello Store normale sia nello Store Extra.")
         self.pass_toggle_btn = QPushButton("Mostra")
         self.pass_toggle_btn.setObjectName("secondaryBtn")
         self.pass_toggle_btn.setCheckable(True)
         self.pass_toggle_btn.setFixedWidth(92)
-        self.pass_toggle_btn.toggled.connect(self._on_toggle_password)
+        self.pass_toggle_btn.toggled.connect(
+            lambda checked: self._toggle_secret(self.store_pass_edit, self.pass_toggle_btn, checked)
+        )
 
         r_pw = QHBoxLayout()
-        l_pw = QLabel("Password Store:")
+        l_pw = QLabel("Password Store Server:")
         l_pw.setFixedWidth(210)
         r_pw.addWidget(l_pw)
         r_pw.addWidget(self.store_pass_edit, 1)
         r_pw.addWidget(self.pass_toggle_btn)
         sl.addLayout(r_pw)
+
+        self.extra_pin_edit = QLineEdit()
+        self.extra_pin_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.extra_pin_edit.setMaxLength(6)
+        self.extra_pin_edit.setValidator(QRegularExpressionValidator(QRegularExpression(r"^\d{0,6}$")))
+        self.extra_pin_edit.setPlaceholderText("PIN 6 cifre su 3DS per sbloccare Store/Libreria Extra (default: 277353)")
+        self.extra_pin_edit.setToolTip("PIN a 6 cifre richiesto sul 3DS premendo L/R nella Home per entrare nella sezione Extra (+18).")
+        self.extra_pin_toggle_btn = QPushButton("Mostra")
+        self.extra_pin_toggle_btn.setObjectName("secondaryBtn")
+        self.extra_pin_toggle_btn.setCheckable(True)
+        self.extra_pin_toggle_btn.setFixedWidth(92)
+        self.extra_pin_toggle_btn.toggled.connect(
+            lambda checked: self._toggle_secret(self.extra_pin_edit, self.extra_pin_toggle_btn, checked)
+        )
+
+        r_pin = QHBoxLayout()
+        l_pin = QLabel("PIN Extra (+18, 6 cifre):")
+        l_pin.setFixedWidth(210)
+        r_pin.addWidget(l_pin)
+        r_pin.addWidget(self.extra_pin_edit, 1)
+        r_pin.addWidget(self.extra_pin_toggle_btn)
+        sl.addLayout(r_pin)
 
         srv_hdr = QHBoxLayout()
         srv_hdr.addWidget(QLabel("Server abilitati nello Store (deseleziona quelli non usati / limitati):"), 1)
@@ -363,6 +389,8 @@ class BuildGuiWindow(QMainWindow):
         cfg_pw = read_store_config_password(STORE_CONFIG_PATH)
         meta_pw = str(store.get("password") or "")
         self.store_pass_edit.setText(cfg_pw if cfg_pw else meta_pw)
+        raw_pin = str(store.get("extra_pin") or "277353").strip()
+        self.extra_pin_edit.setText(raw_pin if len(raw_pin) == 6 and raw_pin.isdigit() else "277353")
         cfg_flags = read_store_server_flags(STORE_CONFIG_PATH)
         meta_servers = store.get("servers") if isinstance(store.get("servers"), dict) else {}
         self._loading_ui = True
@@ -393,10 +421,14 @@ class BuildGuiWindow(QMainWindow):
     def _save_current_preset(self, sync_store_cfg: bool = True) -> None:
         self._stash_current_lang_edits()
         pw = self.store_pass_edit.text()
+        extra_pin = self.extra_pin_edit.text().strip()
+        if not extra_pin:
+            extra_pin = "277353"
         server_flags = self._collect_server_flags()
         self._presets["_store"] = {
             "url": self.store_url_edit.text().strip(),
             "password": pw,
+            "extra_pin": extra_pin,
             "servers": server_flags,
             "auto_deploy_sd": self.sd_deploy_check.isChecked(),
         }
@@ -409,9 +441,10 @@ class BuildGuiWindow(QMainWindow):
         self._stash_current_lang_edits()
         self._load_lang_fields(str(self.lang_combo.currentData() or "it"))
 
-    def _on_toggle_password(self, checked: bool) -> None:
-        self.store_pass_edit.setEchoMode(QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password)
-        self.pass_toggle_btn.setText("Nascondi" if checked else "Mostra")
+    @staticmethod
+    def _toggle_secret(edit: QLineEdit, btn: QPushButton, checked: bool) -> None:
+        edit.setEchoMode(QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password)
+        btn.setText("Nascondi" if checked else "Mostra")
 
     def _on_verify_and_save_links(self) -> None:
         raw_lines = [ln.strip() for ln in self.links_edit.toPlainText().splitlines() if ln.strip()]
@@ -484,6 +517,17 @@ class BuildGuiWindow(QMainWindow):
         self.links_status_box.setHtml("".join(html_rows))
 
     def _on_build(self) -> None:
+        extra_pin = self.extra_pin_edit.text().strip()
+        if extra_pin and (len(extra_pin) != 6 or not extra_pin.isdigit()):
+            QMessageBox.warning(
+                self,
+                "PIN Extra non valido",
+                "Il PIN Extra (+18) deve avere esattamente 6 cifre numeriche (oppure lascialo vuoto per usare 277353).",
+            )
+            return
+        if not extra_pin:
+            extra_pin = "277353"
+            self.extra_pin_edit.setText(extra_pin)
         self._save_current_preset(sync_store_cfg=True)
         code = str(self.lang_combo.currentData() or "it")
         info = self._presets[code]
@@ -493,7 +537,7 @@ class BuildGuiWindow(QMainWindow):
             f"{info['title']} — {info['description']} ({info['author']})"
         )
         self.log_box.appendPlainText(
-            f"[INFO] Store config sincronizzata (password {'attiva' if self.store_pass_edit.text() else 'vuota'})."
+            f"[INFO] Store config sincronizzata (password {'attiva' if self.store_pass_edit.text() else 'vuota'}, PIN Extra configurato)."
         )
         self.build_btn.setEnabled(False)
 
@@ -502,6 +546,7 @@ class BuildGuiWindow(QMainWindow):
             lang=code,
             store_password=self.store_pass_edit.text(),
             store_url=self.store_url_edit.text().strip(),
+            extra_pin=extra_pin,
         )
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
