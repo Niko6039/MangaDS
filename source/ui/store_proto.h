@@ -12,6 +12,11 @@ namespace store_proto {
 constexpr int kDiscPort = 8788;
 constexpr int kDefaultPort = 8787;
 
+struct StoreSourceTab {
+    std::string id;
+    std::string label;
+};
+
 struct StoreItem {
     std::string id, title, source, genres, desc, status, lang, info;
     bool hasCover = false;
@@ -44,6 +49,7 @@ enum class NhMode { Auto = 0, PcOnly = 1, DirectOnly = 2 };
 struct JobReq {
     JobKind kind = JobKind::None;
     int src = 0;
+    std::string srcId;
     int page = 1;
     bool append = false;
     bool directNh = false;
@@ -57,8 +63,11 @@ struct JobReq {
     int manualPort = kDefaultPort;
 };
 
-void loadStoreCfg(std::string& host, int& port, NhMode& nhMode);
-void saveStoreCfg(const std::string& host, int port, NhMode nhMode);
+std::string defaultStorePassword();
+std::string withPw(const std::string& path, const std::string& pw);
+std::vector<StoreSourceTab> parsePingSources(const std::string& pingBody, const char* sdLabel, const char* allLabel);
+void loadStoreCfg(std::string& host, int& port, NhMode& nhMode, std::string& password);
+void saveStoreCfg(const std::string& host, int port, NhMode nhMode, const std::string& password);
 
 std::string unescapeField(const std::string& s);
 std::string xmlTag(const std::string& xml, const char* tag);

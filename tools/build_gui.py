@@ -490,7 +490,7 @@ class BuildGuiWindow(QMainWindow):
         self.build_btn.setEnabled(False)
 
         self._thread = QThread(self)
-        self._worker = BuildWorker(lang=code)
+        self._worker = BuildWorker(lang=code, store_password=self.store_pass_edit.text())
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.log.connect(self.log_box.appendPlainText)

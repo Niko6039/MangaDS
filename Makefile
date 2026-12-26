@@ -53,6 +53,9 @@ ARCH	:=	-march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 MANGADS_LANG	?=	it
 export MANGADS_LANG
 
+MANGADS_STORE_PW_HEX	?=
+export MANGADS_STORE_PW_HEX
+
 LANG_NORM	:=	$(strip $(MANGADS_LANG))
 ifneq (,$(filter en EN,$(LANG_NORM)))
 LANG_DEF	:=	-DMANGADS_LANG_EN
@@ -62,11 +65,16 @@ else
 LANG_DEF	:=	-DMANGADS_LANG_IT
 endif
 
+PW_DEF		:=
+ifneq (,$(strip $(MANGADS_STORE_PW_HEX)))
+PW_DEF		:=	-DMANGADS_STORE_PW_HEX=\"$(strip $(MANGADS_STORE_PW_HEX))\"
+endif
+
 CFLAGS	:=	-g -Wall -Os -mword-relocations \
 			-ffunction-sections -fdata-sections \
 			$(ARCH)
 
-CFLAGS	+=	$(INCLUDE) -D__3DS__ $(LANG_DEF)
+CFLAGS	+=	$(INCLUDE) -D__3DS__ $(LANG_DEF) $(PW_DEF)
 
 CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++17
 

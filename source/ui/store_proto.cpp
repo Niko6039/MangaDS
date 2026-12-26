@@ -1,6 +1,7 @@
 #include "store_proto.h"
 
 #include "../core/library.h"
+#include "../core/net.h"
 #include "../platform.h"
 #include <algorithm>
 #include <cctype>
@@ -98,17 +99,27 @@ void parseLines(const std::vector<uint8_t>& body, std::vector<std::string>& line
     if (!cur.empty()) lines.push_back(cur);
 }
 
-void loadStoreCfg(std::string& host, int& port, NhMode& nhMode) {
+void loadStoreCfg(std::string& host, int& port, NhMode& nhMode, std::string& password) {
     host.clear();
     port = kDefaultPort;
     nhMode = NhMode::Auto;
+    password = defaultStorePassword();
+    bool hasPwLine = false;
     FILE* f = fopen(storeConfigPath().c_str(), "r");
     if (!f) return;
-    char line[192];
+    char line[256];
     while (fgets(line, sizeof line, f)) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n')) line[--len] = '\0';
         char buf[128] = "";
         int v = 0;
-        if (sscanf(line, "nhmode %d", &v) == 1) {
+        if (strncmp(line, "pw ", 3) == 0) {
+            password = line + 3;
+            hasPwLine = true;
+        } else if (strcmp(line, "pw") == 0) {
+            password.clear();
+            hasPwLine = true;
+        } else if (sscanf(line, "nhmode %d", &v) == 1) {
             if (v >= 0 && v <= 2) nhMode = (NhMode)v;
         } else if (host.empty() && sscanf(line, "%127s %d", buf, &v) >= 1 && strcmp(buf, "nhmode") != 0) {
             host = buf;
@@ -116,14 +127,68 @@ void loadStoreCfg(std::string& host, int& port, NhMode& nhMode) {
         }
     }
     fclose(f);
+    if (!hasPwLine && password.empty()) password = defaultStorePassword();
 }
 
-void saveStoreCfg(const std::string& host, int port, NhMode nhMode) {
+void saveStoreCfg(const std::string& host, int port, NhMode nhMode, const std::string& password) {
     FILE* f = fopen(storeConfigPath().c_str(), "w");
     if (!f) return;
     if (!host.empty()) fprintf(f, "%s %d\n", host.c_str(), port);
     fprintf(f, "nhmode %d\n", (int)nhMode);
+    fprintf(f, "pw %s\n", password.c_str());
     fclose(f);
+}
+
+std::string defaultStorePassword() {
+#ifdef MANGADS_STORE_PW_HEX
+    const char* hex = MANGADS_STORE_PW_HEX;
+    std::string out;
+    auto hexVal = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = 0; hex[i] && hex[i + 1]; i += 2) {
+        int hi = hexVal(hex[i]), lo = hexVal(hex[i + 1]);
+        if (hi < 0 || lo < 0) break;
+        out.push_back((char)((hi << 4) | lo));
+    }
+    return out;
+#else
+    return "";
+#endif
+}
+
+std::string withPw(const std::string& path, const std::string& pw) {
+    if (pw.empty()) return path;
+    char sep = (path.find('?') != std::string::npos) ? '&' : '?';
+    return path + sep + "pw=" + net::urlEncode(pw);
+}
+
+std::vector<StoreSourceTab> parsePingSources(const std::string& pingBody, const char* sdLabel, const char* allLabel) {
+    std::vector<StoreSourceTab> out;
+    out.push_back({"sd", sdLabel ? sdLabel : "SD"});
+    size_t pos = pingBody.find("sources=");
+    if (pos == std::string::npos) return out;
+    pos += 8;
+    size_t end = pingBody.find_first_of("\r\n", pos);
+    std::string spec = (end == std::string::npos) ? pingBody.substr(pos) : pingBody.substr(pos, end - pos);
+    size_t cur = 0;
+    while (cur < spec.size()) {
+        size_t comma = spec.find(',', cur);
+        std::string tok = (comma == std::string::npos) ? spec.substr(cur) : spec.substr(cur, comma - cur);
+        size_t col = tok.find(':');
+        if (col != std::string::npos && col > 0) {
+            std::string sid = tok.substr(0, col);
+            std::string lbl = tok.substr(col + 1);
+            if (sid == "all" && allLabel) lbl = allLabel;
+            if (!lbl.empty()) out.push_back({sid, lbl});
+        }
+        if (comma == std::string::npos) break;
+        cur = comma + 1;
+    }
+    return out;
 }
 
 std::string xmlTag(const std::string& xml, const char* tag) {

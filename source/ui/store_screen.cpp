@@ -34,9 +34,6 @@ const int kFootY = 210;
 const size_t kMaxCoverCache = 20;
 const Color kInk = {18, 32, 42};
 
-static const char* const kSrcIds[4] = {"all", "local", "mangaworld", "mangadex"};
-static const char* const kSrcLabels[4] = {i18n::kStoreTabAll, i18n::kStoreTabLocal, i18n::kStoreTabLocalized, "MangaDex"};
-
 class Store : public Screen {
 public:
     Store(App& app, bool nhentaiOnly);
@@ -52,7 +49,8 @@ private:
     void threadMain();
     void dlThreadMain();
     void runDownload(const StoreVol& vol);
-    bool pingServer(const std::string& host, int port, std::string& err, int timeoutMs = 2500);
+    bool pingServer(const std::string& host, int port, std::string& err,
+                    bool& outNeedsAuth, std::vector<StoreSourceTab>& outSources, int timeoutMs = 2500);
     void runJob(const JobReq& req);
     void requestCover(const StoreItem& it);
     void syncCoverCache();
@@ -71,7 +69,12 @@ private:
     void startDownload(const StoreVol& vol);
     void openSearch();
     void openServerMenu();
+    void openSourceMenu();
     void enterManualIp();
+    void enterStorePassword(bool retryCatalog = true);
+    void selectSourceIndex(int idx);
+    std::string currentSrcId() const;
+    std::string currentSrcLabel() const;
     void back();
     int touch(const Input& in);
     const StoreItem* currentItem() const;
@@ -86,9 +89,12 @@ private:
     bool nhUsePc_ = false;
     std::string host_;
     int port_ = kDefaultPort;
+    std::string password_;
     bool connected_ = false;
     bool inDetail_ = false;
-    int src_ = 0;  // 0..3
+    std::vector<StoreSourceTab> sources_;
+    int src_ = 0;
+    int tabOffset_ = 0;
     int page_ = 1;
     bool hasNext_ = false;
     bool loadingMore_ = false;
@@ -136,11 +142,13 @@ private:
     int lastPrepShown_ = -1;
 
     // Completed results handed back to UI thread (guarded by lock_)
-    bool resConnDone_ = false, resConnOk_ = false;
+    bool resConnDone_ = false, resConnOk_ = false, resConnNeedsAuth_ = false;
     std::string resHost_;
     int resPort_ = kDefaultPort;
+    std::vector<StoreSourceTab> resSources_;
     std::string resErr_, resStatus_, resToast_;
     bool resToastBad_ = false;
+    bool resUnauthorized_ = false;
     bool resCatDone_ = false;
     bool resCatAppend_ = false;
     int resCatPage_ = 1;
@@ -165,7 +173,13 @@ private:
 #endif
 
 Store::Store(App& app, bool nhentaiOnly) : Screen(app), nhentaiOnly_(nhentaiOnly) {
-    loadStoreCfg(host_, port_, nhMode_);
+    loadStoreCfg(host_, port_, nhMode_, password_);
+    sources_ = {
+        {"sd", i18n::kStoreTabSd},
+        {"all", i18n::kStoreTabAll},
+        {"mangaworld", i18n::kStoreTabLocalized},
+        {"mangadex", "MangaDex"},
+    };
 #ifdef __3DS__
     LightLock_Init(&lock_);
     LightEvent_Init(&wake_, RESET_ONESHOT);
@@ -280,11 +294,12 @@ void Store::threadMain() {
             continue;
         }
         if (!prefetchId.empty()) {
-            std::string h;
+            std::string h, pw;
             int p;
             S_LOCK();
             h = host_;
             p = port_;
+            pw = password_;
             S_UNLOCK();
             std::vector<uint8_t> body;
             std::map<std::string, std::string> hdr;
@@ -292,7 +307,7 @@ void Store::threadMain() {
             std::string err;
             // Fire-and-forget trigger so the PC starts building queued volumes immediately
             // while the 3DS is still transferring the current volume.
-            net::httpGet(h, p, "/prepare/" + prefetchId, body, hdr, status, err, 4000, 16384);
+            net::httpGet(h, p, withPw("/prepare/" + prefetchId, pw), body, hdr, status, err, 4000, 16384);
             continue;
         }
         if (!covId.empty()) {
@@ -308,7 +323,10 @@ void Store::threadMain() {
 #endif
 }
 
-bool Store::pingServer(const std::string& host, int port, std::string& err, int timeoutMs) {
+bool Store::pingServer(const std::string& host, int port, std::string& err,
+                       bool& outNeedsAuth, std::vector<StoreSourceTab>& outSources, int timeoutMs) {
+    outNeedsAuth = false;
+    outSources.clear();
     if (host.empty()) {
         err = i18n::kStoreNoServer;
         return false;
@@ -316,7 +334,7 @@ bool Store::pingServer(const std::string& host, int port, std::string& err, int 
     std::vector<uint8_t> body;
     std::map<std::string, std::string> hdr;
     int status = 0;
-    if (!net::httpGet(host, port, "/ping", body, hdr, status, err, timeoutMs, 4096)) return false;
+    if (!net::httpGet(host, port, "/ping", body, hdr, status, err, timeoutMs, 8192)) return false;
     if (status != 200) {
         err = i18n::storeInvalidServerHttp(status);
         return false;
@@ -326,22 +344,27 @@ bool Store::pingServer(const std::string& host, int port, std::string& err, int 
         err = i18n::kStoreUnrecognizedResp;
         return false;
     }
+    outNeedsAuth = (text.find("auth=1") != std::string::npos);
+    outSources = parsePingSources(text, i18n::kStoreTabSd, i18n::kStoreTabAll);
     return true;
 }
 
 void Store::runJob(const JobReq& req) {
-    std::string h;
+    std::string h, pw;
     int p;
     NhMode mode;
     S_LOCK();
     h = host_;
     p = port_;
+    pw = password_;
     mode = nhMode_;
     S_UNLOCK();
 
     if (req.kind == JobKind::Connect) {
         std::string err;
         bool ok = false;
+        bool needsAuth = false;
+        std::vector<StoreSourceTab> pingSources;
         std::string targetH = req.manualHost.empty() ? h : req.manualHost;
         int targetP = req.manualHost.empty() ? p : req.manualPort;
         int pingMs = req.fastProbe ? 1200 : 2500;
@@ -351,6 +374,7 @@ void Store::runJob(const JobReq& req) {
             S_LOCK();
             resConnDone_ = true;
             resConnOk_ = false;
+            resConnNeedsAuth_ = false;
             resErr_ = err;
             resStatus_ = i18n::kStoreOffline;
             S_UNLOCK();
@@ -358,12 +382,13 @@ void Store::runJob(const JobReq& req) {
             return;
         }
         if (!req.forceDiscover && !targetH.empty()) {
-            ok = pingServer(targetH, targetP, err, pingMs);
+            ok = pingServer(targetH, targetP, err, needsAuth, pingSources, pingMs);
         }
         if (!ok && req.manualHost.empty()) {
             std::string dh;
             int dp = kDefaultPort;
-            if (net::discover(kDiscPort, dh, dp, discMs) && pingServer(dh, dp, err, pingMs)) {
+            if (net::discover(kDiscPort, dh, dp, discMs) &&
+                pingServer(dh, dp, err, needsAuth, pingSources, pingMs)) {
                 targetH = dh;
                 targetP = dp;
                 ok = true;
@@ -371,13 +396,15 @@ void Store::runJob(const JobReq& req) {
                 err = i18n::kStorePcNotFound;
             }
         }
-        if (ok) saveStoreCfg(targetH, targetP, mode);
+        if (ok) saveStoreCfg(targetH, targetP, mode, pw);
         S_LOCK();
         resConnDone_ = true;
         resConnOk_ = ok;
+        resConnNeedsAuth_ = needsAuth;
         if (ok) {
             host_ = resHost_ = targetH;
             port_ = resPort_ = targetP;
+            resSources_ = std::move(pingSources);
             resErr_.clear();
             resStatus_ = "PC " + targetH;
         } else {
@@ -431,23 +458,26 @@ void Store::runJob(const JobReq& req) {
             hasResult_ = true;
             return;
         }
-        std::string srcId = nhentaiOnly_ ? "nhentai" : kSrcIds[req.src];
-        std::string path = std::string("/catalog?src=") + srcId +
-                           "&q=" + net::urlEncode(req.query) +
-                           "&page=" + std::to_string(std::max(1, req.page)) +
-                           "&lang=" + i18n::kStoreLangCode;
+        std::string srcId = nhentaiOnly_ ? "nhentai" : (req.srcId.empty() ? "all" : req.srcId);
+        std::string path = withPw(std::string("/catalog?src=") + net::urlEncode(srcId) +
+                                      "&q=" + net::urlEncode(req.query) +
+                                      "&page=" + std::to_string(std::max(1, req.page)) +
+                                      "&lang=" + i18n::kStoreLangCode,
+                                  pw);
         std::vector<uint8_t> body;
         std::map<std::string, std::string> hdr;
         int status = 0;
         std::string err;
-        bool ok = net::httpGet(h, p, path, body, hdr, status, err, 15000, 1u << 20);
+        bool ok = net::httpGet(h, p, path, body, hdr, status, err, 20000, 1u << 20);
         std::vector<StoreItem> parsed;
         int gotPage = req.page;
         bool gotNext = false;
+        bool unauthorized = false;
         if (ok && status == 200) {
             parseCatalog(body, parsed, gotPage, gotNext);
         } else if (ok) {
-            err = i18n::storeServerHttpErr(status);
+            unauthorized = (status == 401);
+            err = unauthorized ? std::string(i18n::kStorePasswordRequired) : i18n::storeServerHttpErr(status);
             ok = false;
         }
         std::string firstLine;
@@ -464,6 +494,7 @@ void Store::runJob(const JobReq& req) {
         resCatAppend_ = req.append;
         resCatPage_ = gotPage;
         resCatHasNext_ = gotNext;
+        if (unauthorized) resUnauthorized_ = true;
         if (ok) {
             resItems_ = std::move(parsed);
             resErr_.clear();
@@ -525,7 +556,7 @@ void Store::runJob(const JobReq& req) {
         std::map<std::string, std::string> hdr;
         int status = 0;
         std::string err;
-        bool ok = net::httpGet(h, p, "/item/" + req.itemId, body, hdr, status, err, 15000, 1u << 20);
+        bool ok = net::httpGet(h, p, withPw("/item/" + req.itemId, pw), body, hdr, status, err, 15000, 1u << 20);
         StoreItem item;
         std::vector<StoreVol> vols;
         if (ok && status == 200 && parseItemDetail(body, item, vols)) {
@@ -536,9 +567,12 @@ void Store::runJob(const JobReq& req) {
             resErr_.clear();
             S_UNLOCK();
         } else {
-            if (err.empty()) err = i18n::kStoreDetailsUnavail;
+            bool unauth = (ok && status == 401);
+            if (unauth) err = i18n::kStorePasswordRequired;
+            else if (err.empty()) err = i18n::kStoreDetailsUnavail;
             S_LOCK();
             resItemDone_ = true;
+            if (unauth) resUnauthorized_ = true;
             resToast_ = err;
             resToastBad_ = true;
             S_UNLOCK();
@@ -669,11 +703,12 @@ void Store::runDownload(const StoreVol& vol) {
         hasResult_ = true;
         return;
     }
-    std::string h;
+    std::string h, pw;
     int p;
     S_LOCK();
     h = host_;
     p = port_;
+    pw = password_;
     S_UNLOCK();
 
     downloading_ = true;
@@ -694,7 +729,7 @@ void Store::runDownload(const StoreVol& vol) {
         std::vector<uint8_t> body;
         std::map<std::string, std::string> hdr;
         int status = 0;
-        if (!net::httpGet(h, p, "/prepare/" + vol.id, body, hdr, status, err, 10000, 16384)) {
+        if (!net::httpGet(h, p, withPw("/prepare/" + vol.id, pw), body, hdr, status, err, 10000, 16384)) {
             break;
         }
         std::string text(body.begin(), body.end());
@@ -742,7 +777,7 @@ void Store::runDownload(const StoreVol& vol) {
         std::string finalPath = dir + "/" + filename;
         std::string tmpPath = finalPath + ".part";
         std::map<std::string, std::string> hdr;
-        ok = net::httpDownloadFile(h, p, "/download/" + vol.id, tmpPath, dlDone_, dlTotal_,
+        ok = net::httpDownloadFile(h, p, withPw("/download/" + vol.id, pw), tmpPath, dlDone_, dlTotal_,
                                    cancelDl_, hdr, err, 20000);
         if (ok) {
             remove(finalPath.c_str());
@@ -807,7 +842,7 @@ void Store::switchNhBackend(bool toPc, bool showToast, const std::string& reason
 
 void Store::cycleNhMode() {
     nhMode_ = (NhMode)(((int)nhMode_ + 1) % 3);
-    saveStoreCfg(host_, port_, nhMode_);
+    saveStoreCfg(host_, port_, nhMode_, password_);
     app.sound.play(Sfx::Toggle);
     if (nhMode_ == NhMode::DirectOnly) {
         switchNhBackend(false, true, std::string(i18n::kStoreModePrefix) + i18n::kStoreNhDirectOnly);
@@ -924,8 +959,39 @@ void Store::openSdItem(const StoreItem& it) {
     statusText_ = countText((int)vols_.size(), i18n::kVolumeOne, i18n::kVolumeMany);
 }
 
+std::string Store::currentSrcId() const {
+    if (nhentaiOnly_) return "nhentai";
+    if (sources_.empty() || src_ < 0 || src_ >= (int)sources_.size()) return "sd";
+    return sources_[src_].id;
+}
+
+std::string Store::currentSrcLabel() const {
+    if (nhentaiOnly_) return "nHentai";
+    if (sources_.empty() || src_ < 0 || src_ >= (int)sources_.size()) return "SD";
+    return sources_[src_].label;
+}
+
+void Store::selectSourceIndex(int idx) {
+    if (sources_.empty()) return;
+    int total = (int)sources_.size();
+    src_ = ((idx % total) + total) % total;
+    const int vis = std::min(4, total);
+    if (src_ < tabOffset_) tabOffset_ = src_;
+    if (src_ >= tabOffset_ + vis) tabOffset_ = src_ - vis + 1;
+    tabOffset_ = std::max(0, std::min(tabOffset_, std::max(0, total - vis)));
+    inDetail_ = false;
+    items_.clear();
+    vols_.clear();
+    sel_ = first_ = 0;
+    coverId_.clear();
+    oldCoverId_.clear();
+    errText_.clear();
+    startCatalog(false);
+}
+
 void Store::startCatalog(bool append) {
-    if (!nhentaiOnly_ && src_ == 0) {
+    std::string sid = currentSrcId();
+    if (!nhentaiOnly_ && sid == "sd") {
         loadSdCatalog();
         return;
     }
@@ -950,6 +1016,7 @@ void Store::startCatalog(bool append) {
     JobReq r;
     r.kind = JobKind::Catalog;
     r.src = src_;
+    r.srcId = sid;
     r.directNh = useDirectNh();
     r.query = query_;
     r.page = append ? (page_ + 1) : 1;
@@ -1086,9 +1153,14 @@ const StoreItem* Store::currentItem() const {
 Color Store::sourceColor(const std::string& src) const {
     const Theme& t = app.theme();
     if (nhentaiOnly_) return {186, 98, 245};
-    if (src == "MangaWorld") return t.accent;
+    if (src == "MangaWorld" || src == "MangaWorldAdult") return t.accent;
     if (src == "MangaDex") return {79, 170, 224};
     if (src == "nHentai") return {210, 125, 255};
+    if (src == "MangaPill" || src == "ScanVF") return {34, 197, 94};
+    if (src == "WeebCentral" || src == "FMTeam") return {129, 140, 248};
+    if (src == "MangaKatana" || src == "SushiScan") return {249, 115, 22};
+    if (src == "DynastyScans" || src == "LelScans") return {56, 189, 248};
+    if (src == "NamiComi") return {45, 212, 191};
     return t.misprint;
 }
 
@@ -1114,6 +1186,33 @@ void Store::enterManualIp() {
     }
     inDetail_ = false;
     startConnect(false, h, p);
+}
+
+void Store::enterStorePassword(bool retryCatalog) {
+    std::string out;
+    if (!plat::askText(i18n::kStorePasswordPrompt, password_, out)) return;
+    while (!out.empty() && (out.back() == '\r' || out.back() == '\n')) out.pop_back();
+    password_ = out;
+    S_LOCK();
+    saveStoreCfg(host_, port_, nhMode_, password_);
+    S_UNLOCK();
+    app.toast(i18n::kStorePasswordSaved, App::kGood);
+    if (retryCatalog && connected_ && currentSrcId() != "sd") {
+        startCatalog(false);
+    }
+}
+
+void Store::openSourceMenu() {
+    std::vector<Sheet::Row> rows;
+    rows.reserve(sources_.size());
+    for (int i = 0; i < (int)sources_.size(); i++) {
+        std::string curMark = (i == src_) ? "*" : "";
+        rows.push_back({sources_[i].label, [this, i] {
+                            app.sound.play(Sfx::Toggle);
+                            selectSourceIndex(i);
+                        }, nullptr, nullptr, curMark});
+    }
+    app.push(new Sheet(app, i18n::kStoreChooseSourceTitle, i18n::kStoreChooseSourceNote, std::move(rows)));
 }
 
 void Store::openServerMenu() {
@@ -1152,14 +1251,21 @@ void Store::openServerMenu() {
                                 startConnect(true);
                             }, nullptr});
             rows.push_back({i18n::kStoreEnterIpPort, [this] { enterManualIp(); }, nullptr});
+            rows.push_back({std::string(i18n::kStorePasswordMenu) +
+                                (password_.empty() ? i18n::kStorePasswordEmpty : i18n::kStorePasswordSet),
+                            [this] { enterStorePassword(true); }, nullptr});
         }
         rows.push_back({i18n::kStoreReloadRecent, [this] { inDetail_ = false; query_.clear(); startCatalog(); }, nullptr});
         rows.push_back({i18n::kSettings, [this] { app.push(makeSettings(app)); }, nullptr});
         app.push(new Sheet(app, i18n::kStoreExtraSheetTitle, note, rows));
         return;
     }
+    rows.push_back({std::string(i18n::kStoreSwitchSource) + currentSrcLabel(), [this] { openSourceMenu(); }, nullptr});
     rows.push_back({i18n::kStoreDetectPcWifi, [this] { inDetail_ = false; startConnect(true); }, nullptr});
     rows.push_back({i18n::kStoreEnterIpPort, [this] { enterManualIp(); }, nullptr});
+    rows.push_back({std::string(i18n::kStorePasswordMenu) +
+                        (password_.empty() ? i18n::kStorePasswordEmpty : i18n::kStorePasswordSet),
+                    [this] { enterStorePassword(true); }, nullptr});
     rows.push_back({i18n::kStoreReloadCatalog, [this] { inDetail_ = false; query_.clear(); startCatalog(); }, nullptr});
     rows.push_back({i18n::kSettings, [this] { app.push(makeSettings(app)); }, nullptr});
     app.push(new Sheet(app, i18n::kStoreServerSheetTitle, note, rows));
@@ -1232,11 +1338,32 @@ int Store::touch(const Input& in) {
         return kBoth;
     }
     if (!nhentaiOnly_ && !inDetail_ && startY_ >= kTabsY && startY_ < kTabsY + kTabsH) {
-        int tab = std::min(3, std::max(0, startX_ / 80));
+        int total = (int)sources_.size();
+        if (total > 4) {
+            if (startX_ < 14) {
+                app.sound.play(Sfx::Toggle);
+                selectSourceIndex(src_ - 1);
+                return kBoth;
+            }
+            if (startX_ >= 306) {
+                app.sound.play(Sfx::Toggle);
+                selectSourceIndex(src_ + 1);
+                return kBoth;
+            }
+            int slot = std::min(3, std::max(0, (startX_ - 14) / 73));
+            int tab = tabOffset_ + slot;
+            if (tab < total && tab != src_) {
+                app.sound.play(Sfx::Toggle);
+                selectSourceIndex(tab);
+                return kBoth;
+            }
+            return kNothing;
+        }
+        int tabW = std::max(1, 320 / std::max(1, total));
+        int tab = std::min(total - 1, std::max(0, startX_ / tabW));
         if (tab != src_) {
-            src_ = tab;
             app.sound.play(Sfx::Toggle);
-            startCatalog();
+            selectSourceIndex(tab);
             return kBoth;
         }
         return kNothing;
@@ -1283,18 +1410,21 @@ int Store::update(const Input& in) {
 
     // Drain async results from the network thread.
     if (hasResult_.exchange(false)) {
-        bool cDone, cOk, catDone, catAppend, catHasNext, itDone, covDone, dlDone, dlOk, tBad;
+        bool cDone, cOk, cNeedsAuth, catDone, catAppend, catHasNext, itDone, covDone, dlDone, dlOk, tBad, unauth;
         std::string h, err, st, toast, covId, dlVid;
         int p = kDefaultPort, catPage = 1;
+        std::vector<StoreSourceTab> newSources;
         std::vector<StoreItem> newItems;
         StoreItem newDetail;
         std::vector<StoreVol> newVols;
         CoverImg newCov;
 
         S_LOCK();
-        cDone = resConnDone_; resConnDone_ = false; cOk = resConnOk_;
+        cDone = resConnDone_; resConnDone_ = false; cOk = resConnOk_; cNeedsAuth = resConnNeedsAuth_; resConnNeedsAuth_ = false;
         h = resHost_; p = resPort_; err = resErr_; st = resStatus_;
+        if (cDone) newSources.swap(resSources_);
         toast = resToast_; resToast_.clear(); tBad = resToastBad_;
+        unauth = resUnauthorized_; resUnauthorized_ = false;
         catDone = resCatDone_; resCatDone_ = false;
         catAppend = resCatAppend_; catPage = resCatPage_; catHasNext = resCatHasNext_;
         if (catDone) newItems.swap(resItems_);
@@ -1327,11 +1457,32 @@ int Store::update(const Input& in) {
             } else {
                 connected_ = cOk;
                 errText_ = err;
-                if (src_ != 0) statusText_ = st;
                 if (cOk) {
                     host_ = h;
                     port_ = p;
-                    if (src_ != 0) startCatalog(false);
+                    if (!newSources.empty()) {
+                        std::string prevId = currentSrcId();
+                        sources_ = std::move(newSources);
+                        int matchedIdx = 0;
+                        for (int i = 0; i < (int)sources_.size(); i++) {
+                            if (sources_[i].id == prevId) {
+                                matchedIdx = i;
+                                break;
+                            }
+                        }
+                        src_ = matchedIdx;
+                        int vis = std::min(4, (int)sources_.size());
+                        if (src_ < tabOffset_) tabOffset_ = src_;
+                        if (src_ >= tabOffset_ + vis) tabOffset_ = src_ - vis + 1;
+                        tabOffset_ = std::max(0, std::min(tabOffset_, std::max(0, (int)sources_.size() - vis)));
+                    }
+                    if (currentSrcId() != "sd") {
+                        statusText_ = st;
+                        if (cNeedsAuth && password_.empty()) enterStorePassword(true);
+                        else startCatalog(false);
+                    }
+                } else if (currentSrcId() != "sd") {
+                    statusText_ = st;
                 }
             }
             dirty |= kBoth;
@@ -1364,12 +1515,19 @@ int Store::update(const Input& in) {
                                              : ("\"" + query_ + "\" \xc2\xb7 " + countLabel);
                 errText_.clear();
                 syncCoverCache();
-            } else if (nhentaiOnly_ && nhUsePc_ && nhMode_ == NhMode::Auto) {
+            } else if (nhentaiOnly_ && nhUsePc_ && nhMode_ == NhMode::Auto && !unauth) {
                 switchNhBackend(false, true, i18n::kStorePcDroppedDirect);
             } else {
-                if (!catAppend) errText_ = err;
+                if (!catAppend) {
+                    items_.clear();
+                    errText_ = err;
+                }
                 statusText_ = catAppend ? (host_ + " \xc2\xb7 " + std::to_string(items_.size())) : std::string(i18n::kStoreError);
             }
+            dirty |= kBoth;
+        }
+        if (unauth) {
+            enterStorePassword(true);
             dirty |= kBoth;
         }
         if (itDone) {
@@ -1407,7 +1565,7 @@ int Store::update(const Input& in) {
         }
         if (dlDone) {
             if (dlOk) {
-                if (!nhentaiOnly_ && src_ == 0 && !inDetail_) loadSdCatalog();
+                if (!nhentaiOnly_ && currentSrcId() == "sd" && !inDetail_) loadSdCatalog();
                 else refreshSdFlags();
             }
             dirty |= kBoth;
@@ -1444,14 +1602,13 @@ int Store::update(const Input& in) {
         return kBoth;
     }
     if (!nhentaiOnly_ && !inDetail_ && (in.down & (kL | kR))) {
-        src_ = (src_ + ((in.down & kR) ? 1 : 3)) % 4;
         app.sound.play(Sfx::Toggle);
-        startCatalog();
+        selectSourceIndex(src_ + ((in.down & kR) ? 1 : -1));
         return kBoth;
     }
 
     int total = listCount();
-    if (in.down & kA && total > 0 && (connected_ || src_ == 0 || (inDetail_ && detailItem_.source == "SD"))) {
+    if (in.down & kA && total > 0 && (connected_ || currentSrcId() == "sd" || (inDetail_ && detailItem_.source == "SD"))) {
         app.sound.play(Sfx::Open);
         if (!inDetail_ && sel_ == (int)items_.size()) {
             startCatalog(true);
@@ -1641,12 +1798,13 @@ void Store::drawBottom(Canvas& c) {
     } else if (downloading_.load()) {
         drawDownloadBar(c);
     } else {
+        bool isSd = !nhentaiOnly_ && currentSrcId() == "sd";
         std::string title = inDetail_ ? detailItem_.title
                                       : (nhentaiOnly_ ? ("Extra \xc2\xb7 P." + std::to_string(page_))
-                                                      : (src_ == 0 ? std::string(i18n::kStoreHeaderSd) : (std::string(i18n::kStoreHeaderPagePrefix) + std::to_string(page_))));
+                                                      : (isSd ? std::string(i18n::kStoreHeaderSd) : (currentSrcLabel() + " \xc2\xb7 P." + std::to_string(page_))));
         int sw = textWidth(bodyFont, statusText_);
         c.text(bodyFont, 10, 2, fitText(bodyFont, title, std::max(80, 296 - sw)), t.text);
-        c.text(bodyFont, 310 - sw, 2, statusText_, (connected_ || (!nhentaiOnly_ && src_ == 0)) ? t.dim : t.accent);
+        c.text(bodyFont, 310 - sw, 2, statusText_, (connected_ || isSd) ? t.dim : t.accent);
     }
 
     // Source tabs (catalog) or back hint bar (detail)
@@ -1658,13 +1816,30 @@ void Store::drawBottom(Canvas& c) {
         int lw = textWidth(bodyFont, bar);
         c.text(bodyFont, (320 - lw) / 2, kTabsY + 3, fitText(bodyFont, bar, 304), {255, 255, 255});
     } else if (!inDetail_) {
-        for (int i = 0; i < 4; i++) {
-            bool on = i == src_;
-            int tx = i * 80;
-            if (on) c.fill({tx, kTabsY, 80, kTabsH}, t.accent);
-            int lw = textWidth(bodyFont, kSrcLabels[i]);
-            c.text(bodyFont, tx + (80 - lw) / 2, kTabsY + 3, kSrcLabels[i],
-                   on ? Color{255, 255, 255} : kInk);
+        int totalTabs = (int)sources_.size();
+        if (totalTabs > 4) {
+            int vis = 4;
+            for (int i = 0; i < vis && tabOffset_ + i < totalTabs; i++) {
+                int idx = tabOffset_ + i;
+                bool on = (idx == src_);
+                int tx = 14 + i * 73;
+                if (on) c.fill({tx, kTabsY, 73, kTabsH}, t.accent);
+                std::string lbl = fitText(bodyFont, sources_[idx].label, 68);
+                int lw = textWidth(bodyFont, lbl);
+                c.text(bodyFont, tx + (73 - lw) / 2, kTabsY + 3, lbl, on ? Color{255, 255, 255} : kInk);
+            }
+            c.text(bodyFont, 3, kTabsY + 3, "<", tabOffset_ > 0 ? t.accent : t.dim);
+            c.text(bodyFont, 309, kTabsY + 3, ">", (tabOffset_ + 4 < totalTabs) ? t.accent : t.dim);
+        } else {
+            int tabW = std::max(1, 320 / std::max(1, totalTabs));
+            for (int i = 0; i < totalTabs; i++) {
+                bool on = (i == src_);
+                int tx = i * tabW;
+                if (on) c.fill({tx, kTabsY, tabW, kTabsH}, t.accent);
+                std::string lbl = fitText(bodyFont, sources_[i].label, tabW - 4);
+                int lw = textWidth(bodyFont, lbl);
+                c.text(bodyFont, tx + (tabW - lw) / 2, kTabsY + 3, lbl, on ? Color{255, 255, 255} : kInk);
+            }
         }
     } else {
         std::string sub = detailItem_.source + (detailItem_.lang.empty() ? "" : " \xc2\xb7 " + detailItem_.lang);
@@ -1679,13 +1854,14 @@ void Store::drawBottom(Canvas& c) {
         std::string empty = nhentaiOnly_
                                 ? (busy_.load() ? (nhUsePc_ ? std::string(i18n::kStoreEmptyNhPc) : std::string(i18n::kStoreEmptyNhDoh))
                                                 : (!errText_.empty() ? errText_ : std::string(i18n::kStoreEmptyNhNone)))
-                                : ((src_ == 0 && !inDetail_)
+                                : ((currentSrcId() == "sd" && !inDetail_)
                                        ? std::string(i18n::kStoreEmptySd)
                                        : (busy_.load()
                                               ? std::string(i18n::kStoreEmptyLoading)
-                                              : (connected_ ? (inDetail_ ? std::string(i18n::kStoreEmptyChapters)
-                                                                         : std::string(i18n::kStoreEmptySearch))
-                                                            : std::string(i18n::kStoreEmptyOffline))));
+                                              : (!errText_.empty() ? errText_
+                                                                   : (connected_ ? (inDetail_ ? std::string(i18n::kStoreEmptyChapters)
+                                                                                              : std::string(i18n::kStoreEmptySearch))
+                                                                                 : std::string(i18n::kStoreEmptyOffline)))));
         int y = 96;
         for (const auto& l : wrapText(bodyFont, empty, 280, 4)) {
             int lw = textWidth(bodyFont, l);

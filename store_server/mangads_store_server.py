@@ -1479,15 +1479,7 @@ class StoreBackend:
                 self.volumes[v.id] = v
         return vols
 
-    def search_localized(self, lang: str, query: str, page: int = 1) -> Tuple[List[MangaEntry], bool]:
-        if not (HAS_MULTI_SOURCES and multi_sources is not None and self.session):
-            return [], False
-        enabled_sites = self._enabled_localized_sites()
-        if not enabled_sites:
-            return [], False
-        raw_items, has_next = multi_sources.search_localized_catalog(
-            self.session, lang, query, page=page, enabled_sources=enabled_sites
-        )
+    def _cache_remote_entries(self, raw_items: List[Any]) -> List[MangaEntry]:
         entries: List[MangaEntry] = []
         with self.lock:
             for ri in raw_items:
@@ -1497,7 +1489,62 @@ class StoreBackend:
                     e.volumes = prev.volumes
                 self.items[e.id] = e
                 entries.append(e)
-        return entries, has_next
+        return entries
+
+    def active_sources(self) -> List[Tuple[str, str]]:
+        """Restituisce le sorgenti Store attualmente abilitate secondo store_config.json."""
+        self._maybe_reload_config()
+        out: List[Tuple[str, str]] = [("all", "Tutti")]
+        with self.lock:
+            has_local = bool(self.local_ids)
+        if has_local:
+            out.append(("local", "PC/Fissati"))
+        if self.cfg.get("enable_mangaworld", True):
+            out.append(("mangaworld", "MangaWorld"))
+        if self.cfg.get("enable_mangadex", True):
+            out.append(("mangadex", "MangaDex"))
+        if self.cfg.get("enable_nhentai", True):
+            out.append(("nhentai", "nHentai"))
+        if HAS_MULTI_SOURCES and multi_sources is not None:
+            enabled_sites = self._enabled_localized_sites()
+            for site_name in multi_sources.ALL_LOCALIZED_SOURCES:
+                if site_name in enabled_sites:
+                    label = multi_sources.SOURCE_LABELS.get(site_name, site_name)
+                    out.append((site_name.lower(), label))
+        return out
+
+    def search_localized(self, lang: str, query: str, page: int = 1) -> Tuple[List[MangaEntry], bool]:
+        if not (HAS_MULTI_SOURCES and multi_sources is not None and self.session):
+            return [], False
+        enabled_sites = self._enabled_localized_sites()
+        if not enabled_sites:
+            return [], False
+        raw_items, has_next = multi_sources.search_localized_catalog(
+            self.session, lang, query, page=page, enabled_sources=enabled_sites
+        )
+        return self._cache_remote_entries(raw_items), has_next
+
+    def search_all_enabled_localized(self, query: str, page: int = 1, prefer_lang: str = "it") -> Tuple[List[MangaEntry], bool]:
+        if not (HAS_MULTI_SOURCES and multi_sources is not None and self.session):
+            return [], False
+        enabled_sites = self._enabled_localized_sites()
+        if not enabled_sites:
+            return [], False
+        raw_items, has_next = multi_sources.search_all_enabled_sites(
+            self.session, query, page=page, enabled_sources=enabled_sites, prefer_lang=prefer_lang
+        )
+        return self._cache_remote_entries(raw_items), has_next
+
+    def search_single_multi(self, site_key: str, query: str, page: int = 1, lang: str = "en") -> Tuple[List[MangaEntry], bool]:
+        if not (HAS_MULTI_SOURCES and multi_sources is not None and self.session):
+            return [], False
+        enabled_low = {s.lower() for s in self._enabled_localized_sites()}
+        if site_key.lower() not in enabled_low:
+            return [], False
+        raw_items, has_next = multi_sources.search_single_source(
+            self.session, site_key, query, page=page, lang=lang
+        )
+        return self._cache_remote_entries(raw_items), has_next
 
     # ---- Catalog / item / cover / prepare ----
     def catalog(self, src: str, query: str, page: int = 1, lang: Optional[str] = None) -> Tuple[List[MangaEntry], bool]:
@@ -1510,7 +1557,6 @@ class StoreBackend:
         if active_lang not in ("it", "en", "fr"):
             active_lang = "it"
         out: List[MangaEntry] = []
-        has_next = False
 
         if src == "local":
             matched: List[MangaEntry] = []
@@ -1536,28 +1582,65 @@ class StoreBackend:
                         continue
                     out.append(e)
 
-        if src in ("mangaworld", "localized", "en", "fr"):
+        if src in ("localized", "en", "fr"):
             loc_lang = src if src in ("en", "fr") else active_lang
-            if loc_lang == "it":
-                return self.search_mangaworld(q, page=page)
             return self.search_localized(loc_lang, q, page=page)
 
+        if src == "mangaworld":
+            if self.cfg.get("enable_mangaworld", True):
+                return self.search_mangaworld(q, page=page)
+            if active_lang in ("en", "fr"):
+                return self.search_localized(active_lang, q, page=page)
+            return [], False
+
         if src == "mangadex":
-            # MangaDex resta fisso come catalogo multi-lingua
             return self.search_mangadex(q, page=page, lang_override=active_lang)
 
         if src == "nhentai":
             return self.search_nhentai(q, page=page)
 
-        # src == "all": sorgente localizzata (MangaWorld IT oppure siti EN/FR) + MangaDex fisso
-        if active_lang == "it":
-            loc_items, loc_next = self.search_mangaworld(q, page=page)
-        else:
-            loc_items, loc_next = self.search_localized(active_lang, q, page=page)
-        out.extend(loc_items)
-        md_items, md_next = self.search_mangadex(q, page=page, lang_override=active_lang)
-        out.extend(md_items)
-        has_next = loc_next or md_next
+        if HAS_MULTI_SOURCES and multi_sources is not None:
+            known_sites = {s.lower() for s in multi_sources.ALL_LOCALIZED_SOURCES}
+            if src in known_sites:
+                return self.search_single_multi(src, q, page=page, lang=active_lang)
+
+        # src == "all": esegue in parallelo tutti i server SFW abilitati (MangaWorld + MangaDex + siti EN/FR)
+        buckets: List[List[MangaEntry]] = []
+        has_next = False
+        tasks: List[Tuple[str, Any]] = []
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            if self.cfg.get("enable_mangaworld", True):
+                tasks.append(("mw", ex.submit(self.search_mangaworld, q, page)))
+            if self.cfg.get("enable_mangadex", True):
+                tasks.append(("md", ex.submit(self.search_mangadex, q, page, active_lang)))
+            if self._enabled_localized_sites():
+                tasks.append(("ms", ex.submit(self.search_all_enabled_localized, q, page, active_lang)))
+            for _tag, fut in tasks:
+                try:
+                    items_part, part_next = fut.result()
+                    if items_part:
+                        buckets.append(items_part)
+                    has_next = has_next or part_next
+                except Exception as exc:
+                    print(f"[CATALOG all {_tag}] errore: {exc}")
+
+        if not buckets and self.cfg.get("enable_nhentai", True):
+            nh_items, nh_next = self.search_nhentai(q, page=page)
+            if nh_items:
+                buckets.append(nh_items)
+            has_next = has_next or nh_next
+
+        # Intercala tra MangaWorld, MangaDex e i siti EN/FR per evitare che un solo server monopolizzi pagina 1
+        idx = 0
+        while True:
+            added = False
+            for b in buckets:
+                if idx < len(b):
+                    out.append(b[idx])
+                    added = True
+            if not added:
+                break
+            idx += 1
         return out, has_next
 
     def get_item(self, eid: str) -> Optional[MangaEntry]:

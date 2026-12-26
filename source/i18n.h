@@ -375,9 +375,19 @@ inline std::string errPageDamagedAt(size_t page) {
 
 // ---- Store (store_screen.cpp)
 inline constexpr const char* const kStoreTabAll = I18N_TR("Tutti", "All", "Tous");
+inline constexpr const char* const kStoreTabSd = "SD";
 inline constexpr const char* const kStoreTabLocal = I18N_TR("Locali", "Local", "Locaux");
 inline constexpr const char* const kStoreTabLocalized = I18N_TR("MangaWorld", "EN Sites", "Sites FR");
 inline constexpr const char* const kStoreLangCode = I18N_TR("it", "en", "fr");
+inline constexpr const char* const kStoreSwitchSource = I18N_TR("Server attivo: ", "Active source: ", "Source active : ");
+inline constexpr const char* const kStoreChooseSourceTitle = I18N_TR("Server Store abilitati", "Enabled Store servers", "Serveurs actifs");
+inline constexpr const char* const kStoreChooseSourceNote = I18N_TR("Sorgenti attive dal PC Builder.", "Sources enabled in PC Builder.", "Sources activées dans le PC Builder.");
+inline constexpr const char* const kStorePasswordMenu = I18N_TR("Password Store: ", "Store password: ", "Mot de passe : ");
+inline constexpr const char* const kStorePasswordPrompt = I18N_TR("Password Store PC", "PC Store password", "Mot de passe Store PC");
+inline constexpr const char* const kStorePasswordEmpty = I18N_TR("nessuna", "none", "aucun");
+inline constexpr const char* const kStorePasswordSet = I18N_TR("attiva", "active", "actif");
+inline constexpr const char* const kStorePasswordSaved = I18N_TR("Password Store aggiornata", "Store password updated", "Mot de passe mis à jour");
+inline constexpr const char* const kStorePasswordRequired = I18N_TR("Password Store richiesta (401)", "Store password required (401)", "Mot de passe requis (401)");
 inline constexpr const char* const kStoreFindingPc = I18N_TR("Cerco PC...", "Finding PC...", "Recherche PC...");
 inline constexpr const char* const kStoreConnectingPc = I18N_TR("Connessione PC...", "Connecting PC...", "Connexion PC...");
 inline constexpr const char* const kStorePcOnly3ds = I18N_TR("Store Wi-Fi disponibile solo su 3DS", "Wi-Fi Store available only on 3DS", "Boutique Wi-Fi disponible sur 3DS seul.");

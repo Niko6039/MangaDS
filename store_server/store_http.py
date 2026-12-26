@@ -108,11 +108,23 @@ class StoreHandler(BaseHTTPRequestHandler):
         if path == "/ping":
             with backend.lock:
                 n = len(backend.local_ids)
+            active = backend.active_sources()
+            sources_spec = ",".join(f"{sid}:{lbl}" for sid, lbl in active)
             self._send_text(
-                f"OK\nMANGADS_STORE 1\n{n}\nauth={1 if auth_required else 0}\n",
+                f"OK\nMANGADS_STORE 1\n{n}\nauth={1 if auth_required else 0}\nsources={sources_spec}\n",
                 200,
                 extra_headers={"X-Store-Auth": "1" if auth_required else "0"},
             )
+            return
+
+        if path == "/sources":
+            if not self._require_auth(qs):
+                return
+            active = backend.active_sources()
+            lines = [f"OK {len(active)}"]
+            for sid, lbl in active:
+                lines.append(f"{sid}|{lbl}")
+            self._send_text("\n".join(lines) + "\n")
             return
 
         if path == "/rescan":

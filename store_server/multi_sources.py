@@ -21,6 +21,7 @@ from __future__ import annotations
 import html as html_lib
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote, urljoin, urlparse
@@ -38,6 +39,17 @@ ALL_LOCALIZED_SOURCES: Tuple[str, ...] = (
     "ScanVF",
     "LelScans",
 )
+SOURCE_LABELS: Dict[str, str] = {
+    "DynastyScans": "DynastyScans",
+    "MangaPill": "MangaPill",
+    "WeebCentral": "WeebCentral",
+    "MangaKatana": "MangaKatana",
+    "NamiComi": "NamiComi",
+    "FMTeam": "FMTeam",
+    "SushiScan": "SushiScan",
+    "ScanVF": "Scan-VF",
+    "LelScans": "LelScans",
+}
 
 _UA_HEADERS = {
     "User-Agent": (
@@ -511,6 +523,63 @@ def _search_lelscans(session: Any, query: str, page: int) -> List[RemoteItem]:
     return out
 
 
+def _build_provider_list(
+    session: Any, query: str, page: int, lang: str
+) -> List[Tuple[str, Callable[[], List[RemoteItem]]]]:
+    if lang == "fr":
+        return [
+            ("FMTeam", lambda: _search_fmteam(session, query, page)),
+            ("SushiScan", lambda: _search_sushiscan(session, query, page)),
+            ("ScanVF", lambda: _search_scanvf(session, query, page)),
+            ("LelScans", lambda: _search_lelscans(session, query, page)),
+            ("NamiComi", lambda: _search_namicomi(session, "fr", query, page)),
+        ]
+    return [
+        ("MangaPill", lambda: _search_mangapill(session, query, page)),
+        ("WeebCentral", lambda: _search_weebcentral(session, query, page)),
+        ("MangaKatana", lambda: _search_mangakatana(session, query, page)),
+        ("DynastyScans", lambda: _search_dynasty(session, query, page)),
+        ("NamiComi", lambda: _search_namicomi(session, "en", query, page)),
+    ]
+
+
+def _run_providers_parallel(
+    providers: List[Tuple[str, Callable[[], List[RemoteItem]]]],
+    log_tag: str,
+    max_per_source: int = 0,
+) -> List[RemoteItem]:
+    if not providers:
+        return []
+    per_source: Dict[str, List[RemoteItem]] = {}
+    with ThreadPoolExecutor(max_workers=min(6, len(providers))) as ex:
+        fut_map = {ex.submit(fn): src_name for src_name, fn in providers}
+        for fut in as_completed(fut_map):
+            src_name = fut_map[fut]
+            try:
+                items = fut.result() or []
+                if max_per_source > 0:
+                    items = items[:max_per_source]
+                if items:
+                    per_source[src_name] = items
+            except Exception as exc:
+                print(f"[{log_tag} {src_name}] errore: {exc}")
+
+    # Intercala round-robin per mostrare risultati di tutti i server abilitati fin dalle prime righe
+    ordered_lists = [per_source[name] for name, _ in providers if name in per_source]
+    results: List[RemoteItem] = []
+    idx = 0
+    while True:
+        added = False
+        for lst in ordered_lists:
+            if idx < len(lst):
+                results.append(lst[idx])
+                added = True
+        if not added:
+            break
+        idx += 1
+    return results
+
+
 def search_localized_catalog(
     session: Any,
     lang: str,
@@ -518,33 +587,76 @@ def search_localized_catalog(
     page: int = 1,
     enabled_sources: Optional[Set[str]] = None,
 ) -> Tuple[List[RemoteItem], bool]:
-    """Cerca nei siti localizzati (EN o FR) in sostituzione di MangaWorld, filtrando quelli abilitati."""
+    """Cerca nei siti localizzati (EN o FR) filtrando quelli abilitati."""
     lang = (lang or "en").lower()
-    results: List[RemoteItem] = []
-    if lang == "fr":
-        providers: List[Tuple[str, Callable[[], List[RemoteItem]]]] = [
-            ("FMTeam", lambda: _search_fmteam(session, query, page)),
-            ("SushiScan", lambda: _search_sushiscan(session, query, page)),
-            ("ScanVF", lambda: _search_scanvf(session, query, page)),
-            ("LelScans", lambda: _search_lelscans(session, query, page)),
-            ("NamiComi", lambda: _search_namicomi(session, "fr", query, page)),
-        ]
-    else:
-        providers = [
-            ("MangaPill", lambda: _search_mangapill(session, query, page)),
-            ("WeebCentral", lambda: _search_weebcentral(session, query, page)),
-            ("MangaKatana", lambda: _search_mangakatana(session, query, page)),
-            ("DynastyScans", lambda: _search_dynasty(session, query, page)),
-            ("NamiComi", lambda: _search_namicomi(session, "en", query, page)),
-        ]
-    for src_name, fn in providers:
-        if enabled_sources is not None and src_name not in enabled_sources:
-            continue
-        try:
-            results.extend(fn())
-        except Exception as exc:
-            print(f"[MULTI search {lang} {src_name}] errore: {exc}")
+    providers = [
+        (src_name, fn)
+        for src_name, fn in _build_provider_list(session, query, page, lang)
+        if enabled_sources is None or src_name in enabled_sources
+    ]
+    results = _run_providers_parallel(providers, f"MULTI search {lang}")
     return results, bool(results)
+
+
+def search_all_enabled_sites(
+    session: Any,
+    query: str,
+    page: int = 1,
+    enabled_sources: Optional[Set[str]] = None,
+    prefer_lang: str = "it",
+    max_per_source: int = 6,
+) -> Tuple[List[RemoteItem], bool]:
+    """Cerca in parallelo su tutti i siti EN e FR abilitati (usato in 'Tutti' o quando abilitati)."""
+    nc_lang = "fr" if prefer_lang == "fr" else "en"
+    all_providers: List[Tuple[str, Callable[[], List[RemoteItem]]]] = [
+        ("MangaPill", lambda: _search_mangapill(session, query, page)),
+        ("WeebCentral", lambda: _search_weebcentral(session, query, page)),
+        ("MangaKatana", lambda: _search_mangakatana(session, query, page)),
+        ("DynastyScans", lambda: _search_dynasty(session, query, page)),
+        ("FMTeam", lambda: _search_fmteam(session, query, page)),
+        ("SushiScan", lambda: _search_sushiscan(session, query, page)),
+        ("ScanVF", lambda: _search_scanvf(session, query, page)),
+        ("LelScans", lambda: _search_lelscans(session, query, page)),
+        ("NamiComi", lambda: _search_namicomi(session, nc_lang, query, page)),
+    ]
+    providers = [
+        (src_name, fn)
+        for src_name, fn in all_providers
+        if enabled_sources is None or src_name in enabled_sources
+    ]
+    results = _run_providers_parallel(providers, "MULTI all", max_per_source=max_per_source)
+    return results, bool(results)
+
+
+def search_single_source(
+    session: Any,
+    source_name: str,
+    query: str,
+    page: int = 1,
+    lang: str = "en",
+) -> Tuple[List[RemoteItem], bool]:
+    """Cerca su un singolo sito di multi_sources (es. tab dedicato su 3DS)."""
+    key = (source_name or "").strip().lower()
+    mapping: Dict[str, Callable[[], List[RemoteItem]]] = {
+        "mangapill": lambda: _search_mangapill(session, query, page),
+        "weebcentral": lambda: _search_weebcentral(session, query, page),
+        "mangakatana": lambda: _search_mangakatana(session, query, page),
+        "dynastyscans": lambda: _search_dynasty(session, query, page),
+        "namicomi": lambda: _search_namicomi(session, "fr" if lang == "fr" else "en", query, page),
+        "fmteam": lambda: _search_fmteam(session, query, page),
+        "sushiscan": lambda: _search_sushiscan(session, query, page),
+        "scanvf": lambda: _search_scanvf(session, query, page),
+        "lelscans": lambda: _search_lelscans(session, query, page),
+    }
+    fn = mapping.get(key)
+    if not fn:
+        return [], False
+    try:
+        items = fn() or []
+        return items, bool(items)
+    except Exception as exc:
+        print(f"[MULTI single {key}] errore: {exc}")
+        return [], False
 
 
 # ---- Series & Chapter Loaders ----
