@@ -129,8 +129,11 @@ class StoreHandler(BaseHTTPRequestHandler):
                 n = len(backend.local_ids)
             active = backend.active_sources()
             sources_spec = ",".join(f"{sid}:{lbl}" for sid, lbl in active)
+            extra_active = backend.extra_sources() if hasattr(backend, "extra_sources") else [("nhentai", "nHentai")]
+            extra_spec = ",".join(f"{sid}:{lbl}" for sid, lbl in extra_active)
             self._send_text(
-                f"OK\nMANGADS_STORE 1\n{n}\nauth={1 if auth_required else 0}\nsources={sources_spec}\n",
+                f"OK\nMANGADS_STORE 1\n{n}\nauth={1 if auth_required else 0}\n"
+                f"sources={sources_spec}\nextra_sources={extra_spec}\n",
                 200,
                 extra_headers={"X-Store-Auth": "1" if auth_required else "0"},
             )
@@ -139,7 +142,11 @@ class StoreHandler(BaseHTTPRequestHandler):
         if path == "/sources":
             if not self._require_auth(qs):
                 return
-            active = backend.active_sources()
+            mode = (qs.get("mode") or [""])[0].strip().lower()
+            if mode == "extra" and hasattr(backend, "extra_sources"):
+                active = backend.extra_sources()
+            else:
+                active = backend.active_sources()
             lines = [f"OK {len(active)}"]
             for sid, lbl in active:
                 lines.append(f"{sid}|{lbl}")

@@ -39,6 +39,7 @@ DEFAULT_ENABLED_SITES: Dict[str, bool] = {
 SERVER_CHECKBOX_SPECS: Tuple[Tuple[str, str], ...] = (
     ("enable_mangadex", "MangaDex (IT/EN/FR)"),
     ("enable_mangaworld", "MangaWorld (IT)"),
+    ("enable_mangaworldadult", "MangaWorldAdult (Extra +18)"),
     ("site:MangaPill", "MangaPill (EN)"),
     ("site:WeebCentral", "WeebCentral (EN)"),
     ("site:MangaKatana", "MangaKatana (EN)"),
@@ -59,6 +60,7 @@ PORTABLE_STORE_CONFIG_DEFAULTS: Dict[str, Any] = {
     "store_lang": "it",
     "enable_mangadex": True,
     "enable_mangaworld": True,
+    "enable_mangaworldadult": True,
     "enable_nhentai": True,
     "enabled_sites": dict(DEFAULT_ENABLED_SITES),
     "mangadex_langs": ["it"],
@@ -161,7 +163,7 @@ def read_store_server_flags(path: Path = CONFIG_PATH) -> Dict[str, bool]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
-            for key in ("enable_mangadex", "enable_mangaworld"):
+            for key in ("enable_mangadex", "enable_mangaworld", "enable_mangaworldadult"):
                 if key in data:
                     flags[key] = bool(data[key])
             flags["enable_nhentai"] = True
@@ -178,8 +180,10 @@ def read_store_server_flags(path: Path = CONFIG_PATH) -> Dict[str, bool]:
 def source_to_server_key(source_name: str) -> Optional[str]:
     if source_name == "MangaDex":
         return "enable_mangadex"
-    if source_name in ("MangaWorld", "MangaWorldAdult"):
+    if source_name == "MangaWorld":
         return "enable_mangaworld"
+    if source_name == "MangaWorldAdult":
+        return "enable_mangaworldadult"
     if source_name == "nHentai":
         return "enable_nhentai"
     if source_name in DEFAULT_ENABLED_SITES:
@@ -209,7 +213,7 @@ def sync_store_config_password(
         cfg["store_lang"] = lang
         cfg["mangadex_langs"] = [lang]
     if isinstance(server_flags, dict):
-        for key in ("enable_mangadex", "enable_mangaworld"):
+        for key in ("enable_mangadex", "enable_mangaworld", "enable_mangaworldadult"):
             if key in server_flags:
                 cfg[key] = bool(server_flags[key])
         cfg["enable_nhentai"] = True

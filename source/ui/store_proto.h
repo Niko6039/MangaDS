@@ -88,6 +88,7 @@ std::vector<std::string> parseSuggestLines(const std::vector<uint8_t>& body);
 std::string defaultStorePassword();
 std::string withPw(const std::string& path, const std::string& pw);
 std::vector<StoreSourceTab> parsePingSources(const std::string& pingBody, const char* sdLabel, const char* allLabel);
+std::vector<StoreSourceTab> parsePingExtraSources(const std::string& pingBody, const char* sdLabel);
 void loadStoreCfg(std::string& host, int& port, NhMode& nhMode, std::string& password);
 void saveStoreCfg(const std::string& host, int port, NhMode nhMode, const std::string& password);
 

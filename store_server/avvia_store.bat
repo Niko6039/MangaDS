@@ -3,6 +3,15 @@ chcp 65001 >nul
 setlocal DisableDelayedExpansion
 title MangaDS Store Server
 
+:: ==============================================================================
+:: Opzioni Store Extra:
+::   SHOW_MANGAADULT=    (vuoto = usa store_config.json / Build GUI)
+::   SHOW_MANGAADULT=1   (forza MangaWorldAdult visibile nello Store Extra 3DS)
+::   SHOW_MANGAADULT=0   (nasconde MangaWorldAdult dallo Store Extra 3DS)
+:: Puoi anche passare --show-adult o --hide-adult da riga di comando.
+:: ==============================================================================
+set "SHOW_MANGAADULT="
+
 set "APP_DIR=%~dp0"
 set "PY_CMD="
 
@@ -31,8 +40,12 @@ if not defined PY_CMD (
     )
 )
 
+set "ADULT_ARG="
+if "%SHOW_MANGAADULT%"=="1" set "ADULT_ARG=--show-adult"
+if "%SHOW_MANGAADULT%"=="0" set "ADULT_ARG=--hide-adult"
+
 cd /d "%APP_DIR%"
-%PY_CMD% "%APP_DIR%mangads_store_server.py"
+%PY_CMD% "%APP_DIR%mangads_store_server.py" %ADULT_ARG% %*
 if errorlevel 1 (
     echo.
     echo [ERRORE] Il server si e chiuso con codice %ERRORLEVEL%.

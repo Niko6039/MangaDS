@@ -263,15 +263,15 @@ private:
     void dlThreadMain();
     void runDownload(const StoreVol& vol);
     bool pingServer(const std::string& host, int port, std::string& err,
-                    bool& outNeedsAuth, std::vector<StoreSourceTab>& outSources, int timeoutMs = 2500);
+                    bool& outNeedsAuth, std::vector<StoreSourceTab>& outSources,
+                    std::vector<StoreSourceTab>& outExtraSources, int timeoutMs = 2500);
     void runJob(const JobReq& req);
     void requestCover(const StoreItem& it);
     void syncCoverCache();
     void refreshSdFlags();
     bool useDirectNh() const {
         if (!nhentaiOnly_ || nhUsePc_) return false;
-        std::string sid = currentSrcId();
-        return sid == "nhentai" || sid == "extra";
+        return currentSrcId() == "nhentai";
     }
     const char* nhModeLabel() const;
     void switchNhBackend(bool toPc, bool showToast, const std::string& reason = "");
@@ -372,6 +372,7 @@ private:
     std::string resHost_;
     int resPort_ = kDefaultPort;
     std::vector<StoreSourceTab> resSources_;
+    std::vector<StoreSourceTab> resExtraSources_;
     std::string resErr_, resStatus_, resToast_;
     bool resToastBad_ = false;
     bool resUnauthorized_ = false;
@@ -403,13 +404,19 @@ private:
 Store::Store(App& app, bool nhentaiOnly) : Screen(app), nhentaiOnly_(nhentaiOnly) {
     loadStoreCfg(host_, port_, nhMode_, password_);
     if (nhentaiOnly_) {
-        sources_ = {
-            {"sd", i18n::kStoreTabSd},
-            {"extra", i18n::kStoreTabAll},
-            {"nhentai", "nHentai"},
-            {"mangaworldadult", "MangaAdult"},
-        };
-        src_ = (nhMode_ == NhMode::DirectOnly) ? 2 : 1;
+        if (nhMode_ == NhMode::DirectOnly) {
+            sources_ = {
+                {"sd", i18n::kStoreTabSd},
+                {"nhentai", "nHentai"},
+            };
+        } else {
+            sources_ = {
+                {"sd", i18n::kStoreTabSd},
+                {"nhentai", "nHentai"},
+                {"mangaworldadult", "MangaAdult"},
+            };
+        }
+        src_ = 1;
     } else {
         sources_ = {
             {"sd", i18n::kStoreTabSd},
@@ -562,9 +569,11 @@ void Store::threadMain() {
 }
 
 bool Store::pingServer(const std::string& host, int port, std::string& err,
-                       bool& outNeedsAuth, std::vector<StoreSourceTab>& outSources, int timeoutMs) {
+                       bool& outNeedsAuth, std::vector<StoreSourceTab>& outSources,
+                       std::vector<StoreSourceTab>& outExtraSources, int timeoutMs) {
     outNeedsAuth = false;
     outSources.clear();
+    outExtraSources.clear();
     if (host.empty()) {
         err = i18n::kStoreNoServer;
         return false;
@@ -584,6 +593,7 @@ bool Store::pingServer(const std::string& host, int port, std::string& err,
     }
     outNeedsAuth = (text.find("auth=1") != std::string::npos);
     outSources = parsePingSources(text, i18n::kStoreTabSd, i18n::kStoreTabAll);
+    outExtraSources = parsePingExtraSources(text, i18n::kStoreTabSd);
     return true;
 }
 
@@ -603,6 +613,7 @@ void Store::runJob(const JobReq& req) {
         bool ok = false;
         bool needsAuth = false;
         std::vector<StoreSourceTab> pingSources;
+        std::vector<StoreSourceTab> pingExtraSources;
         std::string targetH = req.manualHost.empty() ? h : req.manualHost;
         int targetP = req.manualHost.empty() ? p : req.manualPort;
         int pingMs = req.fastProbe ? 1200 : 2500;
@@ -620,13 +631,13 @@ void Store::runJob(const JobReq& req) {
             return;
         }
         if (!req.forceDiscover && !targetH.empty()) {
-            ok = pingServer(targetH, targetP, err, needsAuth, pingSources, pingMs);
+            ok = pingServer(targetH, targetP, err, needsAuth, pingSources, pingExtraSources, pingMs);
         }
         if (!ok && req.manualHost.empty()) {
             std::string dh;
             int dp = kDefaultPort;
             if (net::discover(kDiscPort, dh, dp, discMs) &&
-                pingServer(dh, dp, err, needsAuth, pingSources, pingMs)) {
+                pingServer(dh, dp, err, needsAuth, pingSources, pingExtraSources, pingMs)) {
                 targetH = dh;
                 targetP = dp;
                 ok = true;
@@ -643,6 +654,7 @@ void Store::runJob(const JobReq& req) {
             host_ = resHost_ = targetH;
             port_ = resPort_ = targetP;
             resSources_ = std::move(pingSources);
+            resExtraSources_ = std::move(pingExtraSources);
             resErr_.clear();
             resStatus_ = "PC " + targetH;
         } else {
@@ -702,7 +714,7 @@ void Store::runJob(const JobReq& req) {
             hasResult_ = true;
             return;
         }
-        std::string srcId = req.srcId.empty() ? (nhentaiOnly_ ? "extra" : "all") : req.srcId;
+        std::string srcId = req.srcId.empty() ? (nhentaiOnly_ ? "nhentai" : "all") : req.srcId;
         std::string reqLang = req.filters.lang.empty()
                                   ? (nhentaiOnly_ ? std::string("") : std::string(i18n::kStoreLangCode))
                                   : req.filters.lang;
@@ -1125,8 +1137,16 @@ const char* Store::nhModeLabel() const {
 
 void Store::switchNhBackend(bool toPc, bool showToast, const std::string& reason) {
     nhUsePc_ = toPc;
-    if (!toPc && currentSrcId() != "sd" && currentSrcId() != "nhentai") {
-        src_ = 2;
+    if (!toPc) {
+        std::string cur = currentSrcId();
+        if (sources_.size() > 2) {
+            sources_ = {
+                {"sd", i18n::kStoreTabSd},
+                {"nhentai", "nHentai"},
+            };
+            tabOffset_ = 0;
+        }
+        src_ = (cur == "sd") ? 0 : 1;
     }
     if (currentSrcId() != "sd") {
         items_.clear();
@@ -1166,10 +1186,20 @@ void Store::cycleNhMode() {
     if (nhMode_ == NhMode::DirectOnly) {
         switchNhBackend(false, true, std::string(i18n::kStoreModePrefix) + i18n::kStoreNhDirectOnly);
     } else if (nhMode_ == NhMode::PcOnly) {
+        if (sources_.size() <= 2) {
+            std::string cur = currentSrcId();
+            sources_ = {{"sd", i18n::kStoreTabSd}, {"nhentai", "nHentai"}, {"mangaworldadult", "MangaAdult"}};
+            src_ = (cur == "sd") ? 0 : 1;
+        }
         nhUsePc_ = true;
         startConnect(host_.empty());
         app.toast(std::string(i18n::kStoreModePrefix) + i18n::kStoreNhPcOnly, App::kQuiet);
     } else {
+        if (sources_.size() <= 2) {
+            std::string cur = currentSrcId();
+            sources_ = {{"sd", i18n::kStoreTabSd}, {"nhentai", "nHentai"}, {"mangaworldadult", "MangaAdult"}};
+            src_ = (cur == "sd") ? 0 : 1;
+        }
         nhUsePc_ = false;
         startConnect(host_.empty());
         app.toast(std::string(i18n::kStoreModePrefix) + i18n::kStoreNhAuto, App::kQuiet);
@@ -1364,12 +1394,12 @@ void Store::activateVolume(int idx) {
 }
 
 std::string Store::currentSrcId() const {
-    if (sources_.empty() || src_ < 0 || src_ >= (int)sources_.size()) return nhentaiOnly_ ? "extra" : "sd";
+    if (sources_.empty() || src_ < 0 || src_ >= (int)sources_.size()) return nhentaiOnly_ ? "nhentai" : "sd";
     return sources_[src_].id;
 }
 
 std::string Store::currentSrcLabel() const {
-    if (sources_.empty() || src_ < 0 || src_ >= (int)sources_.size()) return nhentaiOnly_ ? "Extra" : "SD";
+    if (sources_.empty() || src_ < 0 || src_ >= (int)sources_.size()) return nhentaiOnly_ ? "nHentai" : "SD";
     return sources_[src_].label;
 }
 
@@ -1889,6 +1919,16 @@ void Store::openFilterMenu() {
                             }
                             openFilterMenu();
                         }, nullptr});
+    } else if (nhentaiOnly_ && currentSrcId() == "mangaworldadult") {
+        rows.push_back({i18n::kStoreFilterStarsLabel, [this] {
+                            filters_.ratingLevel = (filters_.ratingLevel + 1) % 5;
+                            app.sound.play(Sfx::Toggle);
+                        }, [this]() -> std::string {
+                            static const char* const labels[5] = {i18n::kStoreStarsAny, "* 6+", "* 7+", "* 8+", "* 9+"};
+                            return labels[std::max(0, std::min(4, filters_.ratingLevel))];
+                        }});
+        std::string gVal = filters_.terms.empty() ? i18n::kStoreLangAll : (std::to_string(filters_.terms.size()) + " sel.");
+        rows.push_back({std::string(i18n::kStoreFilterGenresLabel), [this] { openTermsGrid(); }, nullptr, nullptr, gVal});
     } else {
         rows.push_back({i18n::kStoreFilterStarsLabel, [this] {
                             filters_.ratingLevel = (filters_.ratingLevel + 1) % 5;
@@ -2186,6 +2226,7 @@ int Store::update(const Input& in) {
         std::string h, err, st, toast, covId, dlVid;
         int p = kDefaultPort, catPage = 1;
         std::vector<StoreSourceTab> newSources;
+        std::vector<StoreSourceTab> newExtraSources;
         std::vector<StoreItem> newItems;
         StoreItem newDetail;
         std::vector<StoreVol> newVols;
@@ -2195,7 +2236,10 @@ int Store::update(const Input& in) {
         S_LOCK();
         cDone = resConnDone_; resConnDone_ = false; cOk = resConnOk_; cNeedsAuth = resConnNeedsAuth_; resConnNeedsAuth_ = false;
         h = resHost_; p = resPort_; err = resErr_; st = resStatus_;
-        if (cDone) newSources.swap(resSources_);
+        if (cDone) {
+            newSources.swap(resSources_);
+            newExtraSources.swap(resExtraSources_);
+        }
         toast = resToast_; resToast_.clear(); tBad = resToastBad_;
         unauth = resUnauthorized_; resUnauthorized_ = false;
         catDone = resCatDone_; resCatDone_ = false;
@@ -2219,6 +2263,22 @@ int Store::update(const Input& in) {
                     connected_ = true;
                     errText_.clear();
                     statusText_ = "PC " + h;
+                    if (!newExtraSources.empty()) {
+                        std::string prevId = currentSrcId();
+                        sources_ = std::move(newExtraSources);
+                        int matchedIdx = std::min(1, (int)sources_.size() - 1);
+                        for (int i = 0; i < (int)sources_.size(); i++) {
+                            if (sources_[i].id == prevId) {
+                                matchedIdx = i;
+                                break;
+                            }
+                        }
+                        src_ = std::max(0, matchedIdx);
+                        int vis = std::min(4, (int)sources_.size());
+                        if (src_ < tabOffset_) tabOffset_ = src_;
+                        if (src_ >= tabOffset_ + vis) tabOffset_ = src_ - vis + 1;
+                        tabOffset_ = std::max(0, std::min(tabOffset_, std::max(0, (int)sources_.size() - vis)));
+                    }
                     if (cNeedsAuth && password_.empty()) {
                         nhUsePc_ = true;
                         enterStorePassword(true);

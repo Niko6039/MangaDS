@@ -8,9 +8,11 @@ per il Nintendo 3DS (niente TLS/JSON pesante sulla console).
 
 from __future__ import annotations
 
+import argparse
 import hmac
 import html as html_lib
 import json
+import os
 import re
 import socket
 import sys
@@ -139,8 +141,11 @@ _MD_AGE_RATING_MAP = {
 
 
 class StoreBackend:
-    def __init__(self, cfg: Dict[str, Any]) -> None:
+    def __init__(self, cfg: Dict[str, Any], adult_override: Optional[bool] = None) -> None:
         self.cfg = cfg
+        self._adult_override = adult_override
+        if adult_override is not None:
+            self.cfg["enable_mangaworldadult"] = bool(adult_override)
         raw_cache = Path(cfg.get("cache_dir") or "cache")
         self.cache_dir = raw_cache if raw_cache.is_absolute() else (BASE_DIR / raw_cache)
         self.covers_dir = self.cache_dir / "covers"
@@ -161,7 +166,8 @@ class StoreBackend:
         self.jobs: Dict[str, PrepareJob] = {}
         self.local_ids: List[str] = []
         self.pinned_urls: List[str] = self._load_pinned()
-        self.mw_scraper = MangaWorldScraper(timeout=25) if (HAS_MANGAWORLD and cfg.get("enable_mangaworld", True)) else None
+        need_mw = cfg.get("enable_mangaworld", True) or cfg.get("enable_mangaworldadult", True)
+        self.mw_scraper = MangaWorldScraper(timeout=25) if (HAS_MANGAWORLD and need_mw) else None
         self.session = requests.Session() if HAS_REQUESTS else None
         if self.session:
             self.session.headers.update({"User-Agent": "MangaDS-Store/1.0"})
@@ -260,13 +266,16 @@ class StoreBackend:
                         self.cfg["mangadex_langs"] = loaded["mangadex_langs"]
                     if isinstance(loaded.get("local_dirs"), list):
                         self.cfg["local_dirs"] = loaded["local_dirs"]
-                    for flag in ("enable_mangadex", "enable_mangaworld"):
+                    for flag in ("enable_mangadex", "enable_mangaworld", "enable_mangaworldadult"):
                         if flag in loaded:
                             self.cfg[flag] = bool(loaded[flag])
+                    if self._adult_override is not None:
+                        self.cfg["enable_mangaworldadult"] = bool(self._adult_override)
                     self.cfg["enable_nhentai"] = True
                     if "enabled_sites" in loaded:
                         self.cfg["enabled_sites"] = _merge_enabled_sites(loaded.get("enabled_sites"))
-                    if self.cfg.get("enable_mangaworld", True) and self.mw_scraper is None and HAS_MANGAWORLD:
+                    need_mw = self.cfg.get("enable_mangaworld", True) or self.cfg.get("enable_mangaworldadult", True)
+                    if need_mw and self.mw_scraper is None and HAS_MANGAWORLD:
                         self.mw_scraper = MangaWorldScraper(timeout=25)
             except Exception:
                 pass
@@ -1736,6 +1745,14 @@ class StoreBackend:
                     out.append((site_name.lower(), label))
         return out
 
+    def extra_sources(self) -> List[Tuple[str, str]]:
+        """Restituisce le sorgenti dello Store Extra (+18) abilitate."""
+        self._maybe_reload_config()
+        out: List[Tuple[str, str]] = [("nhentai", "nHentai")]
+        if self.cfg.get("enable_mangaworldadult", True):
+            out.append(("mangaworldadult", "MangaAdult"))
+        return out
+
     def search_localized(
         self,
         lang: str,
@@ -2443,25 +2460,59 @@ class StoreBackend:
                 self.prep_sem.release()
 
 
+class StoreHTTPServer(ThreadingHTTPServer):
+    """Server HTTP con bind esclusivo su Windows per evitare doppie istanze fantasma sulla stessa porta."""
+
+    allow_reuse_address = False
+
+    def server_bind(self) -> None:
+        if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
+        super().server_bind()
+
+
+def _parse_adult_override(argv: List[str]) -> Optional[bool]:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--show-adult", "--adult", dest="show_adult", action="store_true")
+    parser.add_argument("--hide-adult", "--no-adult", dest="hide_adult", action="store_true")
+    ns, _ = parser.parse_known_args(argv)
+    if ns.hide_adult:
+        return False
+    if ns.show_adult:
+        return True
+    env_val = (os.environ.get("MANGADS_ENABLE_MANGAWORLDADULT") or "").strip().lower()
+    if env_val in ("0", "false", "no", "off"):
+        return False
+    if env_val in ("1", "true", "yes", "on"):
+        return True
+    return None
+
+
 BACKEND: Optional[StoreBackend] = None
 
 
 def main() -> None:
     global BACKEND
     cfg = load_config()
+    adult_override = _parse_adult_override(sys.argv[1:])
     port = int(cfg["port"])
     disc_port = int(cfg["discovery_port"])
-    BACKEND = StoreBackend(cfg)
+    BACKEND = StoreBackend(cfg, adult_override=adult_override)
     StoreHandler.backend = BACKEND
 
     threading.Thread(target=run_discovery, args=(port, disc_port), daemon=True).start()
     ip = get_lan_ip()
+    mwa_on = bool(BACKEND.cfg.get("enable_mangaworldadult", True))
     print("=" * 56)
     print("  MangaDS Store Server attivo!")
     print(f"  Indirizzo 3DS : {ip}:{port}")
     print(f"  Pagina web PC : http://{ip}:{port}/")
     print(f"  Discovery UDP : porta {disc_port}")
     print(f"  Password Store: {'attiva' if BACKEND.expected_password() else 'nessuna (accesso libero)'}")
+    print(f"  Store Extra   : nHentai=attivo | MangaAdult={'visibile' if mwa_on else 'nascosto'}")
     print(f"  Locali trovati: {len(BACKEND.local_ids)}")
     print(f"  PIL={HAS_PIL}  requests={HAS_REQUESTS}  DoH={HAS_DOH}  MW={HAS_MANGAWORLD}")
     local_dirs = cfg.get("local_dirs") or []
@@ -2476,7 +2527,12 @@ def main() -> None:
     print("=" * 56)
 
     handler_cls = make_store_handler(BACKEND)
-    srv = ThreadingHTTPServer(("0.0.0.0", port), handler_cls)
+    try:
+        srv = StoreHTTPServer(("0.0.0.0", port), handler_cls)
+    except OSError as exc:
+        print(f"\n[ERRORE] Impossibile aprire la porta {port}: {exc}")
+        print("[INFO] Chiudi eventuali altre finestre/istanze di MangaDS_Store.exe gia' aperte e riprova.")
+        sys.exit(1)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

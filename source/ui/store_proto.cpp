@@ -188,11 +188,19 @@ std::string withPw(const std::string& path, const std::string& pw) {
 std::vector<StoreSourceTab> parsePingSources(const std::string& pingBody, const char* sdLabel, const char* allLabel) {
     std::vector<StoreSourceTab> out;
     out.push_back({"sd", sdLabel ? sdLabel : "SD"});
-    size_t pos = pingBody.find("sources=");
-    if (pos == std::string::npos) return out;
-    pos += 8;
-    size_t end = pingBody.find_first_of("\r\n", pos);
-    std::string spec = (end == std::string::npos) ? pingBody.substr(pos) : pingBody.substr(pos, end - pos);
+    size_t curLine = 0;
+    std::string spec;
+    while (curLine < pingBody.size()) {
+        size_t nl = pingBody.find_first_of("\r\n", curLine);
+        std::string line = (nl == std::string::npos) ? pingBody.substr(curLine) : pingBody.substr(curLine, nl - curLine);
+        if (line.rfind("sources=", 0) == 0) {
+            spec = line.substr(8);
+            break;
+        }
+        if (nl == std::string::npos) break;
+        curLine = nl + 1;
+    }
+    if (spec.empty()) return out;
     size_t cur = 0;
     while (cur < spec.size()) {
         size_t comma = spec.find(',', cur);
@@ -203,6 +211,40 @@ std::vector<StoreSourceTab> parsePingSources(const std::string& pingBody, const 
             std::string lbl = tok.substr(col + 1);
             if (sid == "all" && allLabel) lbl = allLabel;
             if (!lbl.empty()) out.push_back({sid, lbl});
+        }
+        if (comma == std::string::npos) break;
+        cur = comma + 1;
+    }
+    return out;
+}
+
+std::vector<StoreSourceTab> parsePingExtraSources(const std::string& pingBody, const char* sdLabel) {
+    std::vector<StoreSourceTab> out;
+    out.push_back({"sd", sdLabel ? sdLabel : "SD"});
+    size_t curLine = 0;
+    std::string spec;
+    while (curLine < pingBody.size()) {
+        size_t nl = pingBody.find_first_of("\r\n", curLine);
+        std::string line = (nl == std::string::npos) ? pingBody.substr(curLine) : pingBody.substr(curLine, nl - curLine);
+        if (line.rfind("extra_sources=", 0) == 0) {
+            spec = line.substr(14);
+            break;
+        }
+        if (nl == std::string::npos) break;
+        curLine = nl + 1;
+    }
+    if (spec.empty()) return out;
+    size_t cur = 0;
+    while (cur < spec.size()) {
+        size_t comma = spec.find(',', cur);
+        std::string tok = (comma == std::string::npos) ? spec.substr(cur) : spec.substr(cur, comma - cur);
+        size_t col = tok.find(':');
+        if (col != std::string::npos && col > 0) {
+            std::string sid = tok.substr(0, col);
+            std::string lbl = tok.substr(col + 1);
+            if (sid != "extra" && sid != "all" && !lbl.empty()) {
+                out.push_back({sid, lbl});
+            }
         }
         if (comma == std::string::npos) break;
         cur = comma + 1;
