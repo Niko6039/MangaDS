@@ -2219,7 +2219,12 @@ int Store::update(const Input& in) {
                     connected_ = true;
                     errText_.clear();
                     statusText_ = "PC " + h;
-                    switchNhBackend(true, true, std::string(i18n::kStoreConnectedPcPrefix) + h);
+                    if (cNeedsAuth && password_.empty()) {
+                        nhUsePc_ = true;
+                        enterStorePassword(true);
+                    } else {
+                        switchNhBackend(true, true, std::string(i18n::kStoreConnectedPcPrefix) + h);
+                    }
                 } else if (nhMode_ == NhMode::Auto) {
                     connected_ = true;
                     switchNhBackend(false, true, i18n::kStorePcOfflineDirect);
