@@ -6,7 +6,7 @@ from __future__ import annotations
 import html as html_lib
 import json
 import sys
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from PyQt6.QtCore import QThread
 from PyQt6.QtWidgets import (
@@ -145,11 +145,15 @@ class BuildGuiWindow(QMainWindow):
         self.sd_deploy_check.setChecked(True)
         self.sd_deploy_check.toggled.connect(self._on_sd_deploy_toggled)
         self.sd_status_label = QLabel("")
+        self.sd_detect_btn = QPushButton("Rileva SD")
+        self.sd_detect_btn.setObjectName("miniBtn")
+        self.sd_detect_btn.clicked.connect(self._refresh_sd_status)
         self.sd_refresh_btn = QPushButton("Aggiorna SD")
-        self.sd_refresh_btn.setObjectName("miniBtn")
-        self.sd_refresh_btn.clicked.connect(self._refresh_sd_status)
+        self.sd_refresh_btn.setObjectName("secondaryBtn")
+        self.sd_refresh_btn.clicked.connect(self._on_update_sd_clicked)
         sd_row.addWidget(self.sd_deploy_check, 1)
         sd_row.addWidget(self.sd_status_label)
+        sd_row.addWidget(self.sd_detect_btn)
         sd_row.addWidget(self.sd_refresh_btn)
         main.addLayout(sd_row)
 
@@ -500,6 +504,39 @@ class BuildGuiWindow(QMainWindow):
         self._worker.finished.connect(self._thread.quit)
         self._thread.start()
 
+    def _deploy_release_to_sd(self) -> Tuple[Optional[str], Optional[str]]:
+        target = self._refresh_sd_status()
+        if target is None:
+            self.log_box.appendPlainText("[SD] Nessuna SD 3DS rilevata: file comunque pronti in release/.")
+            return None, None
+        try:
+            deployed = deploy_build_to_sd(target.root, RELEASE_DIR)
+            lines = [f"Copiati su SD {target.root} ({target.label}):"]
+            for item in deployed:
+                status_tag = "sostituito" if item["replaced"] else "nuovo"
+                self.log_box.appendPlainText(
+                    f"[SD] {item['dst']} ({status_tag}, {item['size']} byte, SHA256 OK)"
+                )
+                lines.append(f"- {item['dst']} ({status_tag})")
+            return "\n".join(lines), None
+        except Exception as exc:
+            err = f"Errore copia su SD ({target.root}): {exc}"
+            self.log_box.appendPlainText(f"[SD ERRORE] {err}")
+            return None, err
+
+    def _on_update_sd_clicked(self) -> None:
+        summary, err = self._deploy_release_to_sd()
+        if err:
+            QMessageBox.warning(self, "Errore invio su SD", err)
+        elif summary is None:
+            QMessageBox.warning(
+                self,
+                "SD non rilevata",
+                "Nessuna SD 3DS rilevata.\nInserisci la microSD nel PC e riprova.",
+            )
+        else:
+            QMessageBox.information(self, "SD aggiornata", summary)
+
     def _on_build_done(self, ok: bool, msg: str) -> None:
         self.build_btn.setEnabled(True)
         self.log_box.appendPlainText(f"[{'OK' if ok else 'ERRORE'}] {msg}")
@@ -509,26 +546,14 @@ class BuildGuiWindow(QMainWindow):
 
         final_msg = msg
         if self.sd_deploy_check.isChecked():
-            target = self._refresh_sd_status()
-            if target is None:
-                self.log_box.appendPlainText("[SD] Nessuna SD 3DS rilevata: file comunque pronti in release/.")
-                final_msg += "\n\nNessuna SD 3DS rilevata: file salvati solo in release/."
+            summary, err = self._deploy_release_to_sd()
+            if err:
+                QMessageBox.warning(self, "Build OK, errore copia SD", f"{msg}\n\n{err}")
+                return
+            if summary:
+                final_msg += "\n\n" + summary
             else:
-                try:
-                    deployed = deploy_build_to_sd(target.root, RELEASE_DIR)
-                    lines = [f"Copiati su SD {target.root} ({target.label}):"]
-                    for item in deployed:
-                        status_tag = "sostituito" if item["replaced"] else "nuovo"
-                        self.log_box.appendPlainText(
-                            f"[SD] {item['dst']} ({status_tag}, {item['size']} byte, SHA256 OK)"
-                        )
-                        lines.append(f"- {item['dst']} ({status_tag})")
-                    final_msg += "\n\n" + "\n".join(lines)
-                except Exception as exc:
-                    err = f"Errore copia su SD ({target.root}): {exc}"
-                    self.log_box.appendPlainText(f"[SD ERRORE] {err}")
-                    QMessageBox.warning(self, "Build OK, errore copia SD", f"{msg}\n\n{err}")
-                    return
+                final_msg += "\n\nNessuna SD 3DS rilevata: file salvati solo in release/."
 
         QMessageBox.information(self, "Build completata", final_msg)
 
