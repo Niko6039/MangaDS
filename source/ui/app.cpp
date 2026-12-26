@@ -121,8 +121,10 @@ void drawDots(Canvas& c, int x, int y, int count, int done, int total, Color on,
 // ---- Sheet
 static const int kRowH = 30, kMaxRows = 5;
 
-Sheet::Sheet(App& app, const std::string& title, const std::string& note, std::vector<Row> rows)
-    : Screen(app), title_(title), note_(wrapText(bodyFont, note, 296, 3)), rows_(std::move(rows)) {
+Sheet::Sheet(App& app, const std::string& title, const std::string& note, std::vector<Row> rows,
+             std::function<void()> onClose)
+    : Screen(app), title_(title), note_(wrapText(bodyFont, note, 296, 3)), rows_(std::move(rows)),
+      onClose_(std::move(onClose)) {
     shown_ = std::min((int)rows_.size(), note_.size() > 1 ? kMaxRows - 1 : kMaxRows);
 }
 
@@ -161,8 +163,10 @@ int Sheet::update(const Input& in) {
     int dirty = app.ease(slide_, 1, 0.4f) ? kBottom : kNothing;
     int n = (int)rows_.size(), old = sel_;
     if (in.down & kB) {
+        auto oc = onClose_;
         app.sound.play(Sfx::Back);
         app.pop();
+        if (oc) oc();
         return kBoth;
     }
     if (in.down & kA) return choose(sel_);
@@ -183,8 +187,10 @@ int Sheet::update(const Input& in) {
         int i = pressed_;
         pressed_ = -1;
         if (i == -3) {
+            auto oc = onClose_;
             app.sound.play(Sfx::Back);
             app.pop();
+            if (oc) oc();
             return kBoth;
         }
         if (i >= 0) return choose(i);

@@ -67,6 +67,7 @@ void parseVolKv(const std::string& line, StoreVol& v) {
     else if (k == "filename") v.filename = unescapeField(val);
     else if (k == "size") v.size = strtoull(val.c_str(), nullptr, 10);
     else if (k == "pages") v.pages = atoi(val.c_str());
+    else if (k == "chapters") v.chapters = atoi(val.c_str());
 }
 
 }  // namespace

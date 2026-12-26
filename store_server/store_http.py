@@ -210,6 +210,7 @@ class StoreHandler(BaseHTTPRequestHandler):
                         f"filename={clean_field(v.filename, 90)}",
                         f"size={v.size}",
                         f"pages={v.pages}",
+                        f"chapters={v.chapters}",
                         "@END",
                     ]
                 )

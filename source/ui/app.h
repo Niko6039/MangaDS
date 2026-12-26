@@ -99,7 +99,8 @@ public:
         int* level = nullptr;                          // or a volume from 0 to 5
         std::string hint = "";                         // or plain text on the right
     };
-    Sheet(App& app, const std::string& title, const std::string& note, std::vector<Row> rows);
+    Sheet(App& app, const std::string& title, const std::string& note, std::vector<Row> rows,
+          std::function<void()> onClose = nullptr);
     int update(const Input& in) override;
     void draw(Canvas& top, Canvas& bottom) override;
     bool overlay() const override { return true; }
@@ -115,6 +116,7 @@ private:
     std::vector<Row> rows_;
     int sel_ = 0, first_ = 0, shown_, pressed_ = -1;
     float slide_ = 0;
+    std::function<void()> onClose_;
 };
 
 Screen* makeHome(App& app);

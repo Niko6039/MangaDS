@@ -1055,6 +1055,13 @@ void Store::startCatalog(bool append) {
         loadingMore_ = true;
         statusText_ = i18n::storeLoadingPageStatus(page_ + 1);
     } else {
+        inDetail_ = false;
+        items_.clear();
+        vols_.clear();
+        sel_ = first_ = 0;
+        coverId_.clear();
+        oldCoverId_.clear();
+        errText_.clear();
         page_ = 1;
         hasNext_ = false;
         loadingMore_ = false;
@@ -1455,18 +1462,21 @@ void Store::openTermsGrid() {
         app.push(new TermGridScreen(app, i18n::kStoreGridTagsHead, std::move(pool), filters_.terms,
                                     [this](std::vector<std::string> picked) {
                                         filters_.terms = std::move(picked);
-                                        openFilterMenu();
+                                        inDetail_ = false;
+                                        startCatalog(false);
                                     }));
         return;
     }
     app.push(new TermGridScreen(app, i18n::kStoreGridGenresHead, standardGenres(), filters_.terms,
                                 [this](std::vector<std::string> picked) {
                                     filters_.terms = std::move(picked);
-                                    openFilterMenu();
+                                    inDetail_ = false;
+                                    startCatalog(false);
                                 }));
 }
 
 void Store::openFilterMenu() {
+    StoreFilters before = filters_;
     std::vector<Sheet::Row> rows;
     if (nhentaiOnly_) {
         rows.push_back({i18n::kStoreFilterPopLabel, [this] {
@@ -1497,6 +1507,9 @@ void Store::openFilterMenu() {
                             if (plat::askTextSearch(i18n::kStoreTagPrompt, "", tagOut, nullptr, popularNhTags(), mid)) {
                                 if (!tagOut.empty() && std::find(filters_.terms.begin(), filters_.terms.end(), tagOut) == filters_.terms.end()) {
                                     filters_.terms.push_back(tagOut);
+                                    inDetail_ = false;
+                                    startCatalog(false);
+                                    return;
                                 }
                             }
                             openFilterMenu();
@@ -1534,7 +1547,13 @@ void Store::openFilterMenu() {
                         inDetail_ = false;
                         startCatalog(false);
                     }, nullptr});
-    app.push(new Sheet(app, i18n::kStoreFilterTitle, i18n::kStoreFilterNote, std::move(rows)));
+    app.push(new Sheet(app, i18n::kStoreFilterTitle, i18n::kStoreFilterNote, std::move(rows),
+                       [this, before] {
+                           if (filters_ != before) {
+                               inDetail_ = false;
+                               startCatalog(false);
+                           }
+                       }));
 }
 
 void Store::enterManualIp() {
@@ -2123,12 +2142,18 @@ void Store::drawTop(Canvas& top) {
         y += 16;
     }
 
-    // Bottom info strip (source + lang + rating + status/info)
+    // Bottom info strip (source + lang + rating + status/info + selected volume chapters)
     std::string meta = it->source;
     if (!it->lang.empty()) meta += " \xc2\xb7 " + it->lang;
     if (!it->rating.empty()) meta += " \xc2\xb7 *" + it->rating;
-    if (!it->info.empty()) meta += " \xc2\xb7 " + it->info;
-    else if (!it->status.empty()) meta += " \xc2\xb7 " + it->status;
+    if (inDetail_ && sel_ >= 0 && sel_ < (int)vols_.size() && vols_[sel_].chapters > 0) {
+        meta += " \xc2\xb7 " + std::to_string(vols_[sel_].chapters) + " cap.";
+        if (vols_[sel_].pages > 0) meta += " (" + std::to_string(vols_[sel_].pages) + "p)";
+    } else if (!it->info.empty()) {
+        meta += " \xc2\xb7 " + it->info;
+    } else if (!it->status.empty()) {
+        meta += " \xc2\xb7 " + it->status;
+    }
     top.text(bodyFont, x - 4, 214, fitText(bodyFont, meta, w + 4), t.text);
 }
 
@@ -2278,7 +2303,15 @@ void Store::drawBottom(Canvas& c) {
                                on ? Color{255, 255, 255} : t.accent);
             } else {
                 const StoreVol& v = vols_[idx];
-                std::string right = v.size ? sizeText(v.size) : (v.pages ? (std::to_string(v.pages) + "p") : "");
+                std::string right;
+                if (v.chapters > 0) {
+                    right = std::to_string(v.chapters) + " cap.";
+                    if (v.pages > 0) right += " \xc2\xb7 " + std::to_string(v.pages) + "p";
+                } else if (v.size) {
+                    right = sizeText(v.size);
+                } else if (v.pages) {
+                    right = std::to_string(v.pages) + "p";
+                }
                 if (v.existsOnSd) right = "SD" + (right.empty() ? "" : " \xc2\xb7 " + right);
                 int rw = textWidth(bodyFont, right);
                 c.text(bodyFont, 18, y + 4, fitText(bodyFont, v.label, 276 - rw),

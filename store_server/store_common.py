@@ -289,6 +289,7 @@ class VolumeEntry:
     cover_url: str = ""
     volume_num: str = ""
     chapter_num: str = ""
+    chapters: int = 0
 
 
 @dataclass

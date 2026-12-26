@@ -29,6 +29,7 @@ struct StoreVol {
     std::string id, label, folder, filename;
     uint64_t size = 0;
     int pages = 0;
+    int chapters = 0;
     bool existsOnSd = false;
     bool localSd = false;
     bool directNh = false;
@@ -52,6 +53,9 @@ struct StoreFilters {
     std::vector<std::string> terms;  // Generi (Regular) o Tag (Extra)
 
     bool active() const { return ratingLevel > 0 || !lang.empty() || !terms.empty(); }
+    bool operator!=(const StoreFilters& o) const {
+        return ratingLevel != o.ratingLevel || lang != o.lang || terms != o.terms;
+    }
     void reset() { ratingLevel = 0; lang.clear(); terms.clear(); }
     std::string termsCsv() const;
 };

@@ -575,19 +575,22 @@ class StoreBackend:
                 return str(v).strip()
         return ""
 
-    def _md_entry_from_obj(self, obj: dict) -> MangaEntry:
+    def _md_entry_from_obj(self, obj: dict, prefer_lang: str = "") -> MangaEntry:
         mid = str(obj["id"])
         attr = obj.get("attributes") or {}
+        pref = (prefer_lang or "").strip().lower()
         title = self._pick_lang(attr.get("title"), ("it", "en", "ja-ro", "ja")) or mid
-        desc = self._pick_lang(attr.get("description"), ("it", "en")) or "Nessuna descrizione."
+        desc_prefs = (pref, "it", "en") if pref in ("it", "en", "fr") else ("it", "en")
+        desc = self._pick_lang(attr.get("description"), desc_prefs) or "Nessuna descrizione."
         genres_list: List[str] = []
         format_tags: List[str] = []
         extra_tags: List[str] = []
+        loc_order = ("fr", "en", "it") if pref == "fr" else (("en", "it") if pref == "en" else ("it", "en"))
         for tag in attr.get("tags") or []:
             tattr = tag.get("attributes") or {}
             group = str(tattr.get("group") or "").lower()
             name_en = self._pick_lang(tattr.get("name"), ("en", "it"))
-            name_loc = self._pick_lang(tattr.get("name"), ("it", "en"))
+            name_loc = self._pick_lang(tattr.get("name"), loc_order)
             if group in ("genre", "theme"):
                 if name_loc:
                     genres_list.append(name_loc)
@@ -619,8 +622,17 @@ class StoreBackend:
                 if nm and nm not in artists:
                     artists.append(nm)
         cover_url = f"https://uploads.mangadex.org/covers/{mid}/{cover_file}.256.jpg" if cover_file else ""
-        langs = attr.get("availableTranslatedLanguages") or []
-        lang = "IT" if "it" in langs else ("EN" if "en" in langs else (langs[0].upper() if langs else ""))
+        langs = [str(x).lower() for x in (attr.get("availableTranslatedLanguages") or [])]
+        if pref in ("it", "en", "fr") and (not langs or pref in langs):
+            lang = pref.upper()
+        elif "it" in langs:
+            lang = "IT"
+        elif "en" in langs:
+            lang = "EN"
+        elif "fr" in langs:
+            lang = "FR"
+        else:
+            lang = langs[0].upper() if langs else ""
         orig_lang = str(attr.get("originalLanguage") or "").strip().lower()
         year = str(attr.get("year") or "").strip()
         cr = str(attr.get("contentRating") or "").strip().lower()
@@ -741,7 +753,7 @@ class StoreBackend:
                 if uid and uid not in tag_uuids:
                     tag_uuids.append(uid)
 
-        qkey = f"{query.strip().lower()}|{'/'.join(allowed_langs)}|{'/'.join(tag_uuids)}|{sort_by}"
+        qkey = f"{query.strip().lower()}|{'/'.join(allowed_langs)}|{'/'.join(tag_uuids)}|{sort_by}|{min_rating}"
         raw_offset = 0 if page == 1 else self.md_page_cursor.get((qkey, page - 1), (page - 1) * 25)
         raw_batch_size = 25
         target_valid = 15
@@ -832,10 +844,12 @@ class StoreBackend:
                     rscore = ratings_map.get(mid, 0.0)
                     if min_rating > 0 and rscore < min_rating:
                         continue
-                    e = self._md_entry_from_obj(o)
+                    avail = [str(x).lower() for x in ((o.get("attributes") or {}).get("availableTranslatedLanguages") or [])]
+                    chosen_lg = next((lg for lg in allowed_langs if lg in avail), allowed_langs[0] if allowed_langs else "")
+                    e = self._md_entry_from_obj(o, prefer_lang=chosen_lg)
                     if rscore > 0:
                         e.rating = f"{rscore:.2f}"
-                    e.info = f"{cnt} cap. ({allowed_langs[0].upper()})"
+                    e.info = f"{cnt} cap. ({chosen_lg.upper()})" if chosen_lg else f"{cnt} cap."
                     self.items[e.id] = e
                     entries.append(e)
 
@@ -873,9 +887,13 @@ class StoreBackend:
         return {k: v[1] for k, v in best.items()}
 
     def _md_load_chapters(self, entry: MangaEntry) -> List[VolumeEntry]:
-        langs = [str(x).lower() for x in (self.cfg.get("mangadex_langs") or ["it"])]
-        if "en" not in langs:
-            langs.append("en")
+        pref = (entry.lang or "").strip().lower()
+        if pref in ("it", "en", "fr"):
+            langs = [pref]
+        else:
+            langs = [str(x).lower() for x in (self.cfg.get("mangadex_langs") or ["it"])]
+            if "en" not in langs:
+                langs.append("en")
         chosen: List[dict] = []
         used_lang = ""
         ratings = ["safe", "suggestive", "erotica"]
@@ -986,6 +1004,7 @@ class StoreBackend:
                             folder=folder,
                             filename=fname,
                             pages=pages,
+                            chapters=len(b),
                             source="mangadex",
                             remote_ref=refs[0][0],
                             manga_id=entry.id,
@@ -1020,6 +1039,7 @@ class StoreBackend:
                     folder=folder,
                     filename=fname,
                     pages=pages,
+                    chapters=len(chs),
                     source="mangadex",
                     remote_ref=refs[0][0],
                     manga_id=entry.id,
@@ -1172,6 +1192,7 @@ class StoreBackend:
                             folder=folder,
                             filename=fname,
                             source="mangaworld",
+                            chapters=len(b),
                             remote_ref=refs[0][0],
                             referer=info.url,
                             manga_id=entry_id,
@@ -1205,6 +1226,7 @@ class StoreBackend:
                     folder=folder,
                     filename=fname,
                     source="mangaworld",
+                    chapters=len(chs),
                     remote_ref=refs[0][0],
                     referer=info.url,
                     manga_id=entry_id,
@@ -1430,6 +1452,7 @@ class StoreBackend:
             folder="nHentai",
             filename=fname,
             pages=pages_count,
+            chapters=1,
             source="nhentai",
             remote_ref=entry.remote_id,
             referer="https://nhentai.net/",
@@ -1558,6 +1581,18 @@ class StoreBackend:
                     self.volumes[v.id] = v
         return entry
 
+    @staticmethod
+    def _extract_ch_token(ch: Any, fallback: int) -> str:
+        raw = str(getattr(ch, "chapter_num", "") or "").strip()
+        name = str(getattr(ch, "name", "") or "").strip()
+        for src in (raw, name):
+            if not src:
+                continue
+            m = re.search(r"(\d+(?:\.\d+)?)", src)
+            if m:
+                return m.group(1)
+        return str(fallback)
+
     def _pack_remote_chapters(self, ri: Any, entry_id: str) -> List[VolumeEntry]:
         chs = list(ri.chapters or [])
         if not chs:
@@ -1566,15 +1601,16 @@ class StoreBackend:
         folder = clean_sd_name(ri.title)
         batches = [chs[i : i + 15] for i in range(0, len(chs), 15)] if len(chs) > 20 else [chs]
         for bi, b in enumerate(batches, 1):
-            c0 = (b[0].chapter_num or str((bi - 1) * 15 + 1)).strip()
-            c1 = (b[-1].chapter_num or str((bi - 1) * 15 + len(b))).strip()
+            c0 = self._extract_ch_token(b[0], (bi - 1) * 15 + 1)
+            c1 = self._extract_ch_token(b[-1], (bi - 1) * 15 + len(b))
             if len(batches) > 1:
                 base_label = f"Capitoli {c0}-{c1}" if c0 != c1 else f"Capitolo {c0}"
             elif len(b) > 1:
                 base_label = f"Capitoli {c0}-{c1}" if (c0 and c1 and c0 != c1) else "Volume Unico"
             else:
-                base_label = b[0].name or "Capitolo 1"
-            label = f"{base_label} ({len(b)} cap.)" if len(b) > 1 else base_label
+                raw_name = (b[0].name or "").strip()
+                base_label = raw_name if (raw_name and len(raw_name) <= 44) else f"Capitolo {c0}"
+            label = f"{base_label} ({len(b)} cap.)" if len(b) > 1 else f"{base_label} (1 cap.)"
             fname = clean_sd_name(f"{ri.title} - {base_label}") + ".cbz"
             refs = [(c.url, c.name) for c in b]
             vid = short_id("msvol", f"{ri.source}|{ri.url}|{base_label}|{len(b)}|{refs[0][0]}")
@@ -1584,6 +1620,7 @@ class StoreBackend:
                     label=label,
                     folder=folder,
                     filename=fname,
+                    chapters=len(b),
                     source=f"ms:{ri.source}",
                     remote_ref=refs[0][0],
                     referer=ri.url,
@@ -1618,7 +1655,12 @@ class StoreBackend:
             entry.artist = ri.artist
         vols = self._pack_remote_chapters(ri, entry.id)
         entry.volumes = vols
-        entry.info = f"{len(vols)} {'volume' if len(vols) == 1 else 'volumi'}" if vols else "Nessun volume"
+        tot_chs = sum(max(1, v.chapters) for v in vols)
+        entry.info = (
+            f"{len(vols)} {'volume' if len(vols) == 1 else 'volumi'} \u00b7 {tot_chs} cap."
+            if vols
+            else "Nessun volume"
+        )
         with self.lock:
             for v in vols:
                 self.volumes[v.id] = v
@@ -1935,13 +1977,28 @@ class StoreBackend:
         if not e:
             return None
         raw: Optional[bytes] = None
+        if not e.cover_url and not e.cover_path and not e.cover_cbz and HAS_MULTI_SOURCES and multi_sources is not None and e.remote_url and self.session:
+            try:
+                ri = multi_sources.fetch_item_detail(self.session, e.source, e.remote_url)
+                if ri and ri.cover_url:
+                    with self.lock:
+                        e.cover_url = ri.cover_url
+                        if ri.genres and not e.genres:
+                            e.genres = ri.genres
+            except Exception:
+                pass
         if e.cover_path and e.cover_path.is_file():
             raw = e.cover_path.read_bytes()
         elif e.cover_cbz and e.cover_cbz.is_file():
             raw = extract_first_image(e.cover_cbz)
         elif e.cover_url and self.session:
             try:
-                headers = {"Referer": e.remote_url} if e.remote_url else {}
+                headers = {
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+                }
+                if e.remote_url:
+                    headers["Referer"] = e.remote_url
                 resp = self.session.get(e.cover_url, headers=headers, timeout=15)
                 if resp.ok:
                     raw = resp.content

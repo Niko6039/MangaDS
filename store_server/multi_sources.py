@@ -21,6 +21,7 @@ from __future__ import annotations
 import html as html_lib
 import json
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
@@ -178,6 +179,42 @@ def normalize_multi_url(raw_url: str) -> Optional[Tuple[str, str]]:
 
 # ---- Search helpers per source ----
 
+def _dynasty_enrich(session: Any, item: RemoteItem) -> RemoteItem:
+    for attempt in range(3):
+        try:
+            r = session.get(item.url.rstrip("/") + ".json", headers=_UA_HEADERS, timeout=10)
+            if r.status_code in (429, 502, 503, 504):
+                time.sleep(0.5 * (attempt + 1))
+                continue
+            if r.ok:
+                d = r.json()
+                cov = str(d.get("cover") or "").strip()
+                if not cov:
+                    for t in d.get("taggings") or []:
+                        perm = str((t or {}).get("permalink") or "").strip()
+                        if perm:
+                            rc = session.get(f"https://dynasty-scans.com/chapters/{perm}.json", headers=_UA_HEADERS, timeout=8)
+                            if rc.ok:
+                                pages = rc.json().get("pages") or []
+                                if pages and isinstance(pages[0], dict) and pages[0].get("url"):
+                                    cov = str(pages[0]["url"])
+                            break
+                if cov:
+                    item.cover_url = urljoin("https://dynasty-scans.com", cov)
+                tags = [str(x.get("name") or "") for x in (d.get("tags") or []) if isinstance(x, dict) and x.get("name")]
+                if tags and not item.genres:
+                    item.genres = ", ".join(tags[:6])
+                desc = _clean_html(str(d.get("description") or ""))
+                if desc:
+                    item.desc = desc
+                break
+        except Exception:
+            if attempt < 2:
+                time.sleep(0.4 * (attempt + 1))
+                continue
+    return item
+
+
 def _search_dynasty(session: Any, query: str, page: int) -> List[RemoteItem]:
     out: List[RemoteItem] = []
     q = (query or "").strip()
@@ -190,47 +227,62 @@ def _search_dynasty(session: Any, query: str, page: int) -> List[RemoteItem]:
         )
         if not r.ok:
             return out
-        for m in re.finditer(r'href="(/series/[^"]+)"[^>]*class="name"[^>]*>([^<]+)<', r.text, re.I):
+        blocks = re.split(r"<dd[^>]*>", r.text)[1:]
+        for blk in blocks:
+            m = re.search(r'href="(/series/[^"]+)"[^>]*class="name"[^>]*>([^<]+)<', blk, re.I)
+            if not m:
+                continue
             slug_path, title = m.group(1), html_lib.unescape(m.group(2)).strip()
+            tags = [html_lib.unescape(t).strip() for t in re.findall(r'href="/tags/[^"]+"[^>]*class="label"[^>]*>([^<]+)<', blk, re.I)]
             out.append(
                 RemoteItem(
                     source="DynastyScans",
                     title=title,
                     url="https://dynasty-scans.com" + slug_path,
                     lang="EN",
+                    genres=", ".join(tags[:6]),
                     desc="Dynasty Scans (EN)",
                 )
             )
             if len(out) >= 10:
                 break
-        return out
-
-    r = session.get("https://dynasty-scans.com/series.json?view=list", headers=_UA_HEADERS, timeout=12)
-    if not r.ok:
-        return out
-    data = r.json()
-    tags = data.get("tags") or []
-    flat: List[dict] = []
-    for bucket in tags:
-        if isinstance(bucket, dict):
-            for entries in bucket.values():
-                if isinstance(entries, list):
-                    flat.extend(entries)
-    start = (page - 1) * 10
-    for it in flat[start : start + 10]:
-        perm = str(it.get("permalink") or "").strip()
-        name = str(it.get("name") or perm).strip()
-        if not perm:
-            continue
-        out.append(
-            RemoteItem(
-                source="DynastyScans",
-                title=name,
-                url=f"https://dynasty-scans.com/series/{perm}",
-                lang="EN",
-                desc="Dynasty Scans (EN)",
+    else:
+        r = session.get("https://dynasty-scans.com/series.json?view=list", headers=_UA_HEADERS, timeout=12)
+        if not r.ok:
+            return out
+        data = r.json()
+        tags = data.get("tags") or []
+        flat: List[dict] = []
+        for bucket in tags:
+            if isinstance(bucket, dict):
+                for entries in bucket.values():
+                    if isinstance(entries, list):
+                        flat.extend(entries)
+        start = (page - 1) * 10
+        for it in flat[start : start + 10]:
+            perm = str(it.get("permalink") or "").strip()
+            name = str(it.get("name") or perm).strip()
+            if not perm:
+                continue
+            out.append(
+                RemoteItem(
+                    source="DynastyScans",
+                    title=name,
+                    url=f"https://dynasty-scans.com/series/{perm}",
+                    lang="EN",
+                    desc="Dynasty Scans (EN)",
+                )
             )
-        )
+
+    if out:
+        def _run_staggered(pair):
+            idx, it = pair
+            if idx > 0:
+                time.sleep(0.08 * idx)
+            return _dynasty_enrich(session, it)
+
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            out = list(ex.map(_run_staggered, enumerate(out)))
     return out
 
 
@@ -494,28 +546,70 @@ def _search_sushiscan(session: Any, query: str, page: int) -> List[RemoteItem]:
 
 def _search_scanvf(session: Any, query: str, page: int) -> List[RemoteItem]:
     out: List[RemoteItem] = []
+    q = (query or "").strip()
+    if q:
+        r = session.get("https://www.scan-vf.net/search", params={"query": q}, headers=_UA_HEADERS, timeout=12)
+        if r.ok:
+            try:
+                sugs = (r.json() or {}).get("suggestions") or []
+            except Exception:
+                sugs = []
+            start = (max(1, page) - 1) * 12
+            for s in sugs[start : start + 12]:
+                if not isinstance(s, dict):
+                    continue
+                slug = str(s.get("data") or "").strip().strip("/")
+                title = html_lib.unescape(str(s.get("value") or slug)).strip()
+                if not slug or not title:
+                    continue
+                out.append(
+                    RemoteItem(
+                        source="ScanVF",
+                        title=title,
+                        url=f"https://www.scan-vf.net/{slug}",
+                        lang="FR",
+                        cover_url=f"https://www.scan-vf.net/uploads/manga/{slug}/cover/cover_250x350.jpg",
+                        desc="Scan-VF (FR)",
+                    )
+                )
+            if out:
+                return out
+
     r = session.get("https://www.scan-vf.net/manga-list", headers=_UA_HEADERS, timeout=12)
     if not r.ok:
         return out
-    q = (query or "").strip().lower()
+    ql = q.lower()
     seen = set()
-    matches: List[Tuple[str, str]] = []
-    for m in re.finditer(r'href="(https://www\.scan-vf\.net/([a-z0-9-]+))"[^>]*>([^<]+)<', r.text, re.I):
-        u, slug, title = m.group(1), m.group(2), html_lib.unescape(m.group(3)).strip()
-        if slug in ("manga-list", "latest-release", "search", "contact") or u in seen or len(title) < 2:
+    matches: List[Tuple[str, str, str]] = []
+    # Match blocco media-left: <a href="https://www.scan-vf.net/<slug>" ...><img ... src='...' alt='...'>
+    for blk in re.findall(
+        r'<a[^>]+href="(https?://www\.scan-vf\.net/([a-z0-9_-]+))"[^>]*>(.*?)</a>',
+        r.text,
+        re.S | re.I,
+    ):
+        u, slug, inner = blk[0], blk[1], blk[2]
+        if slug in ("manga-list", "latest-release", "search", "contact") or u in seen:
             continue
-        if q and q not in title.lower():
+        am = re.search(r"alt=['\"]([^'\"]+)['\"]", inner, re.I)
+        sm = re.search(r"src=['\"]([^'\"]+)['\"]", inner, re.I)
+        title = html_lib.unescape(am.group(1)).strip() if am else _clean_html(inner)
+        if not title or len(title) < 2:
             continue
+        if ql and ql not in title.lower():
+            continue
+        cov = sm.group(1) if sm else f"https://www.scan-vf.net/uploads/manga/{slug}/cover/cover_250x350.jpg"
         seen.add(u)
-        matches.append((title, u))
+        matches.append((title, u, cov))
+
     start = (max(1, page) - 1) * 12
-    for title, u in matches[start : start + 12]:
+    for title, u, cov in matches[start : start + 12]:
         out.append(
             RemoteItem(
                 source="ScanVF",
                 title=title,
                 url=u,
                 lang="FR",
+                cover_url=cov,
                 desc="Scan-VF (FR)",
             )
         )
@@ -1007,12 +1101,15 @@ def fetch_item_detail(session: Any, source: str, url: str) -> Optional[RemoteIte
         if not r.ok:
             return None
         tm = re.search(r"<h2[^>]*>(.*?)</h2>", r.text, re.S | re.I) or re.search(r"<h1[^>]*>(.*?)</h1>", r.text, re.S | re.I)
-        title = _clean_html(tm.group(1)) if tm else url.rstrip("/").split("/")[-1].replace("-", " ").title()
-        im = re.search(r'<meta[^>]+property="og:image"[^>]+content="([^"]+)"', r.text, re.I)
         base_slug = url.rstrip("/").split("/")[-1]
+        title = _clean_html(tm.group(1)) if tm else base_slug.replace("-", " ").replace("_", " ").title()
+        im = re.search(r'<meta[^>]+property="og:image"[^>]+content="([^"]+)"', r.text, re.I) or re.search(
+            r'<img[^>]+src=[\'"]([^\'"]+/cover/[^\'"]+)[\'"]', r.text, re.I
+        )
+        cov = im.group(1) if im else f"https://www.scan-vf.net/uploads/manga/{base_slug}/cover/cover_250x350.jpg"
         chs: List[RemoteChapter] = []
         seen = set()
-        for m in re.finditer(rf'href="(https://www\.scan-vf\.net/{re.escape(base_slug)}/chapitre-[^"]+)"[^>]*>(.*?)</a>', r.text, re.S | re.I):
+        for m in re.finditer(rf'href="(https?://www\.scan-vf\.net/{re.escape(base_slug)}/chapitre-[^"]+)"[^>]*>(.*?)</a>', r.text, re.S | re.I):
             cu, cname = m.group(1), _clean_html(m.group(2))
             if cu in seen:
                 continue
@@ -1024,7 +1121,7 @@ def fetch_item_detail(session: Any, source: str, url: str) -> Optional[RemoteIte
             title=title,
             url=url,
             lang="FR",
-            cover_url=im.group(1) if im else "",
+            cover_url=cov,
             chapters=chs,
         )
 
