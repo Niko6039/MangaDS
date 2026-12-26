@@ -1,0 +1,78 @@
+#pragma once
+// Protocol types, wire parsers, store config persistence and cover cache helpers for Store UI.
+
+#include "../core/image.h"
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace store_proto {
+
+constexpr int kDiscPort = 8788;
+constexpr int kDefaultPort = 8787;
+
+struct StoreItem {
+    std::string id, title, source, genres, desc, status, lang, info;
+    bool hasCover = false;
+    bool sdFolder = false;
+    uint64_t sdKey = 0;
+    std::string sdPath, sdCoverPath;
+};
+
+struct StoreVol {
+    std::string id, label, folder, filename;
+    uint64_t size = 0;
+    int pages = 0;
+    bool existsOnSd = false;
+    bool localSd = false;
+    bool directNh = false;
+    std::string nhCode;
+    uint64_t sdKey = 0;
+    std::string sdPath;
+};
+
+struct CoverImg {
+    bool ok = false;
+    std::vector<uint16_t> pixels;  // kCoverW * kCoverH RGB565
+};
+
+enum class JobKind { None, Connect, Catalog, Item, Cover, Download };
+
+enum class NhMode { Auto = 0, PcOnly = 1, DirectOnly = 2 };
+
+struct JobReq {
+    JobKind kind = JobKind::None;
+    int src = 0;
+    int page = 1;
+    bool append = false;
+    bool directNh = false;
+    bool fastProbe = false;
+    std::string query;
+    std::string itemId;
+    std::string coverId;
+    StoreVol vol;
+    bool forceDiscover = false;
+    std::string manualHost;
+    int manualPort = kDefaultPort;
+};
+
+void loadStoreCfg(std::string& host, int& port, NhMode& nhMode);
+void saveStoreCfg(const std::string& host, int port, NhMode nhMode);
+
+std::string unescapeField(const std::string& s);
+std::string xmlTag(const std::string& xml, const char* tag);
+bool containsLower(const std::string& hay, const std::string& needleLower);
+void parseLines(const std::vector<uint8_t>& body, std::vector<std::string>& lines);
+void parseCatalog(const std::vector<uint8_t>& body, std::vector<StoreItem>& out, int& outPage, bool& outHasNext);
+bool parseItemDetail(const std::vector<uint8_t>& body, StoreItem& outItem, std::vector<StoreVol>& outVols);
+void logStore(const std::string& line);
+
+std::string nhCoverCachePath(const std::string& coverId);
+bool readSmallFile(const std::string& path, std::vector<uint8_t>& out, size_t maxBytes);
+void saveCoverCache(const std::string& path, const std::vector<uint8_t>& jpg);
+
+Bitmap cropRgb(const Bitmap& b, int w, int h);
+std::vector<uint16_t> to565(const Bitmap& b, int w, int h);
+
+}  // namespace store_proto
