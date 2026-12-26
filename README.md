@@ -1,167 +1,167 @@
 # MangaDS
 
-A CBZ manga reader for the **Nintendo 3DS family** with custom firmware. Made for the New 3DS XL, with experimental support for older models.
+Un lettore di manga in formato CBZ per la **famiglia Nintendo 3DS** con custom firmware. Pensato per New 3DS XL, con supporto sperimentale per i modelli precedenti.
 
-MangaDS reads `.cbz` files straight from the SD card, uses both screens as one tall page, and turns into a small book when you hold the console sideways.
+MangaDS legge i file `.cbz` direttamente dalla scheda SD, usa entrambi gli schermi come un'unica pagina verticale e si trasforma in un piccolo libro quando tieni la console in verticale.
 
-> **Early release.** This is a small pet project and my first software for the 3DS. It has only been tested on my own New 3DS XL, so I'm looking forward to your feedback: [open an issue](https://github.com/NotEther/MangaDS/issues) and say which console you have. Keep a backup of your books.
+> **Versione iniziale.** Questo è un piccolo progetto personale e il mio primo software per 3DS. È stato testato solo sul mio New 3DS XL, quindi ogni feedback è benvenuto: [apri una issue](https://github.com/NotEther/MangaDS/issues) indicando quale console stai usando. Tieni sempre un backup dei tuoi file.
 
-## Install
+## Installazione
 
-You need a console with custom firmware and [FBI](https://www.gamebrew.org/wiki/FBI_3DS).
+Serve una console con custom firmware e [FBI](https://www.gamebrew.org/wiki/FBI_3DS).
 
-| Console | Support |
+| Console | Supporto |
 |---|---|
-| New 3DS, New 3DS XL, New 2DS XL | Supported; tested on a New 3DS XL |
-| 3DS, 3DS XL, 2DS | Experimental; pages load more slowly |
+| New 3DS, New 3DS XL, New 2DS XL | Supportato; testato su New 3DS XL |
+| 3DS, 3DS XL, 2DS | Sperimentale; le pagine si caricano più lentamente |
 
-**With a QR code:** open FBI, choose **Remote Install > Scan QR Code**, and scan this:
+**Con codice QR:** apri FBI, scegli **Remote Install > Scan QR Code** e inquadra questo:
 
-<img src="qr.png" width="260" alt="QR code linking to MangaDS.cia">
+<img src="qr.png" width="260" alt="Codice QR per MangaDS.cia">
 
-**By hand:** download [MangaDS.cia](https://github.com/NotEther/MangaDS/releases/latest/download/MangaDS.cia), copy it to the SD card and install it with FBI.
+**Manualmente:** scarica [MangaDS.cia](https://github.com/NotEther/MangaDS/releases/latest/download/MangaDS.cia), copialo sulla scheda SD e installalo con FBI.
 
-To update, install the new version over the old one. Your books and reading progress stay in place.
+Per aggiornare, installa la nuova versione sopra quella precedente. I tuoi manga e i progressi di lettura resteranno invariati.
 
-## Add manga
+## Aggiungere manga
 
-Put your books in the `manga` folder on the SD card. MangaDS creates it on first launch.
+Metti i tuoi file nella cartella `manga` sulla scheda SD. MangaDS la crea al primo avvio.
 
 ```
 /manga/
-    Some Series/
+    Una Serie/
         Volume 01.cbz
         Volume 02.cbz
-    Some One-Shot.cbz
+    Un One-Shot.cbz
 ```
 
-Pages can be JPEG, PNG or WebP. CBR, PDF, EPUB and DRM-protected books are not supported. No manga is included.
+Le pagine possono essere JPEG, PNG o WebP. CBR, PDF, EPUB e file protetti da DRM non sono supportati. Nessun manga è incluso.
 
-## Views
+## Viste
 
-| View | What it does |
+| Vista | Cosa fa |
 |---|---|
-| **Big page** | One page across both screens |
-| **Book** | Console held sideways, one page per screen |
-| **Panels** | One panel at a time on top, with the whole page below |
-| **Scroll** | All pages joined into one long strip, for webtoons and other long-strip comics |
+| **Pagina grande** | Una pagina estesa su entrambi gli schermi |
+| **Libro** | Console tenuta in verticale, una pagina per schermo |
+| **Vignette** | Una vignetta alla volta sullo schermo superiore, con l'intera pagina sotto |
+| **Scorrimento** | Tutte le pagine unite in una lunga striscia, ideale per webtoon |
 
-Books whose pages are long strips open in Scroll view by themselves.
+I file con pagine a striscia lunga si aprono automaticamente in vista Scorrimento.
 
-## Bubble lens
+## Lente sui balloon
 
-Text too small? **Hold the stylus on a speech bubble** and it appears enlarged on the top screen. Slide to another bubble to switch, and let go to return to the page.
+Testo troppo piccolo? **Tieni premuto lo stilo su un balloon** per vederlo ingrandito sullo schermo superiore. Spostati su un altro balloon per cambiare e solleva lo stilo per tornare alla pagina.
 
-- Works in every view. In panel view the whole page is on the touch screen, so every bubble is within reach.
-- Where no bubble outline is found, it works as a plain magnifier.
-- If a bubble is too tall for the screen, the view follows the stylus.
+- Funziona in ogni vista. In vista Vignette l'intera pagina è sul touch screen, quindi ogni balloon è raggiungibile.
+- Se non viene rilevato il bordo del balloon, funziona come una normale lente d'ingrandimento.
+- Se un balloon è troppo alto per lo schermo, la vista segue lo stilo.
 
-## Modes
+## Modalità
 
-MangaDS detects the console and picks a mode by itself. To change it, open **Settings > Mode** and choose Auto, Standard or Performance.
+MangaDS rileva automaticamente la console e sceglie la modalità adatta. Per cambiarla, apri **Impostazioni > Modalità** e scegli Auto, Standard o Prestazioni.
 
-| | Standard | Performance |
+| | Standard | Prestazioni |
 |---|---|---|
-| **Picked automatically on** | New 3DS, New 3DS XL, New 2DS XL | 3DS, 3DS XL, 2DS |
-| **Page and panel animations** | Yes | No, changes are instant |
-| **Panel view detail** | 800 px wide | 640 px wide |
-| **800 px top screen** | Optional | Off |
+| **Selezionata automaticamente su** | New 3DS, New 3DS XL, New 2DS XL | 3DS, 3DS XL, 2DS |
+| **Animazioni pagine e vignette** | Sì | No, i cambi sono istantanei |
+| **Dettaglio vista Vignette** | Larghezza 800 px | Larghezza 640 px |
+| **Schermo superiore 800 px** | Opzionale | Disattivato |
 
-The original 2DS cannot show 800 px in either mode.
+Il 2DS originale non può mostrare 800 px in nessuna modalità.
 
-## Controls
+## Controlli
 
-| Button | While reading |
+| Tasto | Durante la lettura |
 |---|---|
-| D-pad left / right | Turn the page, or move between panels |
-| D-pad up / down | Move the page; in Scroll view, scroll fast |
-| Circle Pad, stylus drag | Move the page in any direction; a quick flick keeps scrolling |
-| Stylus hold | Enlarge the bubble under it |
-| A | Next page or panel |
-| L / R | Previous / next page; in Scroll view, the start of a page |
-| X | Change zoom |
-| Y | Switch view |
-| SELECT | Big page: centre the page horizontally. Panels: switch between the page centre and the panel. Book: shift page pairing |
-| START | Menu, with page details and settings |
-| B | Back to the library |
+| Croce direzionale Sinistra / Destra | Gira pagina o passa da una vignetta all'altra |
+| Croce direzionale Su / Giù | Sposta la pagina; in vista Scorrimento scorre velocemente |
+| Pad scorrevole, trascinamento stilo | Sposta la pagina in qualsiasi direzione; un tocco rapido continua lo scorrimento |
+| Pressione prolungata stilo | Ingrandisce il balloon sottostante |
+| A | Pagina o vignetta successiva |
+| L / R | Pagina precedente / successiva; in vista Scorrimento porta all'inizio di una pagina |
+| X | Cambia zoom |
+| Y | Cambia vista |
+| SELECT | Pagina grande: centra la pagina orizzontalmente. Vignette: alterna tra centro pagina e vignetta. Libro: sposta l'abbinamento delle pagine |
+| START | Menu, con dettagli della pagina e impostazioni |
+| B | Torna alla libreria |
 
-In the library, **A** opens, **X** shows options, **Y** marks books, **SELECT** creates a folder and **START** opens settings. Everything there also works by touch.
+Nella libreria, **A** apre, **X** mostra le opzioni, **Y** segna i libri, **SELECT** crea una cartella e **START** apre le impostazioni. Tutto funziona anche tramite touch.
 
-## Features
+## Funzionalità
 
-- Scroll view for webtoons and other long strips
-- Bubble lens: enlarges the speech bubble under the stylus
-- Library with covers, folders and reading progress
-- Right-to-left or left-to-right reading
-- Dark and light themes
-- Menu music and sound effects with separate volumes
-- **Make smaller:** shrinks books on the console to save space, with six levels and custom settings
+- Vista Scorrimento per webtoon e strisce verticali
+- Lente sui balloon: ingrandisce il balloon sotto lo stilo
+- Libreria con copertine, cartelle e progressi di lettura
+- Lettura da destra a sinistra o da sinistra a destra
+- Tema scuro e tema chiaro
+- Musica del menu ed effetti sonori con volumi separati
+- **Riduci dimensioni:** comprime i file direttamente su console per risparmiare spazio, con sei livelli e impostazioni personalizzate
 
-Example sizes for one 62 MB, 280-page volume:
+Esempio di dimensioni per un volume da 62 MB e 280 pagine:
 
-| Level | Size |
+| Livello | Dimensione |
 |---|---|
-| No quality loss | no gain on this volume |
-| Sharp | 53 MB |
-| Good | 38 MB |
-| Balanced | 28 MB |
-| Small | 20 MB |
-| Tiny | 12 MB |
+| Nessuna perdita di qualità | nessun guadagno su questo volume |
+| Nitido | 53 MB |
+| Buono | 38 MB |
+| Bilanciato | 28 MB |
+| Piccolo | 20 MB |
+| Minuscolo | 12 MB |
 
-Originals are kept unless you choose to replace them.
+I file originali vengono mantenuti a meno che tu non scelga di sostituirli.
 
-## Troubleshooting
+## Risoluzione problemi
 
-- **"Page is too big for this console":** older models have less memory. Use a version of the book with smaller pages.
-- **"Not enough free memory for this page":** other software is using part of the console's memory, such as a plugin loader. Restart the console or turn that software off.
-- **Slow pages on an older model:** use **Make smaller** on the book, or shrink it on a New 3DS model first.
-- **No sound:** the console needs `/3ds/dspfirm.cdc`. It can be dumped with [DSP1](https://github.com/zoogie/DSP1).
-- **A book does not open:** check that it is a real `.cbz` (ZIP) file, not a renamed `.cbr`.
+- **"Page is too big for this console":** i modelli più vecchi hanno meno memoria. Usa una versione del file con pagine più piccole.
+- **"Not enough free memory for this page":** altro software sta occupando memoria della console (es. un plugin loader). Riavvia la console o disattivalo.
+- **Pagine lente su un modello vecchio:** usa **Riduci dimensioni** sul file, oppure riducilo prima su un New 3DS.
+- **Nessun audio:** la console richiede `/3ds/dspfirm.cdc`. Puoi estrarlo con [DSP1](https://github.com/zoogie/DSP1).
+- **Un file non si apre:** controlla che sia un vero `.cbz` (ZIP) e non un `.cbr` rinominato.
 
-## Build from source
+## Compilazione da sorgente
 
-You need Docker. The image contains the 3DS toolchain and libraries, so nothing else has to be installed. The first build takes longer because it downloads and prepares them.
+Serve Docker. L'immagine include la toolchain 3DS e le librerie, quindi non serve installare altro. La prima compilazione richiede più tempo perché scarica e prepara l'ambiente.
 
-On Windows:
+Su Windows:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools/build.ps1
 ```
 
-On Linux or macOS:
+Su Linux o macOS:
 
 ```sh
 docker build -t mangads-build tools
 docker run --rm -v "$PWD:/work" -w /work mangads-build bash -c "make -j4 && bash tools/make_cia.sh"
 ```
 
-Both create `MangaDS.cia` for the HOME Menu and `MangaDS.3dsx` for the Homebrew Launcher.
+Entrambi generano `MangaDS.cia` per il menu HOME e `MangaDS.3dsx` per l'Homebrew Launcher.
 
-To run the PC tests (Python with Pillow is needed for the sample books):
+Per eseguire i test su PC (serve Python con Pillow per i file di esempio):
 
 ```sh
 python tests/make_samples.py samples
 docker run --rm -v "$PWD:/work" -w /work mangads-build bash tests/run.sh samples shots
 ```
 
-| Folder | Contents |
+| Cartella | Contenuto |
 |---|---|
-| `source/core` | Books, images, scaling and panel detection; no 3DS code |
-| `source/ui` | Screens and drawing; no 3DS code |
-| `source` | Background loading, saved data, sound and the 3DS entry point |
-| `tests` | PC tests |
-| `tools` | Build image, packaging, and font and artwork scripts |
+| `source/core` | Libri, immagini, ridimensionamento e rilevamento vignette; nessun codice 3DS |
+| `source/ui` | Schermate e disegno UI; nessun codice 3DS |
+| `source` | Caricamento in background, salvataggi, audio ed entry point 3DS |
+| `tests` | Test su PC |
+| `tools` | Immagine di build, packaging, script per font e grafica |
 
-## Use of AI
+## Uso dell'IA
 
-AI was used to assist in the development of this program. Every change made by AI was manually checked and moderated by me.
+L'IA è stata usata come supporto nello sviluppo di questo programma. Ogni modifica prodotta dall'IA è stata controllata e moderata manualmente.
 
-## Licence
+## Licenza
 
-The code is under the [MIT licence](LICENSE). Fonts and libraries keep their own licences.
+Il codice è rilasciato sotto [licenza MIT](LICENSE). Font e librerie mantengono le rispettive licenze.
 
-## Credits
+## Crediti
 
-Built with devkitARM, libctru, libjpeg-turbo, libpng, zlib and libwebp. Fonts: Reggae One, PT Serif and PT Sans Narrow. Their licences are in [THIRD-PARTY.txt](THIRD-PARTY.txt).
+Compilato con devkitARM, libctru, libjpeg-turbo, libpng, zlib e libwebp. Font: Reggae One, PT Serif e PT Sans Narrow. Le relative licenze sono in [THIRD-PARTY.txt](THIRD-PARTY.txt).
 
-MangaDS is an unofficial homebrew project and is not affiliated with Nintendo.
+MangaDS è un progetto homebrew non ufficiale e non è affiliato con Nintendo.
