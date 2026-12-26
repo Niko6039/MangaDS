@@ -82,6 +82,7 @@ class RemoteItem:
     writer: str = ""
     artist: str = ""
     original_lang: str = "ja"
+    rating: str = ""
     chapters: List[RemoteChapter] = field(default_factory=list)
 
 
@@ -314,28 +315,57 @@ def _search_weebcentral(session: Any, query: str, page: int) -> List[RemoteItem]
 def _search_mangakatana(session: Any, query: str, page: int) -> List[RemoteItem]:
     out: List[RemoteItem] = []
     q = (query or "").strip()
+    page = max(1, page)
     if q:
         url = f"https://mangakatana.com/page/{page}" if page > 1 else "https://mangakatana.com/"
-        r = session.get(url, params={"search": q, "search_by": "book_name"}, headers=_UA_HEADERS, timeout=12)
+        r = session.get(url, params={"search": q, "search_by": "m_name"}, headers=_UA_HEADERS, timeout=12)
     else:
         url = f"https://mangakatana.com/manga/page/{page}" if page > 1 else "https://mangakatana.com/manga"
         r = session.get(url, headers=_UA_HEADERS, timeout=12)
     if not r.ok:
         return out
-    items = re.findall(r'<div[^>]+class="[^"]*\bitem\b[^"]*"[^>]*>(.*?)</div>\s*</div>', r.text, re.S | re.I)
-    if not items:
-        items = re.findall(r'(<h3 class="title">.*?</h3>)', r.text, re.S | re.I)
+
+    # Ricerca esatta: MangaKatana reindirizza direttamente alla pagina /manga/<slug>
+    if '<div id="book_list"' not in r.text and '<h1 class="heading"' in r.text and "/manga/" in (r.url or ""):
+        tm = re.search(r'<h1[^>]*class="heading"[^>]*>(.*?)</h1>', r.text, re.S | re.I)
+        title = _clean_html(tm.group(1)) if tm else q
+        im = re.search(r'<meta[^>]+property="og:image"[^>]+content="([^"]+)"', r.text, re.I)
+        gm = re.findall(r'href="https://mangakatana\.com/genre/[^"]+"[^>]*>([^<]+)<', r.text, re.I)
+        dm = re.search(r'<div[^>]*class="summary"[^>]*>(.*?)</div>', r.text, re.S | re.I)
+        if title:
+            out.append(
+                RemoteItem(
+                    source="MangaKatana",
+                    title=title,
+                    url=r.url,
+                    lang="EN",
+                    cover_url=im.group(1) if im else "",
+                    genres=", ".join(_clean_html(g) for g in gm[:6]),
+                    desc=_clean_html(dm.group(1)) if dm else "MangaKatana (EN)",
+                )
+            )
+            return out
+
+    chunks = re.split(r'<div\s+class="item"\s+data-genre="[^"]*"\s+data-id="[^"]*">', r.text)[1:]
+    if not chunks:
+        chunks = re.findall(r'(<h3\s+class="title".*?</h3>)', r.text, re.S | re.I)
     seen = set()
-    for blk in items:
-        m = re.search(r'href="(https://mangakatana\.com/manga/[^"/]+)"[^>]*>([^<]+)<', blk, re.I)
+    for blk in chunks:
+        m = re.search(
+            r'<h3[^>]*class="title"[^>]*>\s*<a[^>]+href="(https://mangakatana\.com/manga/[^"]+)"[^>]*>(.*?)</a>',
+            blk,
+            re.S | re.I,
+        ) or re.search(r'href="(https://mangakatana\.com/manga/[^"/]+)"[^>]*>(.*?)</a>', blk, re.S | re.I)
         if not m:
             continue
-        murl, title = m.group(1), html_lib.unescape(m.group(2)).strip()
+        murl, title = m.group(1), _clean_html(m.group(2))
         if murl in seen or not title:
             continue
         seen.add(murl)
         im = re.search(r'<img[^>]+src="([^"]+)"', blk, re.I)
         cov = im.group(1) if im else ""
+        gm = re.findall(r'/genre/[^"]+"[^>]*>([^<]+)<', blk, re.I)
+        dm = re.search(r'<div[^>]*class="summary[^"]*"[^>]*>(.*?)</div>', blk, re.S | re.I)
         out.append(
             RemoteItem(
                 source="MangaKatana",
@@ -343,10 +373,11 @@ def _search_mangakatana(session: Any, query: str, page: int) -> List[RemoteItem]
                 url=murl,
                 lang="EN",
                 cover_url=cov,
-                desc="MangaKatana (EN)",
+                genres=", ".join(_clean_html(g) for g in gm[:6]),
+                desc=_clean_html(dm.group(1)) if dm else "MangaKatana (EN)",
             )
         )
-        if len(out) >= 10:
+        if len(out) >= 12:
             break
     return out
 
@@ -580,12 +611,63 @@ def _run_providers_parallel(
     return results
 
 
+_GENRE_EQUIV = {
+    "arti marziali": ("arti marziali", "martial arts"),
+    "avventura": ("avventura", "adventure"),
+    "azione": ("azione", "action"),
+    "commedia": ("commedia", "comedy"),
+    "drammatico": ("drammatico", "drama"),
+    "fantascienza": ("fantascienza", "sci-fi", "sci fi"),
+    "sci-fi": ("sci-fi", "fantascienza", "sci fi"),
+    "maturo": ("maturo", "mature"),
+    "mistero": ("mistero", "mystery"),
+    "psicologico": ("psicologico", "psychological"),
+    "romantico": ("romantico", "romance"),
+    "scolastico": ("scolastico", "school life", "school"),
+    "soprannaturale": ("soprannaturale", "supernatural"),
+    "storico": ("storico", "historical"),
+    "tragico": ("tragico", "tragedy"),
+    "adulti": ("adulti", "adult"),
+}
+
+
+def _filter_remote_items(
+    items: List[RemoteItem],
+    genres: Optional[List[str]] = None,
+    min_rating: float = 0.0,
+) -> List[RemoteItem]:
+    req_g = [g.strip().lower() for g in (genres or []) if g.strip()]
+    out: List[RemoteItem] = []
+    for it in items:
+        if min_rating > 0:
+            try:
+                val = float((it.rating or "").strip() or "0")
+            except ValueError:
+                val = 0.0
+            if val < min_rating:
+                continue
+        if req_g and it.genres:
+            hay = it.genres.lower()
+            ok = True
+            for g in req_g:
+                aliases = _GENRE_EQUIV.get(g, (g,))
+                if not any(a in hay for a in aliases):
+                    ok = False
+                    break
+            if not ok:
+                continue
+        out.append(it)
+    return out
+
+
 def search_localized_catalog(
     session: Any,
     lang: str,
     query: str,
     page: int = 1,
     enabled_sources: Optional[Set[str]] = None,
+    genres: Optional[List[str]] = None,
+    min_rating: float = 0.0,
 ) -> Tuple[List[RemoteItem], bool]:
     """Cerca nei siti localizzati (EN o FR) filtrando quelli abilitati."""
     lang = (lang or "en").lower()
@@ -594,7 +676,11 @@ def search_localized_catalog(
         for src_name, fn in _build_provider_list(session, query, page, lang)
         if enabled_sources is None or src_name in enabled_sources
     ]
-    results = _run_providers_parallel(providers, f"MULTI search {lang}")
+    results = _filter_remote_items(
+        _run_providers_parallel(providers, f"MULTI search {lang}"),
+        genres=genres,
+        min_rating=min_rating,
+    )
     return results, bool(results)
 
 
@@ -605,6 +691,8 @@ def search_all_enabled_sites(
     enabled_sources: Optional[Set[str]] = None,
     prefer_lang: str = "it",
     max_per_source: int = 6,
+    genres: Optional[List[str]] = None,
+    min_rating: float = 0.0,
 ) -> Tuple[List[RemoteItem], bool]:
     """Cerca in parallelo su tutti i siti EN e FR abilitati (usato in 'Tutti' o quando abilitati)."""
     nc_lang = "fr" if prefer_lang == "fr" else "en"
@@ -624,7 +712,11 @@ def search_all_enabled_sites(
         for src_name, fn in all_providers
         if enabled_sources is None or src_name in enabled_sources
     ]
-    results = _run_providers_parallel(providers, "MULTI all", max_per_source=max_per_source)
+    results = _filter_remote_items(
+        _run_providers_parallel(providers, "MULTI all", max_per_source=max_per_source),
+        genres=genres,
+        min_rating=min_rating,
+    )
     return results, bool(results)
 
 
@@ -634,6 +726,8 @@ def search_single_source(
     query: str,
     page: int = 1,
     lang: str = "en",
+    genres: Optional[List[str]] = None,
+    min_rating: float = 0.0,
 ) -> Tuple[List[RemoteItem], bool]:
     """Cerca su un singolo sito di multi_sources (es. tab dedicato su 3DS)."""
     key = (source_name or "").strip().lower()
@@ -652,11 +746,23 @@ def search_single_source(
     if not fn:
         return [], False
     try:
-        items = fn() or []
+        items = _filter_remote_items(fn() or [], genres=genres, min_rating=min_rating)
         return items, bool(items)
     except Exception as exc:
         print(f"[MULTI single {key}] errore: {exc}")
         return [], False
+
+
+def suggest_single_source(
+    session: Any,
+    source_name: str,
+    query: str,
+    lang: str = "en",
+    limit: int = 12,
+) -> List[str]:
+    """Suggerimenti dinamici di titoli dal sito corrente."""
+    items, _ = search_single_source(session, source_name, query, page=1, lang=lang)
+    return [it.title for it in items[:limit] if it.title]
 
 
 # ---- Series & Chapter Loaders ----

@@ -167,6 +167,7 @@ class StoreBackend:
             self.session.headers.update({"User-Agent": "MangaDS-Store/1.0"})
         self.md_last_req = 0.0
         self.md_lock = threading.Lock()
+        self.md_tag_map: Dict[str, str] = {}
         self.md_hosted_path = self.cache_dir / "md_hosted_cache.json"
         self.md_hosted_cache: Dict[str, int] = self._load_md_hosted_cache()
         self.md_page_cursor: Dict[Tuple[str, int], int] = {}
@@ -656,15 +657,91 @@ class StoreBackend:
             print(f"[MD fetch] errore: {exc}")
             return None
 
-    def search_mangadex(self, query: str, page: int = 1, lang_override: Optional[str] = None) -> Tuple[List[MangaEntry], bool]:
+    def _md_get_tag_map(self) -> Dict[str, str]:
+        if self.md_tag_map or not self.session:
+            return self.md_tag_map
+        try:
+            data = self._md_get("https://api.mangadex.org/manga/tag")
+            tmap: Dict[str, str] = {}
+            for item in data.get("data") or []:
+                tid = str(item.get("id") or "")
+                names = (item.get("attributes") or {}).get("name") or {}
+                if not tid or not isinstance(names, dict):
+                    continue
+                for val in names.values():
+                    k = str(val or "").strip().lower()
+                    if k:
+                        tmap[k] = tid
+            if tmap:
+                self.md_tag_map = tmap
+        except Exception as exc:
+            print(f"[MD tags] errore: {exc}")
+        return self.md_tag_map
+
+    def _md_fetch_ratings(self, mids: List[str]) -> Dict[str, float]:
+        out: Dict[str, float] = {}
+        if not (mids and self.session):
+            return out
+        try:
+            params = [("manga[]", m) for m in mids[:40]]
+            resp = self.session.get("https://api.mangadex.org/statistics/manga", params=params, timeout=10)
+            if resp.ok:
+                stats = resp.json().get("statistics") or {}
+                for mid, info in stats.items():
+                    r = (info or {}).get("rating") or {}
+                    val = r.get("bayesian") or r.get("average")
+                    if isinstance(val, (int, float)) and val > 0:
+                        out[str(mid)] = float(val)
+        except Exception:
+            pass
+        return out
+
+    def search_mangadex(
+        self,
+        query: str,
+        page: int = 1,
+        lang_override: Optional[str] = None,
+        genres: Optional[List[str]] = None,
+        min_rating: float = 0.0,
+        sort_by: str = "",
+    ) -> Tuple[List[MangaEntry], bool]:
         if not (self.cfg.get("enable_mangadex", True) and self.session):
             return [], False
         page = max(1, page)
-        if lang_override in ("it", "en", "fr"):
+        if lang_override == "all":
+            allowed_langs = ["it", "en", "fr"]
+        elif lang_override in ("it", "en", "fr"):
             allowed_langs = [lang_override]
         else:
             allowed_langs = [str(x).lower() for x in (self.cfg.get("mangadex_langs") or ["it"])]
-        qkey = query.strip().lower()
+
+        tag_uuids: List[str] = []
+        if genres:
+            tmap = self._md_get_tag_map()
+            alias_map = {
+                "arti marziali": "martial arts",
+                "avventura": "adventure",
+                "azione": "action",
+                "commedia": "comedy",
+                "drammatico": "drama",
+                "fantascienza": "sci-fi",
+                "maturo": "mature",
+                "mistero": "mystery",
+                "psicologico": "psychological",
+                "romantico": "romance",
+                "scolastico": "school life",
+                "soprannaturale": "supernatural",
+                "storico": "historical",
+                "tragico": "tragedy",
+                "slice of life": "slice of life",
+            }
+            for g in genres:
+                gk = g.strip().lower()
+                uid = tmap.get(gk) or tmap.get(alias_map.get(gk, gk))
+                if uid and uid not in tag_uuids:
+                    tag_uuids.append(uid)
+
+        qkey = f"{query.strip().lower()}|{'/'.join(allowed_langs)}|{'/'.join(tag_uuids)}|{sort_by}"
         raw_offset = 0 if page == 1 else self.md_page_cursor.get((qkey, page - 1), (page - 1) * 25)
         raw_batch_size = 25
         target_valid = 15
@@ -688,9 +765,15 @@ class StoreBackend:
             ]
             for lg in allowed_langs:
                 params.append(("availableTranslatedLanguage[]", lg))
+            for tid in tag_uuids:
+                params.append(("includedTags[]", tid))
             if query.strip():
                 params.append(("title", query.strip()))
                 params.append(("order[relevance]", "desc"))
+            elif sort_by == "rating":
+                params.append(("order[rating]", "desc"))
+            elif sort_by == "newest":
+                params.append(("order[latestUploadedChapter]", "desc"))
             else:
                 params.append(("order[followedCount]", "desc"))
             try:
@@ -737,13 +820,21 @@ class StoreBackend:
                     else:
                         checked[mid] = val
 
+            valid_mids = [str(o["id"]) for o in cands if checked.get(str(o["id"]), 0) > 0]
+            ratings_map = self._md_fetch_ratings(valid_mids)
+
             with self.lock:
                 for o in cands:
                     mid = str(o["id"])
                     cnt = checked.get(mid, 0)
                     if cnt <= 0:
                         continue
+                    rscore = ratings_map.get(mid, 0.0)
+                    if min_rating > 0 and rscore < min_rating:
+                        continue
                     e = self._md_entry_from_obj(o)
+                    if rscore > 0:
+                        e.rating = f"{rscore:.2f}"
                     e.info = f"{cnt} cap. ({allowed_langs[0].upper()})"
                     self.items[e.id] = e
                     entries.append(e)
@@ -949,14 +1040,29 @@ class StoreBackend:
         return vols
 
     # ---- MangaWorld ----
-    def search_mangaworld(self, query: str, page: int = 1) -> Tuple[List[MangaEntry], bool]:
+    def search_mangaworld(
+        self,
+        query: str,
+        page: int = 1,
+        genres: Optional[List[str]] = None,
+        min_rating: float = 0.0,
+        sort_by: str = "",
+    ) -> Tuple[List[MangaEntry], bool]:
         if not (self.cfg.get("enable_mangaworld", True) and self.session and self.mw_scraper):
             return [], False
         page = max(1, page)
         url = "https://www.mangaworld.me/archive"
-        params: Dict[str, str] = {"keyword": query.strip()} if query.strip() else {"sort": "most_read"}
+        params: List[Tuple[str, str]] = []
+        if query.strip():
+            params.append(("keyword", query.strip()))
+        else:
+            params.append(("sort", "newest" if sort_by == "newest" else "most_read"))
+        for g in genres or []:
+            slug = re.sub(r"[^a-z0-9]+", "-", g.strip().lower()).strip("-")
+            if slug:
+                params.append(("genre", slug))
         if page > 1:
-            params["page"] = str(page)
+            params.append(("page", str(page)))
         try:
             resp = self.session.get(
                 url,
@@ -986,12 +1092,20 @@ class StoreBackend:
             if murl in seen or not title:
                 continue
             seen.add(murl)
+            rm = re.search(r'rating-chip[^>]*>.*?<strong>([0-9]+(?:\.[0-9]+)?)</strong>', blk, re.S | re.I)
+            rating_str = rm.group(1) if rm else ""
+            if min_rating > 0:
+                try:
+                    if float(rating_str or "0") < min_rating:
+                        continue
+                except ValueError:
+                    continue
             cm = re.search(r'<img[^>]+src="([^"]+)"', blk, re.I)
             cover_url = html_lib.unescape(cm.group(1)) if cm else ""
             sm = re.search(r'class="[^"]*status[^"]*"[^>]*>([^<]+)<', blk, re.I)
             status = html_lib.unescape(sm.group(1)).strip() if sm else ""
             gm = re.findall(r'/archive\?genre=[^"]*"[^>]*>([^<]+)<', blk, re.I)
-            genres = ", ".join(html_lib.unescape(g).strip() for g in gm[:6])
+            entry_genres = ", ".join(html_lib.unescape(g).strip() for g in gm[:6])
             dm = re.search(r'class="[^"]*archive-plot[^"]*"[^>]*>(.*?)</p>', blk, re.S | re.I)
             desc = re.sub(r"<[^>]+>", "", html_lib.unescape(dm.group(1))).strip() if dm else ""
             eid = short_id("mw", murl)
@@ -999,15 +1113,19 @@ class StoreBackend:
                 id=eid,
                 title=title,
                 source="MangaWorld",
-                genres=genres,
+                genres=entry_genres,
                 desc=desc or "Apri per scaricare dettagli e volumi da MangaWorld.",
                 status=status,
                 lang="IT",
                 info=status or "MangaWorld",
                 cover_url=cover_url,
                 remote_url=murl,
+                rating=rating_str,
             )
             entries.append(e)
+
+        if sort_by == "rating" and len(entries) > 1:
+            entries.sort(key=lambda x: float(x.rating or "0") if x.rating else 0.0, reverse=True)
 
         has_next = bool(entries) and (
             f"page={page + 1}" in text or 'rel="next"' in text or len(entries) >= 20
@@ -1206,6 +1324,7 @@ class StoreBackend:
             cover_url=cover_url,
             remote_id=code,
             remote_url=f"https://nhentai.net/g/{code}/",
+            rating=str(favs) if favs > 0 else "",
         )
 
     def _nh_load_gallery(self, entry: MangaEntry) -> List[VolumeEntry]:
@@ -1323,7 +1442,15 @@ class StoreBackend:
             self.volumes[vol.id] = vol
         return [vol]
 
-    def search_nhentai(self, query: str, page: int = 1) -> Tuple[List[MangaEntry], bool]:
+    def search_nhentai(
+        self,
+        query: str,
+        page: int = 1,
+        tags: Optional[List[str]] = None,
+        lang_filter: str = "",
+        min_fav: int = 0,
+        sort_by: str = "",
+    ) -> Tuple[List[MangaEntry], bool]:
         if not self.session:
             return [], False
         page = max(1, page)
@@ -1348,11 +1475,25 @@ class StoreBackend:
                 self.items[e.id] = e
             return [e], False
 
+        terms: List[str] = []
+        if q:
+            terms.append(q)
+        lf = (lang_filter or "").strip().lower()
+        lang_alias = {"en": "english", "ja": "japanese", "jp": "japanese", "zh": "chinese", "cn": "chinese", "it": "italian"}
+        if lf and lf not in ("all", "auto"):
+            terms.append(f"language:{lang_alias.get(lf, lf)}")
+        for tg in tags or []:
+            ts = tg.strip()
+            if ts:
+                terms.append(f'tag:"{ts}"' if " " in ts else f"tag:{ts}")
+        full_q = " ".join(terms).strip()
+
         try:
-            if q:
+            if full_q or sort_by in ("popular", "rating"):
+                search_q = full_q or "pages:>0"
                 resp = self.session.get(
                     f"{_NHENTAI_API_BASE}/search",
-                    params={"query": q, "page": str(page), "sort": "popular"},
+                    params={"query": search_q, "page": str(page), "sort": "popular" if sort_by != "newest" else "recent"},
                     headers=self._nh_headers(),
                     timeout=18,
                 )
@@ -1377,6 +1518,8 @@ class StoreBackend:
         with self.lock:
             for obj in batch:
                 if not isinstance(obj, dict) or not obj.get("id"):
+                    continue
+                if min_fav > 0 and int(obj.get("num_favorites") or 0) < min_fav:
                     continue
                 e = self._nh_entry_from_summary(obj)
                 prev = self.items.get(e.id)
@@ -1404,6 +1547,7 @@ class StoreBackend:
             writer=ri.writer or "",
             artist=ri.artist or "",
             original_lang=ri.original_lang or "ja",
+            rating=getattr(ri, "rating", "") or "",
         )
         if load_volumes and ri.chapters:
             vols = self._pack_remote_chapters(ri, eid)
@@ -1493,7 +1637,7 @@ class StoreBackend:
         return entries
 
     def active_sources(self) -> List[Tuple[str, str]]:
-        """Restituisce le sorgenti Store attualmente abilitate secondo store_config.json."""
+        """Restituisce le sorgenti dello Store manga regolare abilitate secondo store_config.json."""
         self._maybe_reload_config()
         out: List[Tuple[str, str]] = [("all", "Tutti")]
         with self.lock:
@@ -1504,8 +1648,6 @@ class StoreBackend:
             out.append(("mangaworld", "MangaWorld"))
         if self.cfg.get("enable_mangadex", True):
             out.append(("mangadex", "MangaDex"))
-        # nHentai resta sempre incluso indipendentemente dalle spunte opzionali
-        out.append(("nhentai", "nHentai"))
         if HAS_MULTI_SOURCES and multi_sources is not None:
             enabled_sites = self._enabled_localized_sites()
             for site_name in multi_sources.ALL_LOCALIZED_SOURCES:
@@ -1514,53 +1656,161 @@ class StoreBackend:
                     out.append((site_name.lower(), label))
         return out
 
-    def search_localized(self, lang: str, query: str, page: int = 1) -> Tuple[List[MangaEntry], bool]:
+    def search_localized(
+        self,
+        lang: str,
+        query: str,
+        page: int = 1,
+        genres: Optional[List[str]] = None,
+        min_rating: float = 0.0,
+    ) -> Tuple[List[MangaEntry], bool]:
         if not (HAS_MULTI_SOURCES and multi_sources is not None and self.session):
             return [], False
         enabled_sites = self._enabled_localized_sites()
         if not enabled_sites:
             return [], False
         raw_items, has_next = multi_sources.search_localized_catalog(
-            self.session, lang, query, page=page, enabled_sources=enabled_sites
+            self.session, lang, query, page=page, enabled_sources=enabled_sites,
+            genres=genres, min_rating=min_rating,
         )
         return self._cache_remote_entries(raw_items), has_next
 
-    def search_all_enabled_localized(self, query: str, page: int = 1, prefer_lang: str = "it") -> Tuple[List[MangaEntry], bool]:
+    def search_all_enabled_localized(
+        self,
+        query: str,
+        page: int = 1,
+        prefer_lang: str = "it",
+        genres: Optional[List[str]] = None,
+        min_rating: float = 0.0,
+    ) -> Tuple[List[MangaEntry], bool]:
         if not (HAS_MULTI_SOURCES and multi_sources is not None and self.session):
             return [], False
         enabled_sites = self._enabled_localized_sites()
         if not enabled_sites:
             return [], False
         raw_items, has_next = multi_sources.search_all_enabled_sites(
-            self.session, query, page=page, enabled_sources=enabled_sites, prefer_lang=prefer_lang
+            self.session, query, page=page, enabled_sources=enabled_sites,
+            prefer_lang=prefer_lang, genres=genres, min_rating=min_rating,
         )
         return self._cache_remote_entries(raw_items), has_next
 
-    def search_single_multi(self, site_key: str, query: str, page: int = 1, lang: str = "en") -> Tuple[List[MangaEntry], bool]:
+    def search_single_multi(
+        self,
+        site_key: str,
+        query: str,
+        page: int = 1,
+        lang: str = "en",
+        genres: Optional[List[str]] = None,
+        min_rating: float = 0.0,
+    ) -> Tuple[List[MangaEntry], bool]:
         if not (HAS_MULTI_SOURCES and multi_sources is not None and self.session):
             return [], False
         enabled_low = {s.lower() for s in self._enabled_localized_sites()}
         if site_key.lower() not in enabled_low:
             return [], False
         raw_items, has_next = multi_sources.search_single_source(
-            self.session, site_key, query, page=page, lang=lang
+            self.session, site_key, query, page=page, lang=lang,
+            genres=genres, min_rating=min_rating,
         )
         return self._cache_remote_entries(raw_items), has_next
 
+    def suggest(self, src: str, query: str, lang: Optional[str] = None, limit: int = 14) -> List[str]:
+        """Suggerimenti dinamici di titoli/tag dal server attivo corrente."""
+        self._maybe_reload_config()
+        src = (src or "all").lower()
+        q = (query or "").strip()
+        ql = q.lower()
+        active_lang = (lang or self.cfg.get("store_lang") or "it").lower()
+        if active_lang not in ("it", "en", "fr"):
+            active_lang = "it"
+        out: List[str] = []
+        seen = set()
+
+        def push_title(t: str) -> None:
+            s = re.sub(r"\s+", " ", str(t or "")).strip()
+            if not s or len(s) < 2:
+                return
+            k = s.lower()
+            if k not in seen:
+                seen.add(k)
+                out.append(s[:40])
+
+        # Prima suggerimenti istantanei già presenti in cache per quella sorgente
+        src_match = {
+            "mangaworld": ("mangaworld", "mangaworldadult"),
+            "mangadex": ("mangadex",),
+            "nhentai": ("nhentai",),
+        }
+        with self.lock:
+            for e in self.items.values():
+                es = e.source.lower()
+                if src == "local" and e.id not in self.local_ids:
+                    continue
+                elif src in src_match and es not in src_match[src]:
+                    continue
+                elif src not in ("all", "local") and src not in src_match and es != src:
+                    continue
+                if not ql or ql in e.title.lower():
+                    push_title(e.title)
+                    if len(out) >= limit:
+                        return out[:limit]
+
+        # Poi interrogazione live sullo specifico server selezionato
+        try:
+            if src == "nhentai":
+                pop_tags = (
+                    "full color", "uncensored", "translated", "english", "italian",
+                    "sole female", "sole male", "vanilla", "milf", "schoolgirl uniform",
+                    "stockings", "glasses", "tankoubon", "netorare", "yuri", "yaoi",
+                )
+                for tg in pop_tags:
+                    if not ql or ql in tg:
+                        push_title(tg)
+                items, _ = self.search_nhentai(q, page=1, sort_by="popular")
+                for e in items:
+                    push_title(e.title)
+            elif src == "mangaworld":
+                items, _ = self.search_mangaworld(q, page=1)
+                for e in items:
+                    push_title(e.title)
+            elif src == "mangadex":
+                items, _ = self.search_mangadex(q, page=1, lang_override=active_lang)
+                for e in items:
+                    push_title(e.title)
+            elif HAS_MULTI_SOURCES and multi_sources is not None and src in {s.lower() for s in multi_sources.ALL_LOCALIZED_SOURCES}:
+                for t in multi_sources.suggest_single_source(self.session, src, q, lang=active_lang, limit=limit):
+                    push_title(t)
+            elif src == "all":
+                items, _ = self.catalog("all", q, page=1, lang=active_lang)
+                for e in items:
+                    push_title(e.title)
+        except Exception as exc:
+            print(f"[SUGGEST {src}] errore: {exc}")
+        return out[:limit]
+
     # ---- Catalog / item / cover / prepare ----
-    def catalog(self, src: str, query: str, page: int = 1, lang: Optional[str] = None) -> Tuple[List[MangaEntry], bool]:
+    def catalog(
+        self,
+        src: str,
+        query: str,
+        page: int = 1,
+        lang: Optional[str] = None,
+        genres: Optional[List[str]] = None,
+        min_rating: float = 0.0,
+        sort_by: str = "",
+    ) -> Tuple[List[MangaEntry], bool]:
         self._maybe_reload_config()
         src = (src or "all").lower()
         q = (query or "").strip()
         ql = q.lower()
         page = max(1, page)
-        active_lang = (lang or self.cfg.get("store_lang") or "it").lower()
-        if active_lang not in ("it", "en", "fr"):
-            active_lang = "it"
+        raw_lang = (lang or self.cfg.get("store_lang") or "it").lower()
+        active_lang = raw_lang if raw_lang in ("it", "en", "fr", "all") else "it"
         out: List[MangaEntry] = []
 
         if src == "local":
             matched: List[MangaEntry] = []
+            req_g = [g.strip().lower() for g in (genres or []) if g.strip()]
             with self.lock:
                 for eid in self.local_ids:
                     e = self.items.get(eid)
@@ -1568,12 +1818,16 @@ class StoreBackend:
                         continue
                     if ql and ql not in e.title.lower() and ql not in e.genres.lower() and ql not in e.desc.lower():
                         continue
+                    if raw_lang in ("it", "en", "fr") and e.lang and e.lang.lower() != raw_lang:
+                        continue
+                    if req_g and not all(g in e.genres.lower() for g in req_g):
+                        continue
                     matched.append(e)
             per_page = 20
             start = (page - 1) * per_page
             return matched[start : start + per_page], (start + per_page < len(matched))
 
-        if src == "all" and page == 1:
+        if src == "all" and page == 1 and not genres and min_rating <= 0:
             with self.lock:
                 for eid in self.local_ids:
                     e = self.items.get(eid)
@@ -1584,38 +1838,56 @@ class StoreBackend:
                     out.append(e)
 
         if src in ("localized", "en", "fr"):
-            loc_lang = src if src in ("en", "fr") else active_lang
-            return self.search_localized(loc_lang, q, page=page)
+            loc_lang = src if src in ("en", "fr") else ("en" if active_lang == "all" else active_lang)
+            return self.search_localized(loc_lang, q, page=page, genres=genres, min_rating=min_rating)
 
         if src == "mangaworld":
+            if raw_lang in ("en", "fr"):
+                # Filtro lingua esplicito su EN/FR: MangaWorld è solo IT
+                return [], False
             if self.cfg.get("enable_mangaworld", True):
-                return self.search_mangaworld(q, page=page)
-            if active_lang in ("en", "fr"):
-                return self.search_localized(active_lang, q, page=page)
+                return self.search_mangaworld(q, page=page, genres=genres, min_rating=min_rating, sort_by=sort_by)
             return [], False
 
         if src == "mangadex":
-            return self.search_mangadex(q, page=page, lang_override=active_lang)
+            return self.search_mangadex(
+                q, page=page, lang_override=active_lang, genres=genres, min_rating=min_rating, sort_by=sort_by
+            )
 
         if src == "nhentai":
-            return self.search_nhentai(q, page=page)
+            nh_lang = (lang or "").strip().lower()
+            nh_fav = int(min_rating) if min_rating >= 10 else ({1: 0, 2: 100, 3: 500, 4: 1000}.get(int(min_rating), 0))
+            nh_sort = sort_by or ("popular" if int(min_rating) >= 1 else "")
+            return self.search_nhentai(
+                q, page=page, tags=genres, lang_filter=nh_lang, min_fav=nh_fav, sort_by=nh_sort
+            )
 
         if HAS_MULTI_SOURCES and multi_sources is not None:
             known_sites = {s.lower() for s in multi_sources.ALL_LOCALIZED_SOURCES}
             if src in known_sites:
-                return self.search_single_multi(src, q, page=page, lang=active_lang)
+                site_items, site_next = self.search_single_multi(
+                    src, q, page=page, lang=("fr" if active_lang == "fr" else "en"),
+                    genres=genres, min_rating=min_rating,
+                )
+                if raw_lang in ("it", "en", "fr"):
+                    site_items = [x for x in site_items if not x.lang or x.lang.lower() == raw_lang]
+                return site_items, site_next
 
         # src == "all": esegue in parallelo tutti i server SFW abilitati (MangaWorld + MangaDex + siti EN/FR)
         buckets: List[List[MangaEntry]] = []
         has_next = False
         tasks: List[Tuple[str, Any]] = []
         with ThreadPoolExecutor(max_workers=3) as ex:
-            if self.cfg.get("enable_mangaworld", True):
-                tasks.append(("mw", ex.submit(self.search_mangaworld, q, page)))
+            if self.cfg.get("enable_mangaworld", True) and raw_lang in ("it", "all", "auto", ""):
+                tasks.append(("mw", ex.submit(self.search_mangaworld, q, page, genres, min_rating, sort_by)))
             if self.cfg.get("enable_mangadex", True):
-                tasks.append(("md", ex.submit(self.search_mangadex, q, page, active_lang)))
-            if self._enabled_localized_sites():
-                tasks.append(("ms", ex.submit(self.search_all_enabled_localized, q, page, active_lang)))
+                tasks.append(("md", ex.submit(self.search_mangadex, q, page, active_lang, genres, min_rating, sort_by)))
+            if self._enabled_localized_sites() and raw_lang in ("en", "fr", "all", "auto", ""):
+                pref = "fr" if raw_lang == "fr" else "en"
+                if raw_lang in ("en", "fr"):
+                    tasks.append(("ms", ex.submit(self.search_localized, raw_lang, q, page, genres, min_rating)))
+                else:
+                    tasks.append(("ms", ex.submit(self.search_all_enabled_localized, q, page, pref, genres, min_rating)))
             for _tag, fut in tasks:
                 try:
                     items_part, part_next = fut.result()
@@ -1625,13 +1897,6 @@ class StoreBackend:
                 except Exception as exc:
                     print(f"[CATALOG all {_tag}] errore: {exc}")
 
-        if not buckets:
-            nh_items, nh_next = self.search_nhentai(q, page=page)
-            if nh_items:
-                buckets.append(nh_items)
-            has_next = has_next or nh_next
-
-        # Intercala tra MangaWorld, MangaDex e i siti EN/FR per evitare che un solo server monopolizzi pagina 1
         idx = 0
         while True:
             added = False

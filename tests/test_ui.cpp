@@ -49,6 +49,12 @@ bool askText(const char*, const std::string&, std::string& out, bool) {
     out = g_answer;
     return g_answerOk;
 }
+bool askTextSearch(const char*, const std::string&, std::string& out, const char*,
+                   const std::vector<std::string>&, bool& outMiddlePressed) {
+    outMiddlePressed = false;
+    out = g_answer;
+    return g_answerOk;
+}
 void lock() { g_mutex.lock(); }
 void unlock() { g_mutex.unlock(); }
 void wake() {

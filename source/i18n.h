@@ -469,6 +469,31 @@ inline constexpr const char* const kStoreEmptySearch = I18N_TR("Nessun risultato
 inline constexpr const char* const kStoreEmptyOffline = I18N_TR("Offline. Avvia avvia_store.bat sul PC e premi Y.", "Offline. Run avvia_store.bat on PC and press Y.", "Hors ligne. Lancez avvia_store.bat sur PC puis appuyez sur Y.");
 inline constexpr const char* const kStoreFootSearch = I18N_TR("Cerca", "Search", "Chercher");
 inline constexpr const char* const kStoreFootServer = I18N_TR("Server", "Server", "Serveur");
+inline constexpr const char* const kStoreFootFilters = I18N_TR("Filtri", "Filters", "Filtres");
+inline constexpr const char* const kStoreFilterTitle = I18N_TR("Filtri catalogo", "Catalog filters", "Filtres catalogue");
+inline constexpr const char* const kStoreFilterNote = I18N_TR("Filtra per valutazione, lingua e selezione.", "Filter by rating, language and selection.", "Filtrer par note, langue et sélection.");
+inline constexpr const char* const kStoreFilterStarsLabel = I18N_TR("Stelle / Valutaz.: ", "Rating / Stars: ", "Étoiles / Note : ");
+inline constexpr const char* const kStoreFilterPopLabel = I18N_TR("Stelle / Preferiti: ", "Rating / Favorites: ", "Étoiles / Favoris : ");
+inline constexpr const char* const kStoreFilterLangLabel = I18N_TR("Lingua: ", "Language: ", "Langue : ");
+inline constexpr const char* const kStoreFilterGenresLabel = I18N_TR("Generi (36)", "Genres (36)", "Genres (36)");
+inline constexpr const char* const kStoreFilterTagsLabel = I18N_TR("Tag", "Tags", "Tags");
+inline constexpr const char* const kStoreFilterAddTag = I18N_TR("Aggiungi tag (tastiera)", "Add tag (keyboard)", "Ajouter un tag (clavier)");
+inline constexpr const char* const kStoreFilterApply = I18N_TR("Applica filtri", "Apply filters", "Appliquer filtres");
+inline constexpr const char* const kStoreFilterReset = I18N_TR("Azzera filtri", "Reset filters", "Réinitialiser");
+inline constexpr const char* const kStoreLangAuto = I18N_TR("Auto", "Auto", "Auto");
+inline constexpr const char* const kStoreLangAll = I18N_TR("Tutte", "All", "Toutes");
+inline constexpr const char* const kStoreStarsAny = I18N_TR("Tutte", "Any", "Toutes");
+inline constexpr const char* const kStoreSortRecent = I18N_TR("Recenti", "Recent", "Récents");
+inline constexpr const char* const kStoreSortPopular = I18N_TR("Popolari", "Popular", "Populaires");
+inline constexpr const char* const kStoreSuggestBtn = I18N_TR("Consigli", "Suggest", "Conseils");
+inline constexpr const char* const kStoreSuggestTitle = I18N_TR("Suggerimenti server", "Server suggestions", "Suggestions serveur");
+inline constexpr const char* const kStoreEditQuery = I18N_TR("Modifica ricerca...", "Edit search...", "Modifier recherche...");
+inline constexpr const char* const kStoreNoSuggest = I18N_TR("Nessun suggerimento trovato", "No suggestions found", "Aucune suggestion");
+inline constexpr const char* const kStoreTagPrompt = I18N_TR("Nome tag nHentai", "nHentai tag name", "Nom du tag nHentai");
+inline constexpr const char* const kStoreGridGenresHead = I18N_TR("36 GENERI", "36 GENRES", "36 GENRES");
+inline constexpr const char* const kStoreGridTagsHead = I18N_TR("TAG NHENTAI", "NHENTAI TAGS", "TAGS NHENTAI");
+inline constexpr const char* const kStoreGridApply = I18N_TR("Conferma", "Apply", "Valider");
+inline constexpr const char* const kStoreGridClear = I18N_TR("Azzera", "Clear", "Effacer");
 
 inline std::string storeInvalidServerHttp(int status) {
     return std::string(I18N_TR("Server non valido (HTTP ", "Invalid server (HTTP ", "Serveur invalide (HTTP ")) +

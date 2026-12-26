@@ -68,7 +68,11 @@ private:
     void startOpenItem();
     void startDownload(const StoreVol& vol);
     void openSearch();
+    void showLiveSuggestions(const std::string& initialSeed);
+    std::vector<std::string> fetchSuggestionsNow(const std::string& prefix);
     void openServerMenu();
+    void openFilterMenu();
+    void openTermsGrid();
     void openSourceMenu();
     void enterManualIp();
     void enterStorePassword(bool retryCatalog = true);
@@ -99,6 +103,7 @@ private:
     bool hasNext_ = false;
     bool loadingMore_ = false;
     std::string query_;
+    StoreFilters filters_;
     std::vector<StoreItem> items_;
     StoreItem detailItem_;
     std::vector<StoreVol> vols_;
@@ -421,7 +426,12 @@ void Store::runJob(const JobReq& req) {
             std::vector<nh::Item> nhItems;
             bool gotNext = false;
             std::string err;
-            bool ok = nh::search(req.query, std::max(1, req.page), nhItems, gotNext, err);
+            static const int kFavSteps[5] = {0, 0, 100, 500, 1000};
+            int lvl = std::max(0, std::min(4, req.filters.ratingLevel));
+            int minFav = kFavSteps[lvl];
+            bool sortPop = (lvl >= 1);
+            bool ok = nh::search(req.query, std::max(1, req.page), nhItems, gotNext, err,
+                                 req.filters.lang, req.filters.terms, minFav, sortPop);
             std::vector<StoreItem> parsed;
             if (ok) {
                 parsed.reserve(nhItems.size());
@@ -435,6 +445,7 @@ void Store::runJob(const JobReq& req) {
                     si.desc = ni.desc;
                     si.lang = ni.lang;
                     si.info = ni.info;
+                    if (ni.favorites > 0) si.rating = std::to_string(ni.favorites);
                     si.hasCover = !ni.coverUrl.empty();
                     if (!ni.coverUrl.empty()) nhCoverUrls_[si.id] = ni.coverUrl;
                     parsed.push_back(std::move(si));
@@ -459,11 +470,30 @@ void Store::runJob(const JobReq& req) {
             return;
         }
         std::string srcId = nhentaiOnly_ ? "nhentai" : (req.srcId.empty() ? "all" : req.srcId);
-        std::string path = withPw(std::string("/catalog?src=") + net::urlEncode(srcId) +
-                                      "&q=" + net::urlEncode(req.query) +
-                                      "&page=" + std::to_string(std::max(1, req.page)) +
-                                      "&lang=" + i18n::kStoreLangCode,
-                                  pw);
+        std::string reqLang = req.filters.lang.empty()
+                                  ? (nhentaiOnly_ ? std::string("") : std::string(i18n::kStoreLangCode))
+                                  : req.filters.lang;
+        std::string rawPath = std::string("/catalog?src=") + net::urlEncode(srcId) +
+                              "&q=" + net::urlEncode(req.query) +
+                              "&page=" + std::to_string(std::max(1, req.page)) +
+                              "&lang=" + net::urlEncode(reqLang);
+        if (!req.filters.terms.empty()) {
+            rawPath += "&genres=" + net::urlEncode(req.filters.termsCsv());
+        }
+        if (req.filters.ratingLevel > 0) {
+            if (nhentaiOnly_) {
+                static const int kNhFavs[5] = {0, 1, 100, 500, 1000};
+                int lvl = std::max(0, std::min(4, req.filters.ratingLevel));
+                rawPath += "&min_rating=" + std::to_string(kNhFavs[lvl]);
+                rawPath += "&sort=popular";
+            } else {
+                static const int kRegScores[5] = {0, 6, 7, 8, 9};
+                int lvl = std::max(0, std::min(4, req.filters.ratingLevel));
+                rawPath += "&min_rating=" + std::to_string(kRegScores[lvl]);
+                rawPath += "&sort=rating";
+            }
+        }
+        std::string path = withPw(rawPath, pw);
         std::vector<uint8_t> body;
         std::map<std::string, std::string> hdr;
         int status = 0;
@@ -920,6 +950,23 @@ void Store::loadSdCatalog() {
                 it.desc = i18n::storeSdFileDesc(it.info);
         }
         if (it.lang.empty()) it.lang = "SD";
+        if (filters_.ratingLevel > 0 && it.rating.empty() == false) {
+            double val = strtod(it.rating.c_str(), nullptr);
+            static const double kMinSc[5] = {0.0, 6.0, 7.0, 8.0, 9.0};
+            if (val < kMinSc[std::max(0, std::min(4, filters_.ratingLevel))]) continue;
+        }
+        if (filters_.lang == "it" || filters_.lang == "en" || filters_.lang == "fr") {
+            std::string il;
+            for (unsigned char c : it.lang) il += (char)tolower(c);
+            if (!il.empty() && il != "sd" && il != filters_.lang) continue;
+        }
+        bool gOk = true;
+        for (const auto& tg : filters_.terms) {
+            std::string tl;
+            for (unsigned char c : tg) tl += (char)tolower(c);
+            if (!containsLower(it.genres, tl)) { gOk = false; break; }
+        }
+        if (!gOk) continue;
         if (!containsLower(it.title, ql) && !containsLower(it.genres, ql) && !containsLower(it.desc, ql))
             continue;
         out.push_back(std::move(it));
@@ -1019,6 +1066,7 @@ void Store::startCatalog(bool append) {
     r.srcId = sid;
     r.directNh = useDirectNh();
     r.query = query_;
+    r.filters = filters_;
     r.page = append ? (page_ + 1) : 1;
     r.append = append;
     enqueue(r);
@@ -1164,12 +1212,329 @@ Color Store::sourceColor(const std::string& src) const {
     return t.misprint;
 }
 
+class TermGridScreen : public Screen {
+public:
+    TermGridScreen(App& app, const char* title, std::vector<std::string> allTerms,
+                   std::vector<std::string> initialSelected,
+                   std::function<void(std::vector<std::string>)> onApply)
+        : Screen(app), title_(title), terms_(std::move(allTerms)), onApply_(std::move(onApply)) {
+        selected_.resize(terms_.size(), false);
+        for (size_t i = 0; i < terms_.size(); i++) {
+            for (const auto& s : initialSelected) {
+                if (s == terms_[i]) selected_[i] = true;
+            }
+        }
+    }
+    bool overlay() const override { return true; }
+
+    int update(const Input& in) override {
+        const int cols = 3, visRows = 5;
+        int n = (int)terms_.size();
+        int dirty = kNothing;
+        if (in.down & kB) { app.sound.play(Sfx::Back); app.pop(); return kBoth; }
+        if (in.down & kX) { commit(); return kBoth; }
+        if (in.down & kY) {
+            std::fill(selected_.begin(), selected_.end(), false);
+            app.sound.play(Sfx::Toggle);
+            return kBottom;
+        }
+        if (in.down & kA && n > 0) {
+            selected_[sel_] = !selected_[sel_];
+            app.sound.play(Sfx::Toggle);
+            dirty |= kBottom;
+        }
+        int old = sel_;
+        if (n > 0) {
+            if (in.repeat & kRight) sel_ = std::min(n - 1, sel_ + 1);
+            if (in.repeat & kLeft) sel_ = std::max(0, sel_ - 1);
+            if (in.repeat & kDown) sel_ = std::min(n - 1, sel_ + cols);
+            if (in.repeat & kUp) sel_ = std::max(0, sel_ - cols);
+        }
+        int curRow = sel_ / cols;
+        if (curRow < firstRow_) firstRow_ = curRow;
+        if (curRow >= firstRow_ + visRows) firstRow_ = curRow - visRows + 1;
+        if (sel_ != old) { app.sound.play(Sfx::Move); dirty |= kBottom; }
+
+        if (in.touch) {
+            if (!touching_) { touching_ = true; dragged_ = false; startX_ = in.tx; startY_ = lastY_ = in.ty; }
+            if (startY_ >= 42 && startY_ < 208 && abs(in.ty - startY_) > 10) {
+                dragged_ = true;
+                int maxRow = std::max(0, (n + cols - 1) / cols - visRows);
+                if (in.ty - lastY_ > 22 && firstRow_ > 0) { firstRow_--; lastY_ = in.ty; dirty |= kBottom; }
+                if (lastY_ - in.ty > 22 && firstRow_ < maxRow) { firstRow_++; lastY_ = in.ty; dirty |= kBottom; }
+            }
+        } else if (touching_) {
+            touching_ = false;
+            if (!dragged_) {
+                if (startY_ < 16) { app.sound.play(Sfx::Back); app.pop(); return kBoth; }
+                if (startY_ >= 210) {
+                    if (startX_ < 107) commit();
+                    else if (startX_ < 213) {
+                        std::fill(selected_.begin(), selected_.end(), false);
+                        app.sound.play(Sfx::Toggle);
+                        dirty |= kBottom;
+                    } else { app.sound.play(Sfx::Back); app.pop(); return kBoth; }
+                } else if (startY_ >= 42 && startY_ < 208) {
+                    int row = firstRow_ + (startY_ - 42) / 32;
+                    int col = std::min(cols - 1, std::max(0, (startX_ - 8) / 101));
+                    int idx = row * cols + col;
+                    if (idx >= 0 && idx < n) {
+                        sel_ = idx;
+                        selected_[idx] = !selected_[idx];
+                        app.sound.play(Sfx::Toggle);
+                        dirty |= kBottom;
+                    }
+                }
+            }
+        }
+        return dirty;
+    }
+
+    void draw(Canvas&, Canvas& c) override {
+        const Theme& t = app.theme();
+        c.blend({0, 0, 320, 240}, {8, 12, 18}, 180);
+        c.sheet(16, 8, t.raised);
+        int cnt = 0;
+        for (bool b : selected_) if (b) cnt++;
+        std::string head = std::string(title_) + (cnt ? (" (" + std::to_string(cnt) + ")") : "");
+        c.text(bodyFont, 14, 18, head, t.accent);
+
+        const int cols = 3, visRows = 5;
+        int n = (int)terms_.size();
+        for (int r = 0; r < visRows; r++) {
+            for (int col = 0; col < cols; col++) {
+                int idx = (firstRow_ + r) * cols + col;
+                if (idx >= n) break;
+                int x = 8 + col * 101, y = 42 + r * 32, w = 96, h = 28;
+                bool checked = selected_[idx], focus = (idx == sel_);
+                Color bg = checked ? t.accent : t.bg;
+                if (focus && !checked) bg = t.tone;
+                c.fill({x, y, w, h}, bg);
+                if (focus) {
+                    c.fill({x, y, w, 2}, t.misprint);
+                    c.fill({x, y + h - 2, w, 2}, t.misprint);
+                }
+                c.text(bodyFont, x + 6, y + 5, fitText(bodyFont, terms_[idx], w - 12),
+                       checked ? Color{255, 255, 255} : t.text);
+            }
+        }
+        c.fill({0, 210, 320, 30}, t.bg);
+        const char* keys[3] = {"X", "Y", "B"};
+        const char* lbls[3] = {i18n::kStoreGridApply, i18n::kStoreGridClear, i18n::kBack};
+        for (int i = 0; i < 3; i++) {
+            int x = i * 320 / 3;
+            int kw = textWidth(bodyFont, keys[i]), tot = kw + 5 + textWidth(bodyFont, lbls[i]);
+            c.text(bodyFont, x + (107 - tot) / 2, 215, keys[i], t.accent);
+            c.text(bodyFont, x + (107 - tot) / 2 + kw + 5, 215, lbls[i], t.text);
+        }
+    }
+
+private:
+    void commit() {
+        std::vector<std::string> res;
+        for (size_t i = 0; i < terms_.size(); i++) {
+            if (selected_[i]) res.push_back(terms_[i]);
+        }
+        app.sound.play(Sfx::Open);
+        app.pop();
+        if (onApply_) onApply_(std::move(res));
+    }
+    const char* title_;
+    std::vector<std::string> terms_;
+    std::vector<bool> selected_;
+    std::function<void(std::vector<std::string>)> onApply_;
+    int sel_ = 0, firstRow_ = 0;
+    bool touching_ = false, dragged_ = false;
+    int startX_ = 0, startY_ = 0, lastY_ = 0;
+};
+
+std::vector<std::string> Store::fetchSuggestionsNow(const std::string& prefix) {
+    std::vector<std::string> out;
+    std::string ql;
+    for (unsigned char c : prefix) ql += (char)tolower(c);
+
+    // 1) Cache locale istantanea degli elementi già caricati o sulla SD
+    for (const auto& it : items_) {
+        if (it.title.empty()) continue;
+        if (ql.empty() || containsLower(it.title, ql)) {
+            if (std::find(out.begin(), out.end(), it.title) == out.end())
+                out.push_back(it.title);
+        }
+        if (out.size() >= 14) break;
+    }
+
+    // 2) In modalità Store Extra Direct (senza PC), aggiungi i tag nHentai compatibili
+    if (useDirectNh()) {
+        for (const auto& tg : popularNhTags()) {
+            if (ql.empty() || containsLower(tg, ql)) {
+                if (std::find(out.begin(), out.end(), tg) == out.end())
+                    out.push_back(tg);
+            }
+            if (out.size() >= 32) break;
+        }
+        return out;
+    }
+
+    std::string sid = currentSrcId();
+    if (!connected_ || (!nhentaiOnly_ && sid == "sd")) return out;
+
+    std::string h, pw;
+    int p;
+    S_LOCK();
+    h = host_; p = port_; pw = password_;
+    S_UNLOCK();
+
+    std::string sugSrc = nhentaiOnly_ ? std::string("nhentai") : sid;
+    std::string reqLang = filters_.lang.empty()
+                              ? (nhentaiOnly_ ? std::string("") : std::string(i18n::kStoreLangCode))
+                              : filters_.lang;
+    std::string path = withPw(std::string("/suggest?src=") + net::urlEncode(sugSrc) +
+                                  "&q=" + net::urlEncode(prefix) +
+                                  "&lang=" + net::urlEncode(reqLang),
+                              pw);
+    std::vector<uint8_t> body;
+    std::map<std::string, std::string> hdr;
+    int status = 0;
+    std::string err;
+    if (net::httpGet(h, p, path, body, hdr, status, err, 2500, 65536) && status == 200) {
+        std::vector<std::string> live = parseSuggestLines(body);
+        if (!live.empty()) {
+            for (const auto& s : live) {
+                if (std::find(out.begin(), out.end(), s) == out.end()) out.push_back(s);
+            }
+        }
+    }
+    return out;
+}
+
+void Store::showLiveSuggestions(const std::string& initialSeed) {
+    std::vector<std::string> live = fetchSuggestionsNow(initialSeed);
+    std::vector<Sheet::Row> rows;
+    rows.push_back({i18n::kStoreEditQuery, [this, initialSeed] {
+                        query_ = initialSeed;
+                        openSearch();
+                    }, nullptr});
+    if (live.empty()) {
+        rows.push_back({i18n::kStoreNoSuggest, nullptr, nullptr});
+    } else {
+        for (const auto& s : live) {
+            rows.push_back({s, [this, s] {
+                                query_ = s;
+                                inDetail_ = false;
+                                startCatalog(false);
+                            }, nullptr});
+        }
+    }
+    std::string note = currentSrcLabel() + (initialSeed.empty() ? "" : (" : \"" + initialSeed + "\""));
+    app.push(new Sheet(app, i18n::kStoreSuggestTitle, note, std::move(rows)));
+}
+
 void Store::openSearch() {
+    std::vector<std::string> dict = fetchSuggestionsNow(query_);
     std::string out;
-    if (!plat::askText(i18n::kStoreSearchPrompt, query_, out)) return;
+    bool middlePressed = false;
+    if (!plat::askTextSearch(i18n::kStoreSearchPrompt, query_, out,
+                             i18n::kStoreSuggestBtn, dict, middlePressed)) {
+        return;
+    }
+    if (middlePressed) {
+        showLiveSuggestions(out);
+        return;
+    }
     query_ = out;
     inDetail_ = false;
     startCatalog();
+}
+
+void Store::openTermsGrid() {
+    if (nhentaiOnly_) {
+        std::vector<std::string> pool = popularNhTags();
+        for (const auto& sel : filters_.terms) {
+            if (std::find(pool.begin(), pool.end(), sel) == pool.end()) pool.insert(pool.begin(), sel);
+        }
+        app.push(new TermGridScreen(app, i18n::kStoreGridTagsHead, std::move(pool), filters_.terms,
+                                    [this](std::vector<std::string> picked) {
+                                        filters_.terms = std::move(picked);
+                                        openFilterMenu();
+                                    }));
+        return;
+    }
+    app.push(new TermGridScreen(app, i18n::kStoreGridGenresHead, standardGenres(), filters_.terms,
+                                [this](std::vector<std::string> picked) {
+                                    filters_.terms = std::move(picked);
+                                    openFilterMenu();
+                                }));
+}
+
+void Store::openFilterMenu() {
+    std::vector<Sheet::Row> rows;
+    if (nhentaiOnly_) {
+        rows.push_back({i18n::kStoreFilterPopLabel, [this] {
+                            filters_.ratingLevel = (filters_.ratingLevel + 1) % 5;
+                            app.sound.play(Sfx::Toggle);
+                        }, [this]() -> std::string {
+                            static const char* const labels[5] = {i18n::kStoreSortRecent, i18n::kStoreSortPopular, "* 100+", "* 500+", "* 1000+"};
+                            return labels[std::max(0, std::min(4, filters_.ratingLevel))];
+                        }});
+        rows.push_back({i18n::kStoreFilterLangLabel, [this] {
+                            static const char* const codes[5] = {"", "english", "japanese", "chinese", "italian"};
+                            int cur = 0;
+                            for (int i = 0; i < 5; i++) if (filters_.lang == codes[i]) cur = i;
+                            filters_.lang = codes[(cur + 1) % 5];
+                            app.sound.play(Sfx::Toggle);
+                        }, [this]() -> std::string {
+                            if (filters_.lang == "english") return "English";
+                            if (filters_.lang == "japanese") return "Japanese";
+                            if (filters_.lang == "chinese") return "Chinese";
+                            if (filters_.lang == "italian") return "Italian";
+                            return i18n::kStoreLangAll;
+                        }});
+        std::string tVal = filters_.terms.empty() ? i18n::kStoreLangAll : (std::to_string(filters_.terms.size()) + " sel.");
+        rows.push_back({std::string(i18n::kStoreFilterTagsLabel), [this] { openTermsGrid(); }, nullptr, nullptr, tVal});
+        rows.push_back({i18n::kStoreFilterAddTag, [this] {
+                            std::string tagOut;
+                            bool mid = false;
+                            if (plat::askTextSearch(i18n::kStoreTagPrompt, "", tagOut, nullptr, popularNhTags(), mid)) {
+                                if (!tagOut.empty() && std::find(filters_.terms.begin(), filters_.terms.end(), tagOut) == filters_.terms.end()) {
+                                    filters_.terms.push_back(tagOut);
+                                }
+                            }
+                            openFilterMenu();
+                        }, nullptr});
+    } else {
+        rows.push_back({i18n::kStoreFilterStarsLabel, [this] {
+                            filters_.ratingLevel = (filters_.ratingLevel + 1) % 5;
+                            app.sound.play(Sfx::Toggle);
+                        }, [this]() -> std::string {
+                            static const char* const labels[5] = {i18n::kStoreStarsAny, "* 6+", "* 7+", "* 8+", "* 9+"};
+                            return labels[std::max(0, std::min(4, filters_.ratingLevel))];
+                        }});
+        rows.push_back({i18n::kStoreFilterLangLabel, [this] {
+                            static const char* const codes[5] = {"", "all", "it", "en", "fr"};
+                            int cur = 0;
+                            for (int i = 0; i < 5; i++) if (filters_.lang == codes[i]) cur = i;
+                            filters_.lang = codes[(cur + 1) % 5];
+                            app.sound.play(Sfx::Toggle);
+                        }, [this]() -> std::string {
+                            if (filters_.lang == "all") return i18n::kStoreLangAll;
+                            if (filters_.lang == "it") return "IT";
+                            if (filters_.lang == "en") return "EN";
+                            if (filters_.lang == "fr") return "FR";
+                            return i18n::kStoreLangAuto;
+                        }});
+        std::string gVal = filters_.terms.empty() ? i18n::kStoreLangAll : (std::to_string(filters_.terms.size()) + " sel.");
+        rows.push_back({std::string(i18n::kStoreFilterGenresLabel), [this] { openTermsGrid(); }, nullptr, nullptr, gVal});
+    }
+    rows.push_back({i18n::kStoreFilterApply, [this] {
+                        inDetail_ = false;
+                        startCatalog(false);
+                    }, nullptr});
+    rows.push_back({i18n::kStoreFilterReset, [this] {
+                        filters_.reset();
+                        inDetail_ = false;
+                        startCatalog(false);
+                    }, nullptr});
+    app.push(new Sheet(app, i18n::kStoreFilterTitle, i18n::kStoreFilterNote, std::move(rows)));
 }
 
 void Store::enterManualIp() {
@@ -1326,12 +1691,15 @@ int Store::touch(const Input& in) {
     if (dragged_) return kNothing;
 
     if (startY_ >= kFootY) {
-        if (startX_ < 107) {
+        if (startX_ < 80) {
             app.sound.play(Sfx::Open);
             openSearch();
-        } else if (startX_ < 213) {
+        } else if (startX_ < 160) {
             app.sound.play(Sfx::Open);
             openServerMenu();
+        } else if (startX_ < 240) {
+            app.sound.play(Sfx::Open);
+            openFilterMenu();
         } else {
             back();
         }
@@ -1596,6 +1964,11 @@ int Store::update(const Input& in) {
         openServerMenu();
         return kBoth;
     }
+    if (in.down & kSelect) {
+        app.sound.play(Sfx::Open);
+        openFilterMenu();
+        return kBoth;
+    }
     if (in.down & kStart) {
         app.sound.play(Sfx::Open);
         app.push(makeSettings(app));
@@ -1750,9 +2123,10 @@ void Store::drawTop(Canvas& top) {
         y += 16;
     }
 
-    // Bottom info strip (source + lang + status/info)
+    // Bottom info strip (source + lang + rating + status/info)
     std::string meta = it->source;
     if (!it->lang.empty()) meta += " \xc2\xb7 " + it->lang;
+    if (!it->rating.empty()) meta += " \xc2\xb7 *" + it->rating;
     if (!it->info.empty()) meta += " \xc2\xb7 " + it->info;
     else if (!it->status.empty()) meta += " \xc2\xb7 " + it->status;
     top.text(bodyFont, x - 4, 214, fitText(bodyFont, meta, w + 4), t.text);
@@ -1891,7 +2265,12 @@ void Store::drawBottom(Canvas& c) {
             if (!inDetail_) {
                 const StoreItem& it = items_[idx];
                 c.fill({8, y, 5, kRowH - 4}, sourceColor(it.source));
-                std::string right = !it.lang.empty() ? it.lang : "";
+                std::string right;
+                if (!it.rating.empty()) right = "*" + it.rating;
+                if (!it.lang.empty()) {
+                    if (!right.empty()) right += " \xc2\xb7 ";
+                    right += it.lang;
+                }
                 int rw = textWidth(bodyFont, right);
                 c.text(bodyFont, 18, y + 4, fitText(bodyFont, it.title, 276 - rw),
                        on ? Color{255, 255, 255} : t.text);
@@ -1918,13 +2297,20 @@ void Store::drawBottom(Canvas& c) {
 
     // Footer
     c.fill({0, kFootY, 320, 30}, t.raised);
-    static const char* const keys[3] = {"X", "Y", "B"};
-    const char* const names[3] = {i18n::kStoreFootSearch, nhentaiOnly_ ? i18n::kOptions : i18n::kStoreFootServer, i18n::kBack};
-    for (int i = 0; i < 3; i++) {
-        int x = i * 320 / 3;
-        int kw = textWidth(bodyFont, keys[i]), w = kw + 6 + textWidth(bodyFont, names[i]);
-        c.text(bodyFont, x + (107 - w) / 2, kFootY + 5, keys[i], t.accent);
-        c.text(bodyFont, x + (107 - w) / 2 + kw + 6, kFootY + 5, names[i], t.text);
+    static const char* const keys[4] = {"X", "Y", "SEL", "B"};
+    const char* const names[4] = {
+        i18n::kStoreFootSearch,
+        nhentaiOnly_ ? i18n::kOptions : i18n::kStoreFootServer,
+        i18n::kStoreFootFilters,
+        i18n::kBack,
+    };
+    for (int i = 0; i < 4; i++) {
+        int x = i * 80;
+        bool lit = (i == 2 && filters_.active());
+        if (lit) c.fill({x + 2, kFootY + 2, 76, 26}, t.tone);
+        int kw = textWidth(bodyFont, keys[i]), w = kw + 4 + textWidth(bodyFont, names[i]);
+        c.text(bodyFont, x + (80 - w) / 2, kFootY + 5, keys[i], lit ? t.misprint : t.accent);
+        c.text(bodyFont, x + (80 - w) / 2 + kw + 4, kFootY + 5, names[i], t.text);
         if (i)
             for (int k = 0; k < 30; k++) c.fill({x + 1 - k / 10, kFootY + k, 2, 1}, t.bg);
     }

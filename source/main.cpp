@@ -115,6 +115,49 @@ bool askText(const char* hint, const std::string& initial, std::string& out, boo
     return true;
 }
 
+bool askTextSearch(const char* hint, const std::string& initial, std::string& out,
+                   const char* middleBtn, const std::vector<std::string>& dictWords,
+                   bool& outMiddlePressed) {
+    static SwkbdState kb;
+    static std::vector<SwkbdDictWord> s_words;
+    outMiddlePressed = false;
+    char buf[256] = "";
+    int numBtns = (middleBtn && middleBtn[0]) ? 3 : 2;
+    swkbdInit(&kb, SWKBD_TYPE_NORMAL, numBtns, 60);
+    swkbdSetHintText(&kb, hint);
+    swkbdSetInitialText(&kb, initial.c_str());
+    swkbdSetValidation(&kb, SWKBD_ANYTHING, 0, 0);
+    swkbdSetFeatures(&kb, SWKBD_PREDICTIVE_INPUT | SWKBD_DEFAULT_QWERTY);
+    if (numBtns == 3) {
+        swkbdSetButton(&kb, SWKBD_BUTTON_MIDDLE, middleBtn, true);
+    }
+    s_words.clear();
+    if (!dictWords.empty()) {
+        size_t cnt = std::min<size_t>(dictWords.size(), 64);
+        s_words.resize(cnt);
+        for (size_t i = 0; i < cnt; i++) {
+            std::string w = dictWords[i].substr(0, 40);
+            std::string readLower;
+            readLower.reserve(w.size());
+            for (unsigned char c : w) {
+                readLower += (char)(c < 128 ? tolower(c) : c);
+            }
+            swkbdSetDictWord(&s_words[i], readLower.c_str(), w.c_str());
+        }
+        swkbdSetDictionary(&kb, s_words.data(), (int)s_words.size());
+    }
+    SwkbdButton b = swkbdInputText(&kb, buf, sizeof buf);
+    g_redraw = 2;
+    if (b == SWKBD_BUTTON_MIDDLE && numBtns == 3) {
+        out = buf;
+        outMiddlePressed = true;
+        return true;
+    }
+    if (b != SWKBD_BUTTON_CONFIRM) return false;
+    out = buf;
+    return true;
+}
+
 void lock() { LightLock_Lock(&g_lock); }
 void unlock() { LightLock_Unlock(&g_lock); }
 void wake() { LightEvent_Signal(&g_event); }

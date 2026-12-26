@@ -631,7 +631,8 @@ bool detail(const std::string& code, Detail& outDetail, std::string& err) {
 }
 
 bool search(const std::string& query, int page, std::vector<Item>& outItems, bool& outHasNext,
-            std::string& err) {
+            std::string& err, const std::string& langFilter,
+            const std::vector<std::string>& tagsFilter, int minFavorites, bool sortPopular) {
     outItems.clear();
     outHasNext = false;
     if (!ensureCurl(err)) return false;
@@ -646,11 +647,36 @@ bool search(const std::string& query, int page, std::vector<Item>& outItems, boo
         return true;
     }
 
+    std::string fullQ = query;
+    auto trimCopy = [](std::string s) {
+        while (!s.empty() && s.front() == ' ') s.erase(s.begin());
+        while (!s.empty() && s.back() == ' ') s.pop_back();
+        return s;
+    };
+    fullQ = trimCopy(fullQ);
+    if (!langFilter.empty() && langFilter != "all" && langFilter != "auto") {
+        std::string lf = langFilter;
+        if (lf == "en") lf = "english";
+        else if (lf == "ja") lf = "japanese";
+        else if (lf == "zh") lf = "chinese";
+        else if (lf == "it") lf = "italian";
+        if (!fullQ.empty()) fullQ += ' ';
+        fullQ += "language:" + lf;
+    }
+    for (const auto& tg : tagsFilter) {
+        std::string ts = trimCopy(tg);
+        if (ts.empty()) continue;
+        if (!fullQ.empty()) fullQ += ' ';
+        if (ts.find(' ') != std::string::npos) fullQ += "tag:\"" + ts + "\"";
+        else fullQ += "tag:" + ts;
+    }
+
     std::string url;
-    if (query.empty()) {
+    if (fullQ.empty() && !sortPopular && minFavorites <= 0) {
         url = std::string(kApiBase) + "/galleries?page=" + std::to_string(page);
     } else {
-        url = std::string(kApiBase) + "/search?query=" + net::urlEncode(query) +
+        std::string qUse = fullQ.empty() ? "pages:>0" : fullQ;
+        url = std::string(kApiBase) + "/search?query=" + net::urlEncode(qUse) +
               "&page=" + std::to_string(page) + "&sort=popular";
     }
 
@@ -676,6 +702,9 @@ bool search(const std::string& query, int page, std::vector<Item>& outItems, boo
     for (const auto& obj : res->arr) {
         const JVal* idv = obj.get("id");
         if (!idv) continue;
+        const JVal* nf = obj.get("num_favorites");
+        int favs = nf ? (int)nf->asInt() : 0;
+        if (minFavorites > 0 && favs < minFavorites) continue;
         Item it;
         it.code = std::to_string((long long)idv->asInt());
         const JVal* en = obj.get("english_title");
@@ -686,9 +715,8 @@ bool search(const std::string& query, int page, std::vector<Item>& outItems, boo
         const JVal* th = obj.get("thumbnail");
         if (th && !th->asStr().empty()) it.coverUrl = std::string(kThumbBase) + lstripSlash(th->asStr());
         const JVal* np = obj.get("num_pages");
-        const JVal* nf = obj.get("num_favorites");
         it.pages = np ? (int)np->asInt() : 0;
-        it.favorites = nf ? (int)nf->asInt() : 0;
+        it.favorites = favs;
         it.lang = detectLang(it.title);
         it.info = "#" + it.code + " \xc2\xb7 " + std::to_string(it.pages) + "p";
         it.desc = i18n::nhSearchDesc(it.code, it.pages, it.favorites);

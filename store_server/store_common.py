@@ -34,11 +34,11 @@ DEFAULT_ENABLED_SITES: Dict[str, bool] = {
     "LelScans": True,
 }
 
-# Coppie (chiave_interna, etichetta_UI) per la griglia 3x4 dei server nella GUI
+# Coppie (chiave_interna, etichetta_UI) per la griglia dei server manga nella GUI
+# (nHentai resta separato su Store Extra dedicato e non compare nello Store normale)
 SERVER_CHECKBOX_SPECS: Tuple[Tuple[str, str], ...] = (
     ("enable_mangadex", "MangaDex (IT/EN/FR)"),
     ("enable_mangaworld", "MangaWorld (IT)"),
-    ("enable_nhentai", "nHentai (sempre incluso)"),
     ("site:MangaPill", "MangaPill (EN)"),
     ("site:WeebCentral", "WeebCentral (EN)"),
     ("site:MangaKatana", "MangaKatana (EN)"),
@@ -317,6 +317,7 @@ class MangaEntry:
     tags: List[str] = field(default_factory=list)
     age_rating: str = ""
     reading_direction: str = ""
+    rating: str = ""
 
     def has_cover(self) -> bool:
         return bool(

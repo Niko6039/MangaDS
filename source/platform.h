@@ -3,6 +3,7 @@
 // tests/test_ui.cpp for the PC, so the whole interface can be tested without a console.
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace plat {
 extern const char* const kMangaDir;
@@ -20,6 +21,9 @@ double nowMs();
 uint64_t freeBytes();
 void keepAwake(bool on);
 bool askText(const char* hint, const std::string& initial, std::string& out, bool digits = false);
+bool askTextSearch(const char* hint, const std::string& initial, std::string& out,
+                   const char* middleBtn, const std::vector<std::string>& dictWords,
+                   bool& outMiddlePressed);
 
 // Sound: one looping stream for music plus short samples, all mono 16-bit.
 bool audioStart(int rate);  // false when the console can't play sound

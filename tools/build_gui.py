@@ -262,11 +262,7 @@ class BuildGuiWindow(QMainWindow):
         for idx, (key, label) in enumerate(SERVER_CHECKBOX_SPECS):
             cb = QCheckBox(label)
             cb.setChecked(True)
-            if key == "enable_nhentai":
-                cb.setEnabled(False)
-                cb.setToolTip("nHentai è sempre incluso nello Store Server e in Store Extra.")
-            else:
-                cb.toggled.connect(self._on_server_checkbox_toggled)
+            cb.toggled.connect(self._on_server_checkbox_toggled)
             self._server_checks[key] = cb
             srv_grid.addWidget(cb, idx // 3, idx % 3)
         sl.addLayout(srv_grid)
@@ -318,15 +314,13 @@ class BuildGuiWindow(QMainWindow):
         return None
 
     def _collect_server_flags(self) -> Dict[str, bool]:
-        flags = {k: cb.isChecked() for k, cb in self._server_checks.items()}
-        flags["enable_nhentai"] = True
-        return flags
+        return {k: cb.isChecked() for k, cb in self._server_checks.items()}
 
     def _set_all_servers(self, checked: bool) -> None:
         self._loading_ui = True
         try:
-            for k, cb in self._server_checks.items():
-                cb.setChecked(True if k == "enable_nhentai" else checked)
+            for cb in self._server_checks.values():
+                cb.setChecked(checked)
         finally:
             self._loading_ui = False
         self._save_current_preset(sync_store_cfg=True)
@@ -369,7 +363,7 @@ class BuildGuiWindow(QMainWindow):
         try:
             self.sd_deploy_check.setChecked(bool(store.get("auto_deploy_sd", True)))
             for key, cb in self._server_checks.items():
-                cb.setChecked(True if key == "enable_nhentai" else bool(cfg_flags.get(key, bool(meta_servers.get(key, True)))))
+                cb.setChecked(bool(cfg_flags.get(key, bool(meta_servers.get(key, True)))))
         finally:
             self._loading_ui = False
         pinned = load_pinned_urls(PINNED_URLS_PATH)

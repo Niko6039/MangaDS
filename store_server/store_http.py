@@ -26,6 +26,7 @@ def format_item(e: MangaEntry) -> str:
             f"status={clean_field(e.status, 32)}",
             f"lang={clean_field(e.lang, 12)}",
             f"info={clean_field(e.info, 48)}",
+            f"rating={clean_field(e.rating, 16)}",
             f"cover={1 if e.has_cover() else 0}",
             "@END",
         ]
@@ -151,14 +152,42 @@ class StoreHandler(BaseHTTPRequestHandler):
             src = (qs.get("src") or ["all"])[0]
             q = (qs.get("q") or [""])[0]
             req_lang = (qs.get("lang") or [None])[0]
+            raw_genres = (qs.get("genres") or [""])[0]
+            genres_list = [g.strip() for g in raw_genres.split(",") if g.strip()] if raw_genres else []
+            try:
+                min_rating = max(0.0, float((qs.get("min_rating") or ["0"])[0]))
+            except ValueError:
+                min_rating = 0.0
+            sort_by = (qs.get("sort") or [""])[0].strip().lower()
             try:
                 page = max(1, int((qs.get("page") or ["1"])[0]))
             except ValueError:
                 page = 1
-            entries, has_next = backend.catalog(src, q, page=page, lang=req_lang)
+            entries, has_next = backend.catalog(
+                src,
+                q,
+                page=page,
+                lang=req_lang,
+                genres=genres_list,
+                min_rating=min_rating,
+                sort_by=sort_by,
+            )
             lines = [f"OK {len(entries)} {page} {1 if has_next else 0}"]
             for e in entries:
                 lines.append(format_item(e))
+            self._send_text("\n".join(lines) + "\n")
+            return
+
+        if path == "/suggest":
+            if not self._require_auth(qs):
+                return
+            src = (qs.get("src") or ["all"])[0]
+            q = (qs.get("q") or [""])[0]
+            req_lang = (qs.get("lang") or [None])[0]
+            sugs = backend.suggest(src, q, lang=req_lang)
+            lines = [f"OK {len(sugs)}"]
+            for s in sugs:
+                lines.append(clean_field(s, 40))
             self._send_text("\n".join(lines) + "\n")
             return
 

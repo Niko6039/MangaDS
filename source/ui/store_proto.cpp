@@ -53,6 +53,7 @@ void parseKv(const std::string& line, StoreItem& it) {
     else if (k == "status") it.status = unescapeField(v);
     else if (k == "lang") it.lang = unescapeField(v);
     else if (k == "info") it.info = unescapeField(v);
+    else if (k == "rating") it.rating = unescapeField(v);
     else if (k == "cover") it.hasCover = (v == "1");
 }
 
@@ -359,6 +360,58 @@ std::vector<uint16_t> to565(const Bitmap& b, int w, int h) {
             int bl = std::min(255, p[2] + d);
             out[(size_t)y * w + x] = (uint16_t)((r >> 3) << 11 | (g >> 2) << 5 | bl >> 3);
         }
+    }
+    return out;
+}
+
+std::string StoreFilters::termsCsv() const {
+    std::string out;
+    for (size_t i = 0; i < terms.size(); i++) {
+        if (i) out += ',';
+        out += terms[i];
+    }
+    return out;
+}
+
+const std::vector<std::string>& standardGenres() {
+    static const std::vector<std::string> kGenres = {
+        "Adulti", "Arti Marziali", "Avventura", "Azione",
+        "Commedia", "Doujinshi", "Drammatico", "Ecchi",
+        "Fantasy", "Gender Bender", "Harem", "Hentai",
+        "Horror", "Josei", "Lolicon", "Maturo",
+        "Mecha", "Mistero", "Psicologico", "Romantico",
+        "Sci-fi", "Scolastico", "Seinen", "Shotacon",
+        "Shoujo", "Shoujo Ai", "Shounen", "Shounen Ai",
+        "Slice of Life", "Smut", "Soprannaturale", "Sport",
+        "Storico", "Tragico", "Yaoi", "Yuri",
+    };
+    return kGenres;
+}
+
+const std::vector<std::string>& popularNhTags() {
+    static const std::vector<std::string> kTags = {
+        "full color", "uncensored", "translated", "sole female",
+        "sole male", "vanilla", "milf", "schoolgirl uniform",
+        "stockings", "glasses", "tankoubon", "anthology",
+        "netorare", "yuri", "yaoi", "futanari",
+        "maid", "swimsuit", "bikini", "cheating",
+        "elf", "demon girl", "catgirl", "bbm",
+        "anal", "nakadashi", "ahegao", "bondage",
+        "femdom", "harem", "tsundere", "incest",
+        "teacher", "nurse", "waitress", "tall girl",
+    };
+    return kTags;
+}
+
+std::vector<std::string> parseSuggestLines(const std::vector<uint8_t>& body) {
+    std::vector<std::string> lines, out;
+    parseLines(body, lines);
+    for (size_t i = 0; i < lines.size(); i++) {
+        if (i == 0 && lines[i].rfind("OK", 0) == 0) continue;
+        std::string s = unescapeField(lines[i]);
+        while (!s.empty() && s.front() == ' ') s.erase(s.begin());
+        while (!s.empty() && s.back() == ' ') s.pop_back();
+        if (!s.empty()) out.push_back(std::move(s));
     }
     return out;
 }

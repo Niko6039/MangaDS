@@ -18,7 +18,7 @@ struct StoreSourceTab {
 };
 
 struct StoreItem {
-    std::string id, title, source, genres, desc, status, lang, info;
+    std::string id, title, source, genres, desc, status, lang, info, rating;
     bool hasCover = false;
     bool sdFolder = false;
     uint64_t sdKey = 0;
@@ -46,6 +46,16 @@ enum class JobKind { None, Connect, Catalog, Item, Cover, Download };
 
 enum class NhMode { Auto = 0, PcOnly = 1, DirectOnly = 2 };
 
+struct StoreFilters {
+    int ratingLevel = 0;  // Regular: 0=Any, 1=6+, 2=7+, 3=8+, 4=9+ | Extra: 0=Recent, 1=Pop, 2=100+, 3=500+, 4=1000+
+    std::string lang;     // Regular: "", "all", "it", "en", "fr" | Extra: "", "english", "japanese", "chinese", "italian"
+    std::vector<std::string> terms;  // Generi (Regular) o Tag (Extra)
+
+    bool active() const { return ratingLevel > 0 || !lang.empty() || !terms.empty(); }
+    void reset() { ratingLevel = 0; lang.clear(); terms.clear(); }
+    std::string termsCsv() const;
+};
+
 struct JobReq {
     JobKind kind = JobKind::None;
     int src = 0;
@@ -55,6 +65,7 @@ struct JobReq {
     bool directNh = false;
     bool fastProbe = false;
     std::string query;
+    StoreFilters filters;
     std::string itemId;
     std::string coverId;
     StoreVol vol;
@@ -62,6 +73,10 @@ struct JobReq {
     std::string manualHost;
     int manualPort = kDefaultPort;
 };
+
+const std::vector<std::string>& standardGenres();
+const std::vector<std::string>& popularNhTags();
+std::vector<std::string> parseSuggestLines(const std::vector<uint8_t>& body);
 
 std::string defaultStorePassword();
 std::string withPw(const std::string& path, const std::string& pw);
