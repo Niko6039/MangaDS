@@ -63,7 +63,28 @@ std::string stripVolDecor(const std::string& s) {
         norm += lc;
     }
     while (!norm.empty() && norm.back() == ' ') norm.pop_back();
-    return norm;
+    // Collapse leading zeros on numbers ("01" -> "1", "00" -> "0")
+    std::string out;
+    out.reserve(norm.size());
+    for (size_t i = 0; i < norm.size();) {
+        if (isdigit((unsigned char)norm[i])) {
+            size_t j = i;
+            while (j < norm.size() && isdigit((unsigned char)norm[j])) j++;
+            while (i + 1 < j && norm[i] == '0') i++;
+            out.append(norm, i, j - i);
+            i = j;
+        } else {
+            out += norm[i++];
+        }
+    }
+    return out;
+}
+
+bool isSubPartLabel(const std::string& normLow) {
+    return normLow.find("parte") != std::string::npos ||
+           normLow.find("part ") != std::string::npos ||
+           normLow.find("cap.") != std::string::npos ||
+           normLow.find("capitoli") != std::string::npos;
 }
 
 std::string extractVolNumber(const std::string& s) {
@@ -165,13 +186,31 @@ void matchSdVolumes(std::vector<StoreVol>& remoteVols, const StoreItem& remoteIt
 
     for (auto& rv : remoteVols) {
         std::string cleanFn = toLowerAscii(cleanName(rv.filename));
+        std::string rStem = cleanFn;
+        if (rStem.size() > 4 && rStem.compare(rStem.size() - 4, 4, ".cbz") == 0) {
+            rStem = rStem.substr(0, rStem.size() - 4);
+        }
         std::string normLbl = stripVolDecor(rv.label);
+        std::string normRemoteStem = stripVolDecor(rStem);
         std::string rVolNum = extractVolNumber(rv.label);
+        bool rSub = isSubPartLabel(normLbl);
         for (const auto& loc : locals) {
+            std::string locStem = loc.lowerBase;
+            if (locStem.size() > 4 && locStem.compare(locStem.size() - 4, 4, ".cbz") == 0) {
+                locStem = locStem.substr(0, locStem.size() - 4);
+            }
+            std::string normLocTitle = stripVolDecor(loc.xmlTitle);
+            std::string normLocStem = stripVolDecor(locStem);
+            bool lSub = isSubPartLabel(!normLocTitle.empty() ? normLocTitle : normLocStem);
             bool hit = false;
             if (!cleanFn.empty() && loc.lowerBase == cleanFn) hit = true;
-            else if (!loc.xmlTitle.empty() && stripVolDecor(loc.xmlTitle) == normLbl) hit = true;
-            else if (!rVolNum.empty() && !loc.xmlVol.empty() && loc.xmlVol == rVolNum) hit = true;
+            else if (!normLocStem.empty() && !normRemoteStem.empty() && normLocStem == normRemoteStem) hit = true;
+            else if (!normLocTitle.empty() && normLocTitle == normLbl) hit = true;
+            else if (!rSub && !lSub && !rVolNum.empty()) {
+                std::string lVolNum = !loc.xmlVol.empty() ? loc.xmlVol
+                                                          : extractVolNumber(!loc.xmlTitle.empty() ? loc.xmlTitle : locStem);
+                if (!lVolNum.empty() && lVolNum == rVolNum) hit = true;
+            }
             if (hit) {
                 rv.existsOnSd = true;
                 rv.sdPath = loc.path;
@@ -801,7 +840,10 @@ void Store::runJob(const JobReq& req) {
         bool ok = net::httpGet(h, p, path, body, hdr, status, err, 25000, 1u << 20);
         StoreItem item;
         std::vector<StoreVol> vols;
-        if (ok && status == 200 && parseItemDetail(body, item, vols)) {
+        bool parsedOk = (ok && status == 200 && parseItemDetail(body, item, vols));
+        logStore(path + " http=" + std::to_string(status) + " ok=" + (parsedOk ? "1" : "0") +
+                 " vols=" + std::to_string(vols.size()) + " err=" + err);
+        if (parsedOk) {
             S_LOCK();
             resSdCheckDone_ = true;
             resDetail_ = std::move(item);
@@ -1309,6 +1351,7 @@ void Store::selectSourceIndex(int idx) {
     if (src_ >= tabOffset_ + vis) tabOffset_ = src_ - vis + 1;
     tabOffset_ = std::max(0, std::min(tabOffset_, std::max(0, total - vis)));
     inDetail_ = false;
+    sdOriginItem_ = StoreItem();
     items_.clear();
     vols_.clear();
     sel_ = first_ = 0;
@@ -1984,7 +2027,7 @@ int Store::touch(const Input& in) {
             startX_ = in.tx;
             startY_ = lastY_ = in.ty;
         }
-        if (startY_ >= kListY && startY_ < kFootY && abs(in.ty - startY_) > 8) {
+        if (listCount() > kRows && startY_ >= kListY && startY_ < kFootY && abs(in.ty - startY_) > 18) {
             dragged_ = true;
             int total = listCount();
             int maxFirst = std::max(0, total - kRows);
@@ -2005,6 +2048,11 @@ int Store::touch(const Input& in) {
     if (!touching_) return kNothing;
     touching_ = false;
     if (dragged_) return kNothing;
+
+    if (inDetail_ && startY_ >= kTabsY && startY_ < kTabsY + kTabsH) {
+        back();
+        return kBoth;
+    }
 
     if (startY_ >= kFootY) {
         if (startX_ < 80) {
@@ -2545,9 +2593,10 @@ void Store::drawBottom(Canvas& c) {
         std::string title = inDetail_ ? detailItem_.title
                                       : (nhentaiOnly_ ? ("Extra \xc2\xb7 P." + std::to_string(page_))
                                                       : (isSd ? std::string(i18n::kStoreHeaderSd) : (currentSrcLabel() + " \xc2\xb7 P." + std::to_string(page_))));
+        bool checking = (statusText_ == i18n::kStoreSdChecking);
         int sw = textWidth(bodyFont, statusText_);
         c.text(bodyFont, 10, 2, fitText(bodyFont, title, std::max(80, 296 - sw)), t.text);
-        c.text(bodyFont, 310 - sw, 2, statusText_, (connected_ || isSd) ? t.dim : t.accent);
+        c.text(bodyFont, 310 - sw, 2, statusText_, (checking || (!connected_ && !isSd)) ? t.accent : t.dim);
     }
 
     // Source tabs (catalog) or back hint bar (detail)
