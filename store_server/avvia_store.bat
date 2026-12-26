@@ -21,7 +21,14 @@ if not defined PY_CMD (
 
 if not defined PY_CMD (
     where python >nul 2>&1
-    if not errorlevel 1 set PY_CMD=python
+    if not errorlevel 1 (
+        python -c "import requests, PIL" >nul 2>&1
+        if errorlevel 1 (
+            echo [INFO] Installazione dipendenze offline da vendor...
+            python -m pip install --no-index --find-links="%APP_DIR%vendor" -r "%APP_DIR%requirements.txt" >nul 2>&1
+        )
+        set PY_CMD=python
+    )
 )
 
 cd /d "%APP_DIR%"
