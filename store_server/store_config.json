@@ -1,12 +1,8 @@
 {
   "port": 8787,
   "discovery_port": 8788,
-  "local_dirs": [
-    "D:/manga",
-    "C:/Agy/MangaDex_Translator/output",
-    "C:/Agy/MangaWorld_Downloader/output"
-  ],
-  "cache_dir": "C:/Agy/MangaDS/store_server/cache",
+  "local_dirs": [],
+  "cache_dir": "cache",
   "enable_mangadex": true,
   "enable_mangaworld": true,
   "enable_nhentai": true,

@@ -130,7 +130,8 @@ class BuildGuiWindow(QMainWindow):
         row_lang = QHBoxLayout()
         row_lang.addWidget(QLabel("Lingua metadati (.cia / .3dsx):"))
         self.lang_combo = QComboBox()
-        for code, info in self._presets.items():
+        for code in ("it", "en", "fr"):
+            info = self._presets[code]
             self.lang_combo.addItem(info["label"], code)
         self.lang_combo.currentIndexChanged.connect(self._on_lang_changed)
         row_lang.addWidget(self.lang_combo, 1)
@@ -173,14 +174,19 @@ class BuildGuiWindow(QMainWindow):
         self._on_lang_changed()
 
     def _load_presets(self) -> Dict[str, Dict[str, str]]:
+        merged = {k: dict(v) for k, v in DEFAULT_PRESETS.items()}
         if META_PATH.exists():
             try:
                 data = json.loads(META_PATH.read_text(encoding="utf-8"))
-                if isinstance(data, dict) and all(k in data for k in ("it", "en", "fr")):
-                    return data
+                if isinstance(data, dict):
+                    for k in ("it", "en", "fr"):
+                        if isinstance(data.get(k), dict):
+                            merged[k].update(data[k])
+                    if isinstance(data.get("_store"), dict):
+                        merged["_store"] = dict(data["_store"])
             except Exception:
                 pass
-        return {k: dict(v) for k, v in DEFAULT_PRESETS.items()}
+        return merged
 
     def _save_current_preset(self) -> None:
         code = self.lang_combo.currentData()

@@ -113,12 +113,8 @@ def load_config() -> Dict[str, Any]:
     defaults: Dict[str, Any] = {
         "port": 8787,
         "discovery_port": 8788,
-        "local_dirs": [
-            "D:/manga",
-            str((MDEX_DIR / "output").as_posix()),
-            str((MWORLD_DIR / "output").as_posix()),
-        ],
-        "cache_dir": str((BASE_DIR / "cache").as_posix()),
+        "local_dirs": [],
+        "cache_dir": "cache",
         "enable_mangadex": True,
         "enable_mangaworld": True,
         "enable_nhentai": True,
@@ -327,7 +323,8 @@ def extract_first_image(cbz_path: Path) -> Optional[bytes]:
 class StoreBackend:
     def __init__(self, cfg: Dict[str, Any]) -> None:
         self.cfg = cfg
-        self.cache_dir = Path(cfg["cache_dir"])
+        raw_cache = Path(cfg.get("cache_dir") or "cache")
+        self.cache_dir = raw_cache if raw_cache.is_absolute() else (BASE_DIR / raw_cache)
         self.covers_dir = self.cache_dir / "covers"
         self.cbz_cache_dir = self.cache_dir / "cbz"
         self.covers_dir.mkdir(parents=True, exist_ok=True)
@@ -1834,10 +1831,15 @@ def main() -> None:
     print(f"  Discovery UDP : porta {disc_port}")
     print(f"  Locali trovati: {len(BACKEND.local_ids)}")
     print(f"  PIL={HAS_PIL}  requests={HAS_REQUESTS}  DoH={HAS_DOH}  MW={HAS_MANGAWORLD}")
-    print("  Cartelle locali:")
-    for d in cfg.get("local_dirs", []):
-        st = "OK" if Path(d).is_dir() else "non trovata"
-        print(f"    - {d} ({st})")
+    local_dirs = cfg.get("local_dirs") or []
+    if local_dirs:
+        print("  Cartelle locali:")
+        for d in local_dirs:
+            p = Path(d) if Path(d).is_absolute() else (BASE_DIR / d)
+            st = "OK" if p.is_dir() else "non trovata"
+            print(f"    - {d} ({st})")
+    else:
+        print("  Cartelle locali: nessuna (store online dinamico)")
     print("=" * 56)
 
     srv = ThreadingHTTPServer(("0.0.0.0", port), StoreHandler)
