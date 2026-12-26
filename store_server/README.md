@@ -20,5 +20,8 @@ python mangads_store_server.py
 ```
 
 ## Requisiti
-- **Python 3.12+** con `requests` e `pillow` (`pip install requests pillow`)
+- **Python 3.12+** (tutte le librerie `.whl` sono già incluse in `vendor/` per installazione offline)
+  ```powershell
+  pip install --no-index --find-links=vendor -r requirements.txt
+  ```
 - **Rust / Cargo** (solo se vuoi ricompilare `launcher_rs`)
