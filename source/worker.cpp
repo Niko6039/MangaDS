@@ -1,14 +1,18 @@
 #include "worker.h"
 #include "core/cbz.h"
 #include "core/image.h"
+#include "core/library.h"
 #include "platform.h"
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 
-static const uint32_t kMagic = 0x3143444d;  // "MDC1"
+static const uint32_t kMagic = 0x3243444d;  // "MDC2"
 struct Header {
     uint32_t magic;
     uint16_t pages, shrunk;
+    char author[96];
+    char genres[160];
 };
 
 static std::string cacheFile(uint64_t key) {
@@ -37,6 +41,55 @@ static std::vector<uint16_t> to565(const Bitmap& b, int w, int h) {
     return out;
 }
 
+static std::string xmlUnescape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] == '&') {
+            if (s.compare(i, 5, "&amp;") == 0) { out += '&'; i += 4; continue; }
+            if (s.compare(i, 4, "&lt;") == 0) { out += '<'; i += 3; continue; }
+            if (s.compare(i, 4, "&gt;") == 0) { out += '>'; i += 3; continue; }
+            if (s.compare(i, 6, "&quot;") == 0) { out += '"'; i += 5; continue; }
+            if (s.compare(i, 6, "&apos;") == 0) { out += '\''; i += 5; continue; }
+        }
+        out += s[i];
+    }
+    return out;
+}
+
+static std::string extractXmlTag(const std::string& xml, const char* tag) {
+    std::string open = std::string("<") + tag + ">";
+    std::string close = std::string("</") + tag + ">";
+    size_t a = xml.find(open);
+    if (a == std::string::npos) return "";
+    a += open.size();
+    size_t b = xml.find(close, a);
+    if (b == std::string::npos || b <= a) return "";
+    std::string val = xmlUnescape(xml.substr(a, b - a));
+    while (!val.empty() && (unsigned char)val.front() <= ' ') val.erase(val.begin());
+    while (!val.empty() && (unsigned char)val.back() <= ' ') val.pop_back();
+    return val;
+}
+
+static void parseComicInfoMeta(Cbz& book, std::string& author, std::string& genres) {
+    std::vector<uint8_t> raw;
+    if (!book.readInfo(raw) || raw.empty()) return;
+    std::string xml(raw.begin(), raw.end());
+    author = extractXmlTag(xml, "Writer");
+    if (author.empty()) author = extractXmlTag(xml, "Penciller");
+    if (author.empty()) author = extractXmlTag(xml, "Artist");
+    if (author.empty()) author = extractXmlTag(xml, "Author");
+    genres = extractXmlTag(xml, "Genre");
+    if (genres.empty()) genres = extractXmlTag(xml, "Tags");
+}
+
+static void copyFixedStr(char* dst, size_t cap, const std::string& src) {
+    if (!cap) return;
+    size_t n = std::min(src.size(), cap - 1);
+    if (n) memcpy(dst, src.data(), n);
+    dst[n] = '\0';
+}
+
 static bool readCache(uint64_t key, bool large, Cover& c) {
     FILE* f = fopen(cacheFile(key).c_str(), "rb");
     if (!f) return false;
@@ -48,8 +101,12 @@ static bool readCache(uint64_t key, bool large, Cover& c) {
               (!large || fseek(f, small * 2, SEEK_CUR) == 0) &&
               fread(c.pixels.data(), 2, c.pixels.size(), f) == c.pixels.size();
     fclose(f);
+    h.author[sizeof(h.author) - 1] = '\0';
+    h.genres[sizeof(h.genres) - 1] = '\0';
     c.pages = h.pages;
     c.shrunk = h.shrunk;
+    c.author = h.author;
+    c.genres = h.genres;
     return ok;
 }
 
@@ -77,6 +134,7 @@ static void loadCover(uint64_t key, const std::string& path, bool large, Cover& 
     if (!book.open(path, err)) return;
     c.pages = (int)book.pageCount();
     c.shrunk = shrunkWidth(book.comment()) != 0;
+    parseComicInfoMeta(book, c.author, c.genres);
     if (!book.readPage(0, data, err) ||
         !decodeImage(data, {Target::Fill, kCoverW, kCoverH}, big, info, err))
         return;
@@ -87,9 +145,33 @@ static void loadCover(uint64_t key, const std::string& path, bool large, Cover& 
     for (int y = 0; y < big.h; y++) s.addRow(&big.rgb[(size_t)y * big.w * 3]);
 
     std::vector<uint16_t> t = to565(small, kThumbW, kThumbH), l = to565(big, kCoverW, kCoverH);
-    writeCache(key, {kMagic, (uint16_t)c.pages, (uint16_t)c.shrunk}, t, l);
+    Header h = {};
+    h.magic = kMagic;
+    h.pages = (uint16_t)c.pages;
+    h.shrunk = (uint16_t)c.shrunk;
+    copyFixedStr(h.author, sizeof h.author, c.author);
+    copyFixedStr(h.genres, sizeof h.genres, c.genres);
+    writeCache(key, h, t, l);
     c.bad = false;
     c.pixels.swap(large ? l : t);
+}
+
+static FolderMeta loadFolderMeta(const std::string& folderPath) {
+    FolderMeta out;
+    std::string err;
+    for (const Item& it : listFolder(folderPath)) {
+        if (it.folder) continue;
+        Cbz book;
+        if (!book.open(it.path, err)) continue;
+        out.totalPages += (int)book.pageCount();
+        if (out.author.empty() || out.genres.empty()) {
+            std::string a, g;
+            parseComicInfoMeta(book, a, g);
+            if (out.author.empty() && !a.empty()) out.author = std::move(a);
+            if (out.genres.empty() && !g.empty()) out.genres = std::move(g);
+        }
+    }
+    return out;
 }
 
 void Worker::start() { running_ = plat::startWorker(entry, this); }
@@ -145,28 +227,51 @@ const Cover* Worker::get(uint64_t key, const std::string& path, bool large) {
     return nullptr;
 }
 
+const FolderMeta* Worker::folderMeta(const std::string& folderPath) {
+    if (folderPath.empty()) return nullptr;
+    auto it = folderReady_.find(folderPath);
+    if (it != folderReady_.end()) return &it->second;
+    {
+        plat::Guard g;
+        if (busyFolder_ == folderPath) return nullptr;
+        for (const auto& p : folderQueue_)
+            if (p == folderPath) return nullptr;
+        for (const auto& f : folderFinished_)
+            if (f.first == folderPath) return nullptr;
+        if (folderQueue_.size() >= 16) folderQueue_.erase(folderQueue_.begin());
+        folderQueue_.push_back(folderPath);
+    }
+    plat::wake();
+    return nullptr;
+}
+
 bool Worker::poll() {
     plat::Guard g;
-    bool any = !finished_.empty();
+    bool any = !finished_.empty() || !folderFinished_.empty();
     for (auto& f : finished_) ready_[f.first] = std::move(f.second);
     finished_.clear();
+    for (auto& f : folderFinished_) folderReady_[f.first] = std::move(f.second);
+    folderFinished_.clear();
     return any;
 }
 
 bool Worker::loading() {
     plat::Guard g;
-    return !queue_.empty() || busy_.first || !finished_.empty() || (pages_ && pages_->busy());
+    return !queue_.empty() || !folderQueue_.empty() || busy_.first || !busyFolder_.empty() ||
+           !finished_.empty() || !folderFinished_.empty() || (pages_ && pages_->busy());
 }
 
 void Worker::clearQueue() {
     plat::Guard g;
     queue_.clear();
+    folderQueue_.clear();
 }
 
 void Worker::trim() {
     int large = 0;
     for (auto& r : ready_) large += r.first.second;
     if (ready_.size() > 400 || large > 24) ready_.clear();
+    if (folderReady_.size() > 120) folderReady_.clear();
 }
 
 void Worker::startShrink(const std::vector<std::string>& paths, const ShrinkOptions& opt) {
@@ -198,7 +303,8 @@ int Worker::shrinkIndex() {
 void Worker::run() {
     for (;;) {
         Request r;
-        bool haveCover = false, haveJobs = false;
+        std::string folderPath;
+        bool haveCover = false, haveFolder = false, haveJobs = false;
         std::vector<std::string> jobs;
         std::vector<std::unique_ptr<Pages>> trash;
         Pages* pages;
@@ -220,6 +326,11 @@ void Worker::run() {
                 r = queue_.back();
                 queue_.pop_back();
                 busy_ = r.id;
+            } else if (!folderQueue_.empty()) {
+                haveFolder = true;
+                folderPath = folderQueue_.back();
+                folderQueue_.pop_back();
+                busyFolder_ = folderPath;
             }
         }
         if (haveJobs) {
@@ -240,6 +351,11 @@ void Worker::run() {
             plat::Guard g;
             finished_.emplace_back(r.id, std::move(c));
             busy_ = Id(0, false);
+        } else if (haveFolder) {
+            FolderMeta fm = loadFolderMeta(folderPath);
+            plat::Guard g;
+            folderFinished_.emplace_back(folderPath, std::move(fm));
+            busyFolder_.clear();
         } else {
             plat::wait();
         }

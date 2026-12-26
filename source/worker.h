@@ -13,7 +13,15 @@ struct Cover {
     bool bad = false;
     int pages = 0;
     bool shrunk = false;
+    std::string author;
+    std::string genres;
     std::vector<uint16_t> pixels;  // RGB565, row by row
+};
+
+struct FolderMeta {
+    int totalPages = 0;
+    std::string author;
+    std::string genres;
 };
 
 class Worker {
@@ -24,6 +32,7 @@ public:
     // Return null until ready; call again later.
     const Cover* thumb(uint64_t key, const std::string& path) { return get(key, path, false); }
     const Cover* cover(uint64_t key, const std::string& path) { return get(key, path, true); }
+    const FolderMeta* folderMeta(const std::string& folderPath);
     bool poll();  // true if something new arrived
     void clearQueue();
     bool loading();  // something is still being prepared
@@ -52,9 +61,13 @@ private:
     void run();
 
     std::map<Id, std::unique_ptr<Cover>> ready_;  // main thread only
+    std::map<std::string, FolderMeta> folderReady_;  // main thread only
     // Shared with the thread; guarded by plat::lock().
     std::vector<Request> queue_;
     std::vector<std::pair<Id, std::unique_ptr<Cover>>> finished_;
+    std::vector<std::string> folderQueue_;
+    std::vector<std::pair<std::string, FolderMeta>> folderFinished_;
+    std::string busyFolder_;
     std::vector<std::string> jobs_;
     Pages* pages_ = nullptr;
     std::vector<std::unique_ptr<Pages>> trash_;

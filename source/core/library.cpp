@@ -77,9 +77,13 @@ std::vector<Item> listFolder(const std::string& dir) {
         it.name = e.name;
         if (e.dir) {
             it.folder = true;
-            for (const Entry& in : readDir(it.path))
-                if (!in.dir && hasExtension(in.name, ".cbz") && it.books++ == 0)
-                    it.coverPath = it.path + "/" + in.name;
+            for (const Entry& in : readDir(it.path)) {
+                if (!in.dir && hasExtension(in.name, ".cbz")) {
+                    std::string bookPath = it.path + "/" + in.name;
+                    it.size += fileSize(bookPath);
+                    if (it.books++ == 0) it.coverPath = bookPath;
+                }
+            }
             if (it.books) it.key = bookKey(it.coverPath, fileSize(it.coverPath));
             folders.push_back(std::move(it));
         } else if (hasExtension(e.name, ".cbz")) {

@@ -180,6 +180,8 @@ inline constexpr const char* const kLibEmptySubMsg = I18N_TR(
     "Go back, mark books with Y and press X to move them here.",
     "Revenez en arrière, marquez des livres avec Y et appuyez sur X pour les déplacer ici.");
 inline constexpr const char* const kLibNoBooks = I18N_TR("Nessun libro", "No books", "Aucun livre");
+inline constexpr const char* const kLibAuthorPrefix = I18N_TR("Autore: ", "Author: ", "Auteur : ");
+inline constexpr const char* const kLibCountingPages = I18N_TR("Conteggio pagine...", "Counting pages...", "Comptage pages...");
 inline constexpr const char* const kLibShrunkCopy = I18N_TR("Versione ridotta", "Smaller copy", "Version réduite");
 inline constexpr const char* const kLibUnreadable = I18N_TR("Impossibile leggere il file", "Unable to read file", "Impossible de lire le fichier");
 inline constexpr const char* const kLibCompleted = I18N_TR("Completato", "Finished", "Terminé");

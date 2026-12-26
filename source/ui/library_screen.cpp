@@ -5,6 +5,7 @@
 #include "home_art.h"
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <set>
 
 namespace {
@@ -517,27 +518,131 @@ void Library::drawTop(Canvas& c) {
     int edge = (int)(kPanel * wipe_);
     const Cover* cover = wipe_ > 0 ? panel(panelKey_, panelPath_, edge) : nullptr;
     if (wipe_ > 0 && wipe_ < 1) c.slantFill(edge, edge + 5, t.accent);
-    c.slantFill(kPanel, kPanel + 5, it->folder ? App::tint(it->name) : t.accent);
+    Color itemAccent = it->folder ? App::tint(it->name) : t.accent;
+    c.slantFill(kPanel, kPanel + 5, itemAccent);
 
-    int y = 18;
+    int y = 12;
     const Font& f = titleFor(it->name);
-    for (auto& line : wrapText(f, it->name, w, 4)) {
+    auto tlines = wrapText(f, it->name, w, 4);
+    for (auto& line : tlines) {
         c.text(f, x, y, line, t.text);
-        y += 27;
+        y += 23;
     }
-    y += 6;
+    // Hairline separator with accent highlight
+    y += 3;
+    c.fill({x, y, w, 1}, t.tone);
+    c.fill({x, y, 34, 2}, itemAccent);
+    y += 7;
+
+    // Fetch background metadata (pages / author / genres)
+    const FolderMeta* fm = it->folder && it->books > 0 ? app.worker.folderMeta(it->path) : nullptr;
+    int totalPages = it->folder ? (fm ? fm->totalPages : (cover ? cover->pages : 0))
+                                : (cover ? cover->pages : 0);
+    std::string author = (fm && !fm->author.empty()) ? fm->author : (cover ? cover->author : std::string());
+    std::string genres = (fm && !fm->genres.empty()) ? fm->genres : (cover ? cover->genres : std::string());
+
+    // Summary stats card (books/pages + total size)
+    std::vector<std::string> statLines;
     if (it->folder) {
-        c.text(bodyFont, x, y, it->books ? countText(it->books, i18n::kBookOne, i18n::kBookMany) : i18n::kLibNoBooks, t.dim);
+        if (!it->books) {
+            statLines.push_back(i18n::kLibNoBooks);
+        } else {
+            std::string topStat = countText(it->books, i18n::kBookOne, i18n::kBookMany);
+            if (it->size > 0) topStat += " \xc2\xb7 " + sizeText(it->size);
+            statLines.push_back(topStat);
+            if (fm && fm->totalPages > 0) {
+                statLines.push_back(countText(fm->totalPages, i18n::kPageOne, i18n::kPageMany));
+            } else if (!fm) {
+                statLines.push_back(i18n::kLibCountingPages);
+            }
+        }
+    } else {
+        std::string info = sizeText(it->size);
+        if (totalPages > 0) info = countText(totalPages, i18n::kPageOne, i18n::kPageMany) + " \xc2\xb7 " + info;
+        statLines.push_back(info);
+        if (cover && cover->shrunk) statLines.push_back(i18n::kLibShrunkCopy);
+    }
+
+    int cardH = (int)statLines.size() * 17 + 6;
+    c.fill({x, y, w, cardH}, t.raised);
+    c.fill({x, y, 3, cardH}, itemAccent);
+    int cy = y + 3;
+    for (size_t si = 0; si < statLines.size(); si++) {
+        Color col = (si == 0) ? t.text : t.dim;
+        c.text(bodyFont, x + 8, cy, fitText(bodyFont, statLines[si], w - 12), col);
+        cy += 17;
+    }
+    y += cardH + 6;
+
+    if (!it->folder && cover && cover->bad && !cover->pages) {
+        c.text(bodyFont, x, y, i18n::kLibUnreadable, t.accent);
         return;
     }
-    std::string info = sizeText(it->size);
-    if (cover && cover->pages) info = countText(cover->pages, i18n::kPageOne, i18n::kPageMany) + " \xc2\xb7 " + info;
-    c.text(bodyFont, x, y, info, t.dim);
-    if (cover && cover->shrunk) c.text(bodyFont, x, y + 19, i18n::kLibShrunkCopy, t.dim);
-    if (cover && cover->bad && !cover->pages) {
-        c.text(bodyFont, x, y + 19, i18n::kLibUnreadable, t.accent);
-        return;
+
+    // Reserve space at bottom for book reading progress bar
+    const int maxMetaY = it->folder ? 232 : 186;
+
+    // Author row (up to 2 lines if space permits)
+    if (!author.empty() && y + 18 <= maxMetaY) {
+        std::string fullAuthor = std::string(i18n::kLibAuthorPrefix) + author;
+        int maxALines = (y + 34 <= maxMetaY) ? 2 : 1;
+        auto alines = wrapText(bodyFont, fullAuthor, w, maxALines);
+        for (size_t ai = 0; ai < alines.size(); ai++) {
+            if (ai == 0) {
+                int lw = textWidth(bodyFont, i18n::kLibAuthorPrefix);
+                if (lw < w && alines[0].compare(0, strlen(i18n::kLibAuthorPrefix), i18n::kLibAuthorPrefix) == 0) {
+                    c.text(bodyFont, x, y, i18n::kLibAuthorPrefix, t.dim);
+                    c.text(bodyFont, x + lw, y, alines[0].substr(strlen(i18n::kLibAuthorPrefix)), t.text);
+                } else {
+                    c.text(bodyFont, x, y, alines[0], t.text);
+                }
+            } else {
+                c.text(bodyFont, x, y, alines[ai], t.text);
+            }
+            y += 16;
+        }
+        y += 4;
     }
+
+    // Genre pill tags (up to 2 clean rows within maxMetaY)
+    if (!genres.empty() && y + 18 <= maxMetaY) {
+        std::vector<std::string> tags;
+        size_t pos = 0;
+        while (pos < genres.size()) {
+            size_t sep = genres.find_first_of(",;", pos);
+            std::string tok = sep == std::string::npos ? genres.substr(pos) : genres.substr(pos, sep - pos);
+            while (!tok.empty() && (unsigned char)tok.front() <= ' ') tok.erase(tok.begin());
+            while (!tok.empty() && (unsigned char)tok.back() <= ' ') tok.pop_back();
+            if (!tok.empty()) tags.push_back(tok);
+            if (sep == std::string::npos) break;
+            pos = sep + 1;
+        }
+        int gx = x, gy = y, rowsUsed = 1;
+        for (size_t ti = 0; ti < tags.size(); ti++) {
+            std::string label = fitText(bodyFont, tags[ti], w - 12);
+            int pw = textWidth(bodyFont, label) + 10;
+            if (gx > x && gx + pw > x + w) {
+                if (rowsUsed >= 2 || gy + 39 > maxMetaY) {
+                    std::string more = "+" + std::to_string(tags.size() - ti);
+                    int mw = textWidth(bodyFont, more) + 10;
+                    if (gx + mw <= x + w) {
+                        c.fill({gx, gy, mw, 18}, t.tone);
+                        c.text(bodyFont, gx + 5, gy, more, itemAccent);
+                    }
+                    break;
+                }
+                gx = x;
+                gy += 21;
+                rowsUsed++;
+            }
+            c.fill({gx, gy, pw, 18}, t.tone);
+            c.fill({gx, gy, 2, 18}, itemAccent);
+            c.text(bodyFont, gx + 6, gy, label, t.text);
+            gx += pw + 4;
+        }
+    }
+
+    if (it->folder) return;
 
     const Progress::Mark* m = app.progress.find(it->key);
     if (m && m->pages > 0) {

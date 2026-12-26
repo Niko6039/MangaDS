@@ -7,6 +7,19 @@
 #include <unistd.h>
 #include <zlib.h>
 
+static bool isComicInfoName(const std::string& path) {
+    size_t slash = path.find_last_of('/');
+    std::string base = slash == std::string::npos ? path : path.substr(slash + 1);
+    if (base.size() != 13) return false;
+    const char* ref = "comicinfo.xml";
+    for (size_t i = 0; i < 13; i++) {
+        char c = base[i];
+        if (c >= 'A' && c <= 'Z') c += 32;
+        if (c != ref[i]) return false;
+    }
+    return true;
+}
+
 static const uint32_t kMaxPageBytes = 32u << 20;
 static const uint32_t kMaxDirectoryBytes = 8u << 20;
 
@@ -79,7 +92,7 @@ bool Cbz::open(const std::string& path, std::string& err) {
         en.size = u32le(e + 24);
         en.offset = u32le(e + 42);
         if (isPageName(en.name)) pages_.push_back(std::move(en));
-        else if (en.name == "ComicInfo.xml") info_.push_back(std::move(en));
+        else if (isComicInfoName(en.name)) info_.push_back(std::move(en));
         p += skip;
     }
     if (pages_.empty()) return fail(i18n::kErrCbzNoPages);
