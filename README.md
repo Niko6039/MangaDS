@@ -4,7 +4,7 @@ Un lettore di manga in formato CBZ per la **famiglia Nintendo 3DS** con custom f
 
 MangaDS legge i file `.cbz` direttamente dalla scheda SD, usa entrambi gli schermi come un'unica pagina verticale e si trasforma in un piccolo libro quando tieni la console in verticale.
 
-> **Versione iniziale.** Questo è un piccolo progetto personale e il mio primo software per 3DS. È stato testato solo sul mio New 3DS XL, quindi ogni feedback è benvenuto: [apri una issue](https://github.com/NotEther/MangaDS/issues) indicando quale console stai usando. Tieni sempre un backup dei tuoi file.
+> **Versione iniziale.** Questo è un piccolo progetto personale e il mio primo software per 3DS. È stato testato solo sul mio **Old 3DS**, quindi ogni feedback è benvenuto: [apri una issue](https://github.com/NotEther/MangaDS/issues) indicando quale console stai usando. Tieni sempre un backup dei tuoi file.
 
 ## Installazione
 
@@ -12,8 +12,8 @@ Serve una console con custom firmware e [FBI](https://www.gamebrew.org/wiki/FBI_
 
 | Console | Supporto |
 |---|---|
-| New 3DS, New 3DS XL, New 2DS XL | Supportato; testato su New 3DS XL |
-| 3DS, 3DS XL, 2DS | Sperimentale; le pagine si caricano più lentamente |
+| 3DS, 3DS XL, 2DS | Supportato; testato su Old 3DS |
+| New 3DS, New 3DS XL, New 2DS XL | Supportato (non testato direttamente) |
 
 **Con codice QR:** apri FBI, scegli **Remote Install > Scan QR Code** e inquadra questo:
 
