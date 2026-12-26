@@ -259,9 +259,10 @@ class StoreBackend:
                         self.cfg["mangadex_langs"] = loaded["mangadex_langs"]
                     if isinstance(loaded.get("local_dirs"), list):
                         self.cfg["local_dirs"] = loaded["local_dirs"]
-                    for flag in ("enable_mangadex", "enable_mangaworld", "enable_nhentai"):
+                    for flag in ("enable_mangadex", "enable_mangaworld"):
                         if flag in loaded:
                             self.cfg[flag] = bool(loaded[flag])
+                    self.cfg["enable_nhentai"] = True
                     if "enabled_sites" in loaded:
                         self.cfg["enabled_sites"] = _merge_enabled_sites(loaded.get("enabled_sites"))
                     if self.cfg.get("enable_mangaworld", True) and self.mw_scraper is None and HAS_MANGAWORLD:
@@ -1323,7 +1324,7 @@ class StoreBackend:
         return [vol]
 
     def search_nhentai(self, query: str, page: int = 1) -> Tuple[List[MangaEntry], bool]:
-        if not (self.cfg.get("enable_nhentai", True) and self.session):
+        if not self.session:
             return [], False
         page = max(1, page)
         q = (query or "").strip()
@@ -1503,8 +1504,8 @@ class StoreBackend:
             out.append(("mangaworld", "MangaWorld"))
         if self.cfg.get("enable_mangadex", True):
             out.append(("mangadex", "MangaDex"))
-        if self.cfg.get("enable_nhentai", True):
-            out.append(("nhentai", "nHentai"))
+        # nHentai resta sempre incluso indipendentemente dalle spunte opzionali
+        out.append(("nhentai", "nHentai"))
         if HAS_MULTI_SOURCES and multi_sources is not None:
             enabled_sites = self._enabled_localized_sites()
             for site_name in multi_sources.ALL_LOCALIZED_SOURCES:
@@ -1624,7 +1625,7 @@ class StoreBackend:
                 except Exception as exc:
                     print(f"[CATALOG all {_tag}] errore: {exc}")
 
-        if not buckets and self.cfg.get("enable_nhentai", True):
+        if not buckets:
             nh_items, nh_next = self.search_nhentai(q, page=page)
             if nh_items:
                 buckets.append(nh_items)

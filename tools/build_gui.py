@@ -91,9 +91,11 @@ QPushButton#verifyBtn:hover { background: #115e59; }
 QPushButton#miniBtn { background: #1f2530; border: 1px solid #343d4d; padding: 3px 10px; font-size: 12px; color: #cbd5e1; }
 QPushButton#miniBtn:hover { background: #2a3240; border-color: #4b5568; }
 QCheckBox { spacing: 7px; color: #e2e8f0; padding: 2px 4px; }
+QCheckBox:disabled { color: #94a3b8; }
 QCheckBox::indicator { width: 15px; height: 15px; border-radius: 4px; border: 1px solid #3b4454; background: #101217; }
 QCheckBox::indicator:hover { border-color: #60a5fa; }
 QCheckBox::indicator:checked { background: #2563eb; border-color: #3b82f6; }
+QCheckBox::indicator:checked:disabled { background: #475569; border-color: #64748b; }
 """
 
 BADGE_COLORS: Dict[str, str] = {
@@ -260,7 +262,11 @@ class BuildGuiWindow(QMainWindow):
         for idx, (key, label) in enumerate(SERVER_CHECKBOX_SPECS):
             cb = QCheckBox(label)
             cb.setChecked(True)
-            cb.toggled.connect(self._on_server_checkbox_toggled)
+            if key == "enable_nhentai":
+                cb.setEnabled(False)
+                cb.setToolTip("nHentai è sempre incluso nello Store Server e in Store Extra.")
+            else:
+                cb.toggled.connect(self._on_server_checkbox_toggled)
             self._server_checks[key] = cb
             srv_grid.addWidget(cb, idx // 3, idx % 3)
         sl.addLayout(srv_grid)
@@ -312,13 +318,15 @@ class BuildGuiWindow(QMainWindow):
         return None
 
     def _collect_server_flags(self) -> Dict[str, bool]:
-        return {k: cb.isChecked() for k, cb in self._server_checks.items()}
+        flags = {k: cb.isChecked() for k, cb in self._server_checks.items()}
+        flags["enable_nhentai"] = True
+        return flags
 
     def _set_all_servers(self, checked: bool) -> None:
         self._loading_ui = True
         try:
-            for cb in self._server_checks.values():
-                cb.setChecked(checked)
+            for k, cb in self._server_checks.items():
+                cb.setChecked(True if k == "enable_nhentai" else checked)
         finally:
             self._loading_ui = False
         self._save_current_preset(sync_store_cfg=True)
@@ -361,7 +369,7 @@ class BuildGuiWindow(QMainWindow):
         try:
             self.sd_deploy_check.setChecked(bool(store.get("auto_deploy_sd", True)))
             for key, cb in self._server_checks.items():
-                cb.setChecked(bool(cfg_flags.get(key, bool(meta_servers.get(key, True)))))
+                cb.setChecked(True if key == "enable_nhentai" else bool(cfg_flags.get(key, bool(meta_servers.get(key, True)))))
         finally:
             self._loading_ui = False
         pinned = load_pinned_urls(PINNED_URLS_PATH)
