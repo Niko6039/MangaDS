@@ -5,6 +5,7 @@
 #include "../core/library.h"
 #include "../core/net.h"
 #include "../core/nh_direct.h"
+#include "../i18n.h"
 #include "../worker.h"
 #include "app.h"
 #include "home_art.h"
@@ -32,7 +33,7 @@ const size_t kMaxCoverCache = 20;
 const Color kInk = {18, 32, 42};
 
 static const char* const kSrcIds[4] = {"all", "local", "mangaworld", "mangadex"};
-static const char* const kSrcLabels[4] = {"Tutti", "Locali", "MangaWorld", "MangaDex"};
+static const char* const kSrcLabels[4] = {i18n::kStoreTabAll, i18n::kStoreTabLocal, "MangaWorld", "MangaDex"};
 
 struct StoreItem {
     std::string id, title, source, genres, desc, status, lang, info;
@@ -505,7 +506,7 @@ Store::Store(App& app, bool nhentaiOnly) : Screen(app), nhentaiOnly_(nhentaiOnly
             startCatalog(false);
         } else {
             nhUsePc_ = false;
-            statusText_ = nhMode_ == NhMode::Auto ? "Cerco PC..." : "Connessione PC...";
+            statusText_ = nhMode_ == NhMode::Auto ? i18n::kStoreFindingPc : i18n::kStoreConnectingPc;
             startConnect(host_.empty());
         }
     } else {
@@ -568,8 +569,8 @@ void Store::enqueue(const JobReq& req) {
 #else
     (void)req;
     S_LOCK();
-    resErr_ = "Store Wi-Fi disponibile solo su 3DS";
-    resStatus_ = "Build PC";
+    resErr_ = i18n::kStorePcOnly3ds;
+    resStatus_ = i18n::kStorePcBuild;
     S_UNLOCK();
     hasResult_ = true;
 #endif
@@ -636,7 +637,7 @@ void Store::threadMain() {
 
 bool Store::pingServer(const std::string& host, int port, std::string& err, int timeoutMs) {
     if (host.empty()) {
-        err = "Nessun server configurato";
+        err = i18n::kStoreNoServer;
         return false;
     }
     std::vector<uint8_t> body;
@@ -644,12 +645,12 @@ bool Store::pingServer(const std::string& host, int port, std::string& err, int 
     int status = 0;
     if (!net::httpGet(host, port, "/ping", body, hdr, status, err, timeoutMs, 4096)) return false;
     if (status != 200) {
-        err = "Server non valido (HTTP " + std::to_string(status) + ")";
+        err = i18n::storeInvalidServerHttp(status);
         return false;
     }
     std::string text(body.begin(), body.end());
     if (text.find("MANGADS_STORE") == std::string::npos) {
-        err = "Risposta server non riconosciuta";
+        err = i18n::kStoreUnrecognizedResp;
         return false;
     }
     return true;
@@ -678,7 +679,7 @@ void Store::runJob(const JobReq& req) {
             resConnDone_ = true;
             resConnOk_ = false;
             resErr_ = err;
-            resStatus_ = "Offline";
+            resStatus_ = i18n::kStoreOffline;
             S_UNLOCK();
             hasResult_ = true;
             return;
@@ -694,7 +695,7 @@ void Store::runJob(const JobReq& req) {
                 targetP = dp;
                 ok = true;
             } else if (err.empty()) {
-                err = "Server PC non trovato sulla rete Wi-Fi";
+                err = i18n::kStorePcNotFound;
             }
         }
         if (ok) saveStoreCfg(targetH, targetP, mode);
@@ -708,7 +709,7 @@ void Store::runJob(const JobReq& req) {
             resStatus_ = "PC " + targetH;
         } else {
             resErr_ = err;
-            resStatus_ = "Offline";
+            resStatus_ = i18n::kStoreOffline;
         }
         S_UNLOCK();
         hasResult_ = true;
@@ -772,7 +773,7 @@ void Store::runJob(const JobReq& req) {
         if (ok && status == 200) {
             parseCatalog(body, parsed, gotPage, gotNext);
         } else if (ok) {
-            err = "Errore server HTTP " + std::to_string(status);
+            err = i18n::storeServerHttpErr(status);
             ok = false;
         }
         std::string firstLine;
@@ -821,7 +822,7 @@ void Store::runJob(const JobReq& req) {
                 if (fname.size() > 96) fname = cleanName("#" + det.item.code + " - " + det.item.title.substr(0, 72)) + ".cbz";
                 StoreVol v;
                 v.id = "nhv:" + det.item.code;
-                v.label = "Galleria #" + det.item.code + " (" + std::to_string(det.item.pages) + " pag.)";
+                v.label = i18n::storeGalleryLabel(det.item.code, det.item.pages);
                 v.folder = "nHentai";
                 v.filename = fname;
                 v.pages = det.item.pages;
@@ -836,7 +837,7 @@ void Store::runJob(const JobReq& req) {
                 resErr_.clear();
                 S_UNLOCK();
             } else {
-                if (err.empty()) err = "Dettagli non disponibili";
+                if (err.empty()) err = i18n::kStoreDetailsUnavail;
                 S_LOCK();
                 resItemDone_ = true;
                 resToast_ = err;
@@ -861,7 +862,7 @@ void Store::runJob(const JobReq& req) {
             resErr_.clear();
             S_UNLOCK();
         } else {
-            if (err.empty()) err = "Dettagli non disponibili";
+            if (err.empty()) err = i18n::kStoreDetailsUnavail;
             S_LOCK();
             resItemDone_ = true;
             resToast_ = err;
@@ -977,7 +978,7 @@ void Store::runDownload(const StoreVol& vol) {
             if (rename(tmpPath.c_str(), finalPath.c_str()) != 0) {
                 remove(tmpPath.c_str());
                 ok = false;
-                err = "Impossibile finalizzare il file";
+                err = i18n::kStoreFinalizeFail;
             }
         }
         S_LOCK();
@@ -988,7 +989,7 @@ void Store::runDownload(const StoreVol& vol) {
         resDlDone_ = true;
         resDlOk_ = ok;
         resDlVolId_ = vol.id;
-        resToast_ = ok ? ("Scaricato: " + filename) : err;
+        resToast_ = ok ? (std::string(i18n::kStoreDownloadedPrefix) + filename) : err;
         resToastBad_ = !ok;
         S_UNLOCK();
         hasResult_ = true;
@@ -1040,7 +1041,7 @@ void Store::runDownload(const StoreVol& vol) {
             prepDone_ = d;
             prepTotal_ = std::max(1, t);
             if (plat::nowMs() - startMs > 480000.0) {
-                err = "Timeout preparazione sul PC";
+                err = i18n::kStorePrepTimeout;
                 break;
             }
 #ifdef __3DS__
@@ -1048,12 +1049,12 @@ void Store::runDownload(const StoreVol& vol) {
 #endif
             continue;
         } else {
-            err = text.size() > 4 ? text.substr(4) : "Errore preparazione sul PC";
+            err = text.size() > 4 ? text.substr(4) : i18n::kStorePrepError;
             while (!err.empty() && (err.back() == '\n' || err.back() == '\r')) err.pop_back();
             break;
         }
     }
-    if (cancelDl_.load()) err = "Download annullato";
+    if (cancelDl_.load()) err = i18n::kStoreDlCancelled;
 
     bool ok = false;
     if (ready && !cancelDl_.load()) {
@@ -1074,7 +1075,7 @@ void Store::runDownload(const StoreVol& vol) {
             if (rename(tmpPath.c_str(), finalPath.c_str()) != 0) {
                 remove(tmpPath.c_str());
                 ok = false;
-                err = "Impossibile finalizzare il file";
+                err = i18n::kStoreFinalizeFail;
             }
         }
     }
@@ -1087,16 +1088,16 @@ void Store::runDownload(const StoreVol& vol) {
     resDlDone_ = true;
     resDlOk_ = ok;
     resDlVolId_ = vol.id;
-    resToast_ = ok ? ("Scaricato: " + filename) : err;
+    resToast_ = ok ? (std::string(i18n::kStoreDownloadedPrefix) + filename) : err;
     resToastBad_ = !ok;
     S_UNLOCK();
     hasResult_ = true;
 }
 
 const char* Store::nhModeLabel() const {
-    if (nhMode_ == NhMode::PcOnly) return "Solo PC";
-    if (nhMode_ == NhMode::DirectOnly) return "Solo Diretto 3DS";
-    return "Auto (PC->3DS)";
+    if (nhMode_ == NhMode::PcOnly) return i18n::kStoreNhPcOnly;
+    if (nhMode_ == NhMode::DirectOnly) return i18n::kStoreNhDirectOnly;
+    return i18n::kStoreNhAuto;
 }
 
 void Store::switchNhBackend(bool toPc, bool showToast, const std::string& reason) {
@@ -1121,11 +1122,11 @@ void Store::switchNhBackend(bool toPc, bool showToast, const std::string& reason
     S_UNLOCK();
 #endif
     if (toPc) {
-        if (showToast) app.toast(reason.empty() ? "Modalità PC attiva" : reason, App::kGood);
+        if (showToast) app.toast(reason.empty() ? std::string(i18n::kStoreNhPcActive) : reason, App::kGood);
         startCatalog(false);
     } else {
         connected_ = true;
-        if (showToast) app.toast(reason.empty() ? "Passo a Diretto 3DS" : reason, App::kQuiet);
+        if (showToast) app.toast(reason.empty() ? std::string(i18n::kStoreNhSwitchDirect) : reason, App::kQuiet);
         startCatalog(false);
     }
 }
@@ -1135,22 +1136,22 @@ void Store::cycleNhMode() {
     saveStoreCfg(host_, port_, nhMode_);
     app.sound.play(Sfx::Toggle);
     if (nhMode_ == NhMode::DirectOnly) {
-        switchNhBackend(false, true, "Modalità: Solo Diretto 3DS");
+        switchNhBackend(false, true, std::string(i18n::kStoreModePrefix) + i18n::kStoreNhDirectOnly);
     } else if (nhMode_ == NhMode::PcOnly) {
         nhUsePc_ = true;
         startConnect(host_.empty());
-        app.toast("Modalità: Solo PC", App::kQuiet);
+        app.toast(std::string(i18n::kStoreModePrefix) + i18n::kStoreNhPcOnly, App::kQuiet);
     } else {
         nhUsePc_ = false;
         startConnect(host_.empty());
-        app.toast("Modalità: Auto (PC->3DS)", App::kQuiet);
+        app.toast(std::string(i18n::kStoreModePrefix) + i18n::kStoreNhAuto, App::kQuiet);
     }
 }
 
 void Store::startConnect(bool forceDiscover, const std::string& manualHost, int manualPort) {
     connected_ = false;
     errText_.clear();
-    statusText_ = forceDiscover ? "Cerco PC su Wi-Fi..." : "Connessione PC...";
+    statusText_ = forceDiscover ? i18n::kStoreFindingPcWifi : i18n::kStoreConnectingPc;
     JobReq r;
     r.kind = JobKind::Connect;
     r.forceDiscover = forceDiscover;
@@ -1201,13 +1202,13 @@ void Store::loadSdCatalog() {
             }
         }
         if (entry.folder) {
-            it.info = entry.books ? countText(entry.books, "volume", "volumi") : "Vuota";
+            it.info = entry.books ? countText(entry.books, i18n::kVolumeOne, i18n::kVolumeMany) : i18n::kStoreEmpty;
             if (it.desc.empty())
-                it.desc = "Cartella installata sulla SD (" + it.info + "). Premi A per aprire i volumi e leggere.";
+                it.desc = i18n::storeSdFolderDesc(it.info);
         } else {
             it.info = sizeText(entry.size);
             if (it.desc.empty())
-                it.desc = "File .cbz installato sulla SD (" + it.info + "). Premi A per leggere.";
+                it.desc = i18n::storeSdFileDesc(it.info);
         }
         if (it.lang.empty()) it.lang = "SD";
         if (!containsLower(it.title, ql) && !containsLower(it.genres, ql) && !containsLower(it.desc, ql))
@@ -1216,7 +1217,7 @@ void Store::loadSdCatalog() {
     }
     items_ = std::move(out);
     sel_ = first_ = 0;
-    statusText_ = std::to_string(items_.size()) + " installati";
+    statusText_ = std::to_string(items_.size()) + i18n::kStoreInstalledSuffix;
     syncCoverCache();
 }
 
@@ -1246,7 +1247,7 @@ void Store::openSdItem(const StoreItem& it) {
     savedFirst_ = first_;
     sel_ = first_ = 0;
     inDetail_ = true;
-    statusText_ = countText((int)vols_.size(), "volume", "volumi");
+    statusText_ = countText((int)vols_.size(), i18n::kVolumeOne, i18n::kVolumeMany);
 }
 
 void Store::startCatalog(bool append) {
@@ -1265,12 +1266,12 @@ void Store::startCatalog(bool append) {
     if (append) {
         if (loadingMore_ || !hasNext_ || items_.size() >= 2000) return;
         loadingMore_ = true;
-        statusText_ = "Carico pag. " + std::to_string(page_ + 1) + "...";
+        statusText_ = i18n::storeLoadingPageStatus(page_ + 1);
     } else {
         page_ = 1;
         hasNext_ = false;
         loadingMore_ = false;
-        statusText_ = query_.empty() ? "Carico catalogo..." : "Cerco: " + query_;
+        statusText_ = query_.empty() ? std::string(i18n::kStoreLoadingCatalog) : (std::string(i18n::kStoreSearchingPrefix) + query_);
     }
     JobReq r;
     r.kind = JobKind::Catalog;
@@ -1308,7 +1309,7 @@ void Store::startOpenItem() {
     savedFirst_ = first_;
     sel_ = first_ = 0;
     inDetail_ = true;
-    statusText_ = "Carico volumi...";
+    statusText_ = i18n::kStoreLoadingVols;
     JobReq r;
     r.kind = JobKind::Item;
     r.itemId = it->id;
@@ -1333,21 +1334,21 @@ void Store::startDownload(const StoreVol& vol) {
     }
     S_UNLOCK();
     if (dup) {
-        app.toast("Già in download o in coda", App::kQuiet);
+        app.toast(i18n::kStoreAlreadyQueued, App::kQuiet);
         return;
     }
     LightEvent_Signal(&dlWake_);
     if (alreadyBusy) {
         if (!vol.directNh) LightEvent_Signal(&wake_);
-        app.toast(vol.directNh ? ("In coda (" + std::to_string(qsize) + "): " + vol.label)
-                               : ("In coda (" + std::to_string(qsize) + ") \xc2\xb7 PC prepara"),
+        app.toast(vol.directNh ? i18n::storeQueuedDirect(qsize, vol.label)
+                               : i18n::storeQueuedPc(qsize),
                   App::kGood);
     } else {
-        app.toast("Download avviato: " + vol.label, App::kGood);
+        app.toast(std::string(i18n::kStoreDlStartedPrefix) + vol.label, App::kGood);
     }
 #else
     (void)vol;
-    app.toast("Download disponibile solo su 3DS", App::kProblem);
+    app.toast(i18n::kStoreDlOnly3ds, App::kProblem);
 #endif
 }
 
@@ -1419,7 +1420,7 @@ Color Store::sourceColor(const std::string& src) const {
 
 void Store::openSearch() {
     std::string out;
-    if (!plat::askText("Cerca manga", query_, out)) return;
+    if (!plat::askText(i18n::kStoreSearchPrompt, query_, out)) return;
     query_ = out;
     inDetail_ = false;
     startCatalog();
@@ -1428,7 +1429,7 @@ void Store::openSearch() {
 void Store::enterManualIp() {
     std::string init = host_.empty() ? "192.168.1." : (host_ + ":" + std::to_string(port_));
     std::string out;
-    if (!plat::askText("IP PC (es. 192.168.1.10:8787)", init, out)) return;
+    if (!plat::askText(i18n::kStoreIpPrompt, init, out)) return;
     std::string h = out;
     int p = kDefaultPort;
     size_t col = out.rfind(':');
@@ -1446,10 +1447,10 @@ void Store::openServerMenu() {
     if (nhentaiOnly_) {
         note = std::string(nhModeLabel()) + " \xc2\xb7 " +
                (nhUsePc_ ? ("PC " + host_ + ":" + std::to_string(port_))
-                         : "Diretto HTTPS + DoH (senza PC)");
+                         : std::string(i18n::kStoreDirectNote));
     } else {
-        note = connected_ ? ("Connesso a " + host_ + ":" + std::to_string(port_))
-                          : "Avvia store_server\\avvia_store.bat sul PC";
+        note = connected_ ? (std::string(i18n::kStoreConnectedToPrefix) + host_ + ":" + std::to_string(port_))
+                          : std::string(i18n::kStoreStartServerHint);
     }
     std::vector<Sheet::Row> rows;
     bool hasDl = false;
@@ -1457,37 +1458,37 @@ void Store::openServerMenu() {
     hasDl = downloading_.load() || !dlQueue_.empty();
     S_UNLOCK();
     if (hasDl) {
-        rows.push_back({"Annulla download", [this] {
+        rows.push_back({i18n::kStoreCancelDl, [this] {
                             S_LOCK();
                             dlQueue_.clear();
                             pendingPrefetch_.clear();
                             S_UNLOCK();
                             cancelDl_ = true;
                             app.sound.play(Sfx::Back);
-                            app.toast("Download annullato");
+                            app.toast(i18n::kStoreDlCancelled);
                         }, nullptr});
     }
     if (nhentaiOnly_) {
-        rows.push_back({"Cerca codice / tag", [this] { openSearch(); }, nullptr});
-        rows.push_back({std::string("Modalità: ") + nhModeLabel(), [this] { cycleNhMode(); }, nullptr});
+        rows.push_back({i18n::kStoreSearchCodeTag, [this] { openSearch(); }, nullptr});
+        rows.push_back({std::string(i18n::kStoreModePrefix) + nhModeLabel(), [this] { cycleNhMode(); }, nullptr});
         if (nhMode_ != NhMode::DirectOnly) {
-            rows.push_back({"Rileva PC su Wi-Fi", [this] {
+            rows.push_back({i18n::kStoreDetectPcWifi, [this] {
                                 inDetail_ = false;
                                 nhUsePc_ = true;
                                 startConnect(true);
                             }, nullptr});
-            rows.push_back({"Inserisci IP:porta", [this] { enterManualIp(); }, nullptr});
+            rows.push_back({i18n::kStoreEnterIpPort, [this] { enterManualIp(); }, nullptr});
         }
-        rows.push_back({"Ricarica recenti", [this] { inDetail_ = false; query_.clear(); startCatalog(); }, nullptr});
-        rows.push_back({"Impostazioni", [this] { app.push(makeSettings(app)); }, nullptr});
-        app.push(new Sheet(app, "Store Extra · nHentai", note, rows));
+        rows.push_back({i18n::kStoreReloadRecent, [this] { inDetail_ = false; query_.clear(); startCatalog(); }, nullptr});
+        rows.push_back({i18n::kSettings, [this] { app.push(makeSettings(app)); }, nullptr});
+        app.push(new Sheet(app, i18n::kStoreExtraSheetTitle, note, rows));
         return;
     }
-    rows.push_back({"Rileva PC su Wi-Fi", [this] { inDetail_ = false; startConnect(true); }, nullptr});
-    rows.push_back({"Inserisci IP:porta", [this] { enterManualIp(); }, nullptr});
-    rows.push_back({"Ricarica catalogo", [this] { inDetail_ = false; query_.clear(); startCatalog(); }, nullptr});
-    rows.push_back({"Impostazioni", [this] { app.push(makeSettings(app)); }, nullptr});
-    app.push(new Sheet(app, "Server Store", note, rows));
+    rows.push_back({i18n::kStoreDetectPcWifi, [this] { inDetail_ = false; startConnect(true); }, nullptr});
+    rows.push_back({i18n::kStoreEnterIpPort, [this] { enterManualIp(); }, nullptr});
+    rows.push_back({i18n::kStoreReloadCatalog, [this] { inDetail_ = false; query_.clear(); startCatalog(); }, nullptr});
+    rows.push_back({i18n::kSettings, [this] { app.push(makeSettings(app)); }, nullptr});
+    app.push(new Sheet(app, i18n::kStoreServerSheetTitle, note, rows));
 }
 
 void Store::back() {
@@ -1505,9 +1506,9 @@ void Store::back() {
     S_UNLOCK();
     if (hasDl) {
         app.sound.play(Sfx::Open);
-        app.push(new Sheet(app, "Download in corso", "Uscire dallo Store annulla i download attivi.",
-                           {{"Esci e annulla", [this] { app.pop(); }, nullptr},
-                            {"Resta nello Store", nullptr, nullptr}}));
+        app.push(new Sheet(app, i18n::kStoreDlInProgressTitle, i18n::kStoreDlLeaveNote,
+                           {{i18n::kStoreExitCancel, [this] { app.pop(); }, nullptr},
+                            {i18n::kStoreStay, nullptr, nullptr}}));
         return;
     }
     app.sound.play(Sfx::Back);
@@ -1583,9 +1584,9 @@ int Store::touch(const Input& in) {
                         app.worker.clearQueue();
                         app.push(makeReader(app, v.sdPath, v.sdKey));
                     } else if (v.existsOnSd) {
-                        app.push(new Sheet(app, v.label, "File già presente sulla SD.",
-                                           {{"Riscarica e sovrascrivi", [this, v] { startDownload(v); }, nullptr},
-                                            {"Annulla", nullptr, nullptr}}));
+                        app.push(new Sheet(app, v.label, i18n::kStoreExistsOnSdNote,
+                                           {{i18n::kStoreRedownload, [this, v] { startDownload(v); }, nullptr},
+                                            {i18n::kCancel, nullptr, nullptr}}));
                     } else {
                         startDownload(v);
                     }
@@ -1639,15 +1640,15 @@ int Store::update(const Input& in) {
                     connected_ = true;
                     errText_.clear();
                     statusText_ = "PC " + h;
-                    switchNhBackend(true, true, "Connesso al PC: " + h);
+                    switchNhBackend(true, true, std::string(i18n::kStoreConnectedPcPrefix) + h);
                 } else if (nhMode_ == NhMode::Auto) {
                     connected_ = true;
-                    switchNhBackend(false, true, "PC offline \xc2\xb7 Uso Diretto 3DS");
+                    switchNhBackend(false, true, i18n::kStorePcOfflineDirect);
                 } else {
                     connected_ = false;
                     nhUsePc_ = true;
                     errText_ = err;
-                    statusText_ = "PC offline";
+                    statusText_ = i18n::kStorePcOffline;
                 }
             } else {
                 connected_ = cOk;
@@ -1684,16 +1685,16 @@ int Store::update(const Input& in) {
                     sel_ = first_ = 0;
                 }
                 std::string countLabel = std::to_string(items_.size()) + (hasNext_ ? "+" : "");
-                std::string prefix = nhentaiOnly_ ? (nhUsePc_ ? ("PC " + host_) : "Diretto") : host_;
+                std::string prefix = nhentaiOnly_ ? (nhUsePc_ ? ("PC " + host_) : std::string(i18n::kStoreDirectTag)) : host_;
                 statusText_ = query_.empty() ? (prefix + " \xc2\xb7 " + countLabel)
                                              : ("\"" + query_ + "\" \xc2\xb7 " + countLabel);
                 errText_.clear();
                 syncCoverCache();
             } else if (nhentaiOnly_ && nhUsePc_ && nhMode_ == NhMode::Auto) {
-                switchNhBackend(false, true, "PC caduto \xc2\xb7 Passo a Diretto 3DS");
+                switchNhBackend(false, true, i18n::kStorePcDroppedDirect);
             } else {
                 if (!catAppend) errText_ = err;
-                statusText_ = catAppend ? (host_ + " \xc2\xb7 " + std::to_string(items_.size())) : "Errore";
+                statusText_ = catAppend ? (host_ + " \xc2\xb7 " + std::to_string(items_.size())) : std::string(i18n::kStoreError);
             }
             dirty |= kBoth;
         }
@@ -1702,10 +1703,10 @@ int Store::update(const Input& in) {
                 detailItem_ = std::move(newDetail);
                 vols_ = std::move(newVols);
                 sel_ = first_ = 0;
-                statusText_ = countText((int)vols_.size(), "volume", "volumi");
+                statusText_ = countText((int)vols_.size(), i18n::kVolumeOne, i18n::kVolumeMany);
                 if (detailItem_.hasCover && !covers_.count(detailItem_.id)) requestCover(detailItem_);
             } else {
-                statusText_ = "Errore caricamento";
+                statusText_ = i18n::kStoreLoadError;
             }
             dirty |= kBoth;
         }
@@ -1786,9 +1787,9 @@ int Store::update(const Input& in) {
                 app.worker.clearQueue();
                 app.push(makeReader(app, v.sdPath, v.sdKey));
             } else if (v.existsOnSd) {
-                app.push(new Sheet(app, v.label, "File già presente sulla SD.",
-                                   {{"Riscarica e sovrascrivi", [this, v] { startDownload(v); }, nullptr},
-                                    {"Annulla", nullptr, nullptr}}));
+                app.push(new Sheet(app, v.label, i18n::kStoreExistsOnSdNote,
+                                   {{i18n::kStoreRedownload, [this, v] { startDownload(v); }, nullptr},
+                                    {i18n::kCancel, nullptr, nullptr}}));
             } else {
                 startDownload(v);
             }
@@ -1839,27 +1840,26 @@ void Store::drawTop(Canvas& top) {
         }
         top.slantFill(kPanel, kPanel + 5, nhentaiOnly_ ? Color{186, 98, 245} : seasonal);
         bool onMore = !inDetail_ && !items_.empty() && sel_ == (int)items_.size();
-        std::string head = onMore ? "Altri manga"
-                                  : (nhentaiOnly_ ? "Store Extra" : (connected_ ? "Store vuoto" : "Store Wi-Fi"));
+        std::string head = onMore ? i18n::kStoreHeadMore
+                                  : (nhentaiOnly_ ? i18n::kStoreHeadExtra : (connected_ ? i18n::kStoreHeadEmpty : i18n::kStoreHeadWifi));
         top.text(titleFont, x, 34, head, t.text);
         std::string msg = onMore
                               ? (loadingMore_
-                                     ? "Caricamento pagina " + std::to_string(page_ + 1) + " in corso..."
-                                     : std::to_string(items_.size()) + " elementi caricati. Premi A per la pagina " +
-                                           std::to_string(page_ + 1) + ".")
+                                     ? i18n::storeLoadingPageTop(page_ + 1)
+                                     : i18n::storeLoadedMorePrompt(items_.size(), page_ + 1))
                               : (!errText_.empty()
-                                     ? (nhentaiOnly_ ? (errText_ + " — Premi Y per riprovare.")
-                                                     : (errText_ + " — Avvia avvia_store.bat sul PC e premi Y."))
-                                     : (nhentaiOnly_ ? "Connessione diretta a nHentai tramite DoH in corso..."
-                                                     : (connected_ ? "Premi X per cercare un manga o cambia filtro con L/R."
-                                                                   : "Ricerca del server PC sulla rete Wi-Fi in corso...")));
+                                     ? (nhentaiOnly_ ? (errText_ + i18n::kStoreRetryHintSuffix)
+                                                     : (errText_ + i18n::kStoreServerHintSuffix))
+                                     : (nhentaiOnly_ ? std::string(i18n::kStoreNhConnectingMsg)
+                                                     : (connected_ ? std::string(i18n::kStoreSearchOrFilterMsg)
+                                                                   : std::string(i18n::kStoreSearchingPcMsg))));
         int y = 72;
         for (const auto& l : wrapText(bodyFont, msg, w, 7)) {
             top.text(bodyFont, x, y, l, t.dim);
             y += 19;
         }
         if (!nhentaiOnly_) {
-            top.text(bodyFont, x - 4, 214, std::string("Stagione: ") + seasonName(season), seasonal);
+            top.text(bodyFont, x - 4, 214, std::string(i18n::kSeasonPrefix) + seasonName(season), seasonal);
         }
         return;
     }
@@ -1913,7 +1913,7 @@ void Store::drawTop(Canvas& top) {
     // Descrizione (description)
     y += 4;
     int maxDescLines = std::max(2, (206 - y) / 16);
-    std::string desc = it->desc.empty() ? "Nessuna descrizione disponibile." : it->desc;
+    std::string desc = it->desc.empty() ? std::string(i18n::kStoreNoDesc) : it->desc;
     for (const auto& l : wrapText(bodyFont, desc, w, maxDescLines)) {
         top.text(bodyFont, x, y, l, t.dim);
         y += 16;
@@ -1940,10 +1940,10 @@ void Store::drawDownloadBar(Canvas& c) {
     uint64_t done = prep ? (uint64_t)prepDone_.load() : dlDone_.load();
     uint64_t total = prep ? (uint64_t)std::max(1, prepTotal_.load()) : dlTotal_.load();
     bool directBar = useDirectNh();
-    std::string prog = prep ? ((directBar ? "Pag. " : "PC ") + std::to_string(done) + "/" + std::to_string(total) + (directBar ? "" : "p"))
+    std::string prog = prep ? ((directBar ? std::string(i18n::kStoreDlBarPagePrefix) : std::string("PC ")) + std::to_string(done) + "/" + std::to_string(total) + (directBar ? "" : "p"))
                             : (total ? (sizeText(done) + "/" + sizeText(total)) : sizeText(done));
     if (queued > 0) prog += " (+" + std::to_string(queued) + ")";
-    std::string left = label.empty() ? "Download" : label;
+    std::string left = label.empty() ? std::string(i18n::kStoreDlBarFallback) : label;
 
     c.fill({0, 0, 320, 21}, t.raised);
     int pw = textWidth(bodyFont, prog);
@@ -1969,7 +1969,7 @@ void Store::drawBottom(Canvas& c) {
     } else {
         std::string title = inDetail_ ? detailItem_.title
                                       : (nhentaiOnly_ ? ("Extra \xc2\xb7 P." + std::to_string(page_))
-                                                      : (src_ == 0 ? "Store \xc2\xb7 SD" : ("Store \xc2\xb7 P." + std::to_string(page_))));
+                                                      : (src_ == 0 ? std::string(i18n::kStoreHeaderSd) : (std::string(i18n::kStoreHeaderPagePrefix) + std::to_string(page_))));
         int sw = textWidth(bodyFont, statusText_);
         c.text(bodyFont, 10, 2, fitText(bodyFont, title, std::max(80, 296 - sw)), t.text);
         c.text(bodyFont, 310 - sw, 2, statusText_, (connected_ || (!nhentaiOnly_ && src_ == 0)) ? t.dim : t.accent);
@@ -1980,7 +1980,7 @@ void Store::drawBottom(Canvas& c) {
     if (nhentaiOnly_ && !inDetail_) {
         c.fill({0, kTabsY, 320, kTabsH}, nhUsePc_ ? Color{118, 92, 232} : Color{186, 98, 245});
         std::string bar = nhUsePc_ ? ("nHentai v5  \xc2\xb7  PC " + host_)
-                                   : std::string("nHentai v5  \xc2\xb7  Diretto 3DS");
+                                   : std::string(i18n::kStoreNhBarDirect);
         int lw = textWidth(bodyFont, bar);
         c.text(bodyFont, (320 - lw) / 2, kTabsY + 3, fitText(bodyFont, bar, 304), {255, 255, 255});
     } else if (!inDetail_) {
@@ -1994,7 +1994,7 @@ void Store::drawBottom(Canvas& c) {
         }
     } else {
         std::string sub = detailItem_.source + (detailItem_.lang.empty() ? "" : " \xc2\xb7 " + detailItem_.lang);
-        c.text(bodyFont, 10, kTabsY + 3, "B  Catalogo", t.accent);
+        c.text(bodyFont, 10, kTabsY + 3, i18n::kStoreBackCatalog, t.accent);
         int sw = textWidth(bodyFont, sub);
         c.text(bodyFont, 310 - sw, kTabsY + 3, sub, kInk);
     }
@@ -2003,15 +2003,15 @@ void Store::drawBottom(Canvas& c) {
     int total = listCount();
     if (total == 0) {
         std::string empty = nhentaiOnly_
-                                ? (busy_.load() ? (nhUsePc_ ? "Connessione PC / nHentai..." : "Cerco PC / nHentai (DoH)...")
-                                                : (!errText_.empty() ? errText_ : "Nessun risultato. Premi X per cercare."))
+                                ? (busy_.load() ? (nhUsePc_ ? std::string(i18n::kStoreEmptyNhPc) : std::string(i18n::kStoreEmptyNhDoh))
+                                                : (!errText_.empty() ? errText_ : std::string(i18n::kStoreEmptyNhNone)))
                                 : ((src_ == 0 && !inDetail_)
-                                       ? "Nessun manga sulla SD. Apri MangaWorld o MangaDex per scaricare."
+                                       ? std::string(i18n::kStoreEmptySd)
                                        : (busy_.load()
-                                              ? "Caricamento in corso..."
-                                              : (connected_ ? (inDetail_ ? "Nessun capitolo trovato."
-                                                                         : "Nessun risultato. Premi X per cercare o Y per il server.")
-                                                            : "Offline. Avvia avvia_store.bat sul PC e premi Y.")));
+                                              ? std::string(i18n::kStoreEmptyLoading)
+                                              : (connected_ ? (inDetail_ ? std::string(i18n::kStoreEmptyChapters)
+                                                                         : std::string(i18n::kStoreEmptySearch))
+                                                            : std::string(i18n::kStoreEmptyOffline))));
         int y = 96;
         for (const auto& l : wrapText(bodyFont, empty, 280, 4)) {
             int lw = textWidth(bodyFont, l);
@@ -2026,8 +2026,8 @@ void Store::drawBottom(Canvas& c) {
             if (!inDetail_ && idx == (int)items_.size()) {
                 c.fill({8, y, 302, kRowH - 4}, on ? t.accent : t.tone);
                 std::string label = loadingMore_
-                                        ? "Carico pagina " + std::to_string(page_ + 1) + "..."
-                                        : "Carica altri manga (Pag. " + std::to_string(page_ + 1) + ") \xc2\xbb";
+                                        ? i18n::storeLoadingPageRow(page_ + 1)
+                                        : i18n::storeLoadMoreRow(page_ + 1);
                 int lw = textWidth(bodyFont, label);
                 c.text(bodyFont, 8 + (302 - lw) / 2, y + 4, label, on ? Color{255, 255, 255} : kInk);
                 continue;
@@ -2069,7 +2069,7 @@ void Store::drawBottom(Canvas& c) {
     // Footer
     c.fill({0, kFootY, 320, 30}, t.raised);
     static const char* const keys[3] = {"X", "Y", "B"};
-    const char* const names[3] = {"Cerca", nhentaiOnly_ ? "Opzioni" : "Server", "Indietro"};
+    const char* const names[3] = {i18n::kStoreFootSearch, nhentaiOnly_ ? i18n::kOptions : i18n::kStoreFootServer, i18n::kBack};
     for (int i = 0; i < 3; i++) {
         int x = i * 320 / 3;
         int kw = textWidth(bodyFont, keys[i]), w = kw + 6 + textWidth(bodyFont, names[i]);

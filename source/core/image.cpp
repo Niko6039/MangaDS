@@ -1,4 +1,5 @@
 #include "image.h"
+#include "../i18n.h"
 #include "limits.h"
 #include <algorithm>
 #include <cmath>
@@ -18,7 +19,7 @@ static const size_t kMaxInterlacedBytes = 32u << 20;
 static bool fits(const std::vector<uint8_t>& d, const Bitmap& out, uint64_t work, std::string& err) {
     const uint64_t need = d.size() + (uint64_t)out.w * out.h * 3 + work;
     if (need <= memoryLimits.decode && roomFor(need)) return true;
-    err = need <= memoryLimits.decode ? "Memoria libera insufficiente" : "Pagina troppo grande per questa console";
+    err = need <= memoryLimits.decode ? i18n::kErrNotEnoughMem : i18n::kErrPageTooBigConsole;
     return false;
 }
 
@@ -48,7 +49,7 @@ static bool setSize(int srcW, int srcH, Target t, Bitmap& out, ImageInfo& info,
     info.srcW = srcW;
     info.srcH = srcH;
     if (srcW <= 0 || srcH <= 0 || srcW > kMaxSide || srcH > kMaxSide) {
-        err = "Dimensioni pagina non supportate";
+        err = i18n::kErrImgBadDims;
         return false;
     }
     targetSize(t, srcW, srcH, out.w, out.h);
@@ -61,7 +62,7 @@ static bool setSize(int srcW, int srcH, Target t, Bitmap& out, ImageInfo& info,
         out.w = std::max(1, (int)(out.w * k));
         out.h = std::max(1, (int)(out.h * k));
     } else if (bytes > kMaxBitmapBytes) {
-        err = "Pagina troppo grande";
+        err = i18n::kErrImgTooBig;
         return false;
     }
     return true;
@@ -163,10 +164,11 @@ struct PngJob {
     png_infop info = nullptr;
     const std::vector<uint8_t>* data;
     size_t pos = 0;
-    char msg[96] = "PNG danneggiato";
+    char msg[96];
     std::unique_ptr<RowScaler> scaler;
     std::vector<uint8_t> pixels;
     std::vector<png_bytep> rows;
+    PngJob() { snprintf(msg, sizeof msg, "%s", i18n::kErrPngDamaged); }
     ~PngJob() { png_destroy_read_struct(&png, &info, nullptr); }
 };
 
@@ -178,7 +180,7 @@ static void pngFail(png_structp p, png_const_charp m) {
 static void pngQuiet(png_structp, png_const_charp) {}
 static void pngRead(png_structp p, png_bytep out, png_size_t n) {
     PngJob* j = (PngJob*)png_get_io_ptr(p);
-    if (n > j->data->size() - j->pos) png_error(p, "pagina troncata");
+    if (n > j->data->size() - j->pos) png_error(p, i18n::kErrPngTruncated);
     memcpy(out, j->data->data() + j->pos, n);
     j->pos += n;
 }
@@ -188,7 +190,7 @@ static bool decodePng(PngJob& j, const std::vector<uint8_t>& d, Target target, B
     j.data = &d;
     j.png = png_create_read_struct(PNG_LIBPNG_VER_STRING, &j, pngFail, pngQuiet);
     if (j.png) j.info = png_create_info_struct(j.png);
-    if (!j.info) { err = "Memoria esaurita"; return false; }
+    if (!j.info) { err = i18n::kErrOutOfMemory; return false; }
     if (setjmp(png_jmpbuf(j.png))) { err = j.msg; return false; }
 
     png_set_read_fn(j.png, &j, pngRead);
@@ -207,7 +209,7 @@ static bool decodePng(PngJob& j, const std::vector<uint8_t>& d, Target target, B
     png_read_update_info(j.png, j.info);
     int ch = png_get_channels(j.png, j.info);
     size_t stride = png_get_rowbytes(j.png, j.info);
-    if (ch != 1 && ch != 3) { err = "Tipo PNG non supportato"; return false; }
+    if (ch != 1 && ch != 3) { err = i18n::kErrPngUnsupported; return false; }
     if (!fits(d, out, passes == 1 ? 0 : (uint64_t)stride * h, err)) return false;
 
     j.scaler.reset(new RowScaler(w, h, ch, out));
@@ -218,7 +220,7 @@ static bool decodePng(PngJob& j, const std::vector<uint8_t>& d, Target target, B
             j.scaler->addRow(j.pixels.data());
         }
     } else {
-        if (stride * h > kMaxInterlacedBytes) { err = "PNG interlacciato troppo grande"; return false; }
+        if (stride * h > kMaxInterlacedBytes) { err = i18n::kErrPngInterlacedBig; return false; }
         j.pixels.resize(stride * h);
         j.rows.resize(h);
         for (int y = 0; y < h; y++) j.rows[y] = &j.pixels[stride * y];
@@ -233,10 +235,10 @@ static bool decodeWebp(const std::vector<uint8_t>& d, Target target, Bitmap& out
                        std::string& err) {
     WebPDecoderConfig c;
     if (!WebPInitDecoderConfig(&c) || WebPGetFeatures(d.data(), d.size(), &c.input) != VP8_STATUS_OK) {
-        err = "WebP danneggiato";
+        err = i18n::kErrWebpDamaged;
         return false;
     }
-    if (c.input.has_animation) { err = "WebP animato non supportato"; return false; }
+    if (c.input.has_animation) { err = i18n::kErrWebpAnimated; return false; }
     if (!setSize(c.input.width, c.input.height, target, out, info, err)) return false;
     // Lossless WebP is unpacked whole at 4 bytes a pixel, see-through areas at one.
     const uint64_t pixels = (uint64_t)c.input.width * c.input.height;
@@ -253,7 +255,7 @@ static bool decodeWebp(const std::vector<uint8_t>& d, Target target, Bitmap& out
     c.output.u.RGBA.size = px.size();
     VP8StatusCode s = WebPDecode(d.data(), d.size(), &c);
     WebPFreeDecBuffer(&c.output);
-    if (s != VP8_STATUS_OK) { err = "WebP danneggiato"; return false; }
+    if (s != VP8_STATUS_OK) { err = i18n::kErrWebpDamaged; return false; }
     if (out.order == Order::Rgb) {
         out.rgb.swap(px);
     } else {
@@ -278,7 +280,7 @@ bool decodeImage(const std::vector<uint8_t>& d, Target target, Bitmap& out, Imag
         info.kind = "WebP";
         ok = decodeWebp(d, target, out, info, err);
     } else {
-        err = "Immagine non JPEG, PNG o WebP";
+        err = i18n::kErrImgFormat;
     }
     if (!ok) out = Bitmap();
     return ok;

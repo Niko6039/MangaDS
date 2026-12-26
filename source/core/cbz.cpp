@@ -1,4 +1,5 @@
 #include "cbz.h"
+#include "../i18n.h"
 #include "natsort.h"
 #include "limits.h"
 #include <algorithm>
@@ -36,38 +37,38 @@ bool Cbz::open(const std::string& path, std::string& err) {
     auto fail = [&](const char* m) { err = m; close(); return false; };
 
     f_ = ::open(path.c_str(), O_RDONLY);
-    if (f_ < 0) return fail("Impossibile aprire il file");
+    if (f_ < 0) return fail(i18n::kErrCbzOpen);
     int64_t size = lseek(f_, 0, SEEK_END);
-    if (size < 0) return fail("Impossibile leggere la dimensione");
-    if (size > 0x7fffffff) return fail("Il file supera 2 GB");
-    if (size < 22) return fail("CBZ non valido (file troppo piccolo)");
+    if (size < 0) return fail(i18n::kErrCbzSize);
+    if (size > 0x7fffffff) return fail(i18n::kErrCbzTooBig2G);
+    if (size < 22) return fail(i18n::kErrCbzTooSmall);
     fileSize_ = (uint32_t)size;
 
     // The end record is last, followed only by an optional comment of up to 64 KB.
     uint32_t tailLen = std::min<uint32_t>(fileSize_, 22 + 65535);
     std::vector<uint8_t> tail(tailLen);
-    if (!readAt(f_, fileSize_ - tailLen, tail.data(), tailLen)) return fail("Impossibile leggere il file");
+    if (!readAt(f_, fileSize_ - tailLen, tail.data(), tailLen)) return fail(i18n::kErrCbzRead);
     const uint8_t* end = nullptr;
     for (int64_t i = (int64_t)tailLen - 22; i >= 0; i--)
         if (u32le(&tail[i]) == 0x06054b50) { end = &tail[i]; break; }
-    if (!end) return fail("CBZ non valido (danneggiato o CBR)");
+    if (!end) return fail(i18n::kErrCbzDamagedOrCbr);
 
     size_t commentMax = tail.data() + tail.size() - (end + 22);
     comment_.assign((const char*)end + 22, std::min<size_t>(u16(end + 20), commentMax));
     uint32_t count = u16(end + 10), dirSize = u32le(end + 12), dirPos = u32le(end + 16);
-    if (count == 0xffff || dirPos == 0xffffffffu) return fail("File ZIP64 non supportati");
+    if (count == 0xffff || dirPos == 0xffffffffu) return fail(i18n::kErrCbzZip64);
     if (dirSize > kMaxDirectoryBytes || (uint64_t)dirPos + dirSize > fileSize_)
-        return fail("CBZ danneggiato (indice non valido)");
+        return fail(i18n::kErrCbzBadIndex);
 
     std::vector<uint8_t> dir(dirSize);
-    if (dirSize && !readAt(f_, dirPos, dir.data(), dirSize)) return fail("Impossibile leggere l'indice");
+    if (dirSize && !readAt(f_, dirPos, dir.data(), dirSize)) return fail(i18n::kErrCbzReadIndex);
     size_t p = 0;
     for (uint32_t n = 0; n < count; n++) {
         if (p + 46 > dir.size() || u32le(&dir[p]) != 0x02014b50)
-            return fail("CBZ danneggiato (indice non valido)");
+            return fail(i18n::kErrCbzBadIndex);
         const uint8_t* e = &dir[p];
         size_t nameLen = u16(e + 28), skip = 46 + nameLen + u16(e + 30) + u16(e + 32);
-        if (p + skip > dir.size()) return fail("CBZ danneggiato (indice non valido)");
+        if (p + skip > dir.size()) return fail(i18n::kErrCbzBadIndex);
         Entry en;
         en.name.assign((const char*)e + 46, nameLen);
         std::replace(en.name.begin(), en.name.end(), '\\', '/');
@@ -81,7 +82,7 @@ bool Cbz::open(const std::string& path, std::string& err) {
         else if (en.name == "ComicInfo.xml") info_.push_back(std::move(en));
         p += skip;
     }
-    if (pages_.empty()) return fail("Nessuna pagina trovata nel CBZ");
+    if (pages_.empty()) return fail(i18n::kErrCbzNoPages);
     std::sort(pages_.begin(), pages_.end(),
               [](const Entry& a, const Entry& b) { return naturalLess(a.name, b.name); });
     return true;
@@ -89,7 +90,7 @@ bool Cbz::open(const std::string& path, std::string& err) {
 
 bool Cbz::readPage(size_t i, std::vector<uint8_t>& out, std::string& err, bool checkCrc) {
     if (i >= pages_.size()) {
-        err = "Pagina inesistente";
+        err = i18n::kErrCbzNoSuchPage;
         return false;
     }
     return read(pages_[i], out, err, checkCrc);
@@ -134,42 +135,42 @@ bool Cbz::readInfo(std::vector<uint8_t>& out) {
 bool Cbz::read(const Entry& e, std::vector<uint8_t>& out, std::string& err, bool checkCrc) {
     out.clear();
     auto fail = [&](const char* m) { err = m; out.clear(); return false; };
-    if (f_ < 0) return fail("File chiuso");
-    if (e.flags & 1) return fail("Pagina protetta da password");
-    if (e.method != 0 && e.method != 8) return fail("Compressione ZIP non supportata");
+    if (f_ < 0) return fail(i18n::kErrCbzClosed);
+    if (e.flags & 1) return fail(i18n::kErrCbzPassword);
+    if (e.method != 0 && e.method != 8) return fail(i18n::kErrCbzCompression);
     if (e.size == 0 || e.size > kMaxPageBytes || e.packed > kMaxPageBytes)
-        return fail("Pagina vuota o oltre 32 MB");
+        return fail(i18n::kErrCbzPage32M);
     if ((uint64_t)e.size + (e.method ? e.packed : 0) > memoryLimits.file)
-        return fail("Pagina troppo grande per questa console");
-    if (!roomFor((uint64_t)e.size + (e.method ? e.packed : 0))) return fail("Memoria libera insufficiente");
+        return fail(i18n::kErrPageTooBigConsole);
+    if (!roomFor((uint64_t)e.size + (e.method ? e.packed : 0))) return fail(i18n::kErrNotEnoughMem);
 
     uint8_t h[30];
     if ((uint64_t)e.offset + 30 > fileSize_ || !readAt(f_, e.offset, h, 30) ||
         u32le(h) != 0x04034b50)
-        return fail("Intestazione pagina danneggiata");
+        return fail(i18n::kErrCbzBadHeader);
     uint64_t data = (uint64_t)e.offset + 30 + u16(h + 26) + u16(h + 28);
-    if (data + e.packed > fileSize_) return fail("Pagina troncata");
+    if (data + e.packed > fileSize_) return fail(i18n::kErrCbzTruncated);
 
     if (e.method == 0) {
-        if (e.packed != e.size) return fail("Pagina danneggiata");
+        if (e.packed != e.size) return fail(i18n::kErrCbzDamagedPage);
         out.resize(e.size);
-        if (!readAt(f_, (uint32_t)data, out.data(), e.size)) return fail("Impossibile leggere la pagina");
+        if (!readAt(f_, (uint32_t)data, out.data(), e.size)) return fail(i18n::kErrCbzReadPage);
     } else {
         std::vector<uint8_t> packed(e.packed);
         if (e.packed == 0 || !readAt(f_, (uint32_t)data, packed.data(), e.packed))
-            return fail("Impossibile leggere la pagina");
+            return fail(i18n::kErrCbzReadPage);
         out.resize(e.size);
         z_stream z = {};
         z.next_in = packed.data();
         z.avail_in = e.packed;
         z.next_out = out.data();
         z.avail_out = e.size;
-        if (inflateInit2(&z, -MAX_WBITS) != Z_OK) return fail("Memoria esaurita");
+        if (inflateInit2(&z, -MAX_WBITS) != Z_OK) return fail(i18n::kErrOutOfMemory);
         int r = inflate(&z, Z_FINISH);
         uint32_t got = z.total_out;
         inflateEnd(&z);
-        if (r != Z_STREAM_END || got != e.size) return fail("Pagina danneggiata");
+        if (r != Z_STREAM_END || got != e.size) return fail(i18n::kErrCbzDamagedPage);
     }
-    if (checkCrc && crc32(0, out.data(), out.size()) != e.crc) return fail("Pagina corrotta");
+    if (checkCrc && crc32(0, out.data(), out.size()) != e.crc) return fail(i18n::kErrCbzCorrupted);
     return true;
 }

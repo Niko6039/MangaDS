@@ -3,6 +3,7 @@
 // - Page 1 (Extra):   Store Extra + Libreria Extra (dedicated nHentai space)
 #include "app.h"
 #include "home_art.h"
+#include "../i18n.h"
 #include <algorithm>
 #include <functional>
 
@@ -76,7 +77,7 @@ void PinGate::pressDigit(char d) {
 }
 
 static const char kPinDigits[12] = {'7', '8', '9', '4', '5', '6', '1', '2', '3', 0, '0', 0};
-static const char* const kPinLabels[12] = {"7", "8", "9", "4", "5", "6", "1", "2", "3", "Canc", "0", "Esci"};
+static const char* const kPinLabels[12] = {"7", "8", "9", "4", "5", "6", "1", "2", "3", i18n::kPinKeyDel, "0", i18n::kPinKeyExit};
 
 int PinGate::activate(int idx) {
     if (idx == 9) {
@@ -172,12 +173,12 @@ void PinGate::draw(Canvas& top, Canvas& c) {
     top.fill({lx, ly, 52, 42}, {255, 255, 255});
     top.fill({lx + 21, ly + 12, 10, 10}, wrong ? Color{150, 42, 60} : Color{76, 48, 128});
     top.fill({lx + 23, ly + 20, 6, 12}, wrong ? Color{150, 42, 60} : Color{76, 48, 128});
-    top.text(bodyFont, 30, 162, wrong ? "Riprova" : "Bloccato", {245, 236, 255});
+    top.text(bodyFont, 30, 162, wrong ? i18n::kPinRetry : i18n::kPinLocked, {245, 236, 255});
 
     const int rx = lockPanel + 24;
-    top.text(titleFont, rx, 24, "Area protetta", t.text);
+    top.text(titleFont, rx, 24, i18n::kPinTitle, t.text);
     top.fill({rx, 54, 48, 3}, ac);
-    top.text(bodyFont, rx, 66, "Inserisci il codice a 6 cifre", t.dim);
+    top.text(bodyFont, rx, 66, i18n::kPinSubtitle, t.dim);
 
     // 6 PIN slots with horizontal shake on wrong entry
     const int slotW = 28, slotH = 34, slotGap = 6, sy = 104;
@@ -200,11 +201,11 @@ void PinGate::draw(Canvas& top, Canvas& c) {
     }
 
     if (wrong) {
-        top.text(bodyFont, rx, 152, "Codice errato - riprova", kErrRed);
+        top.text(bodyFont, rx, 152, i18n::kPinWrong, kErrRed);
     } else {
-        top.text(bodyFont, rx, 152, std::to_string(entered_.size()) + " / 6 cifre", t.dim);
+        top.text(bodyFont, rx, 152, std::to_string(entered_.size()) + i18n::kPinDigitsSuffix, t.dim);
     }
-    top.text(bodyFont, rx, 206, "Tocca o A inserisce  \xc2\xb7  B annulla", t.dim);
+    top.text(bodyFont, rx, 206, i18n::kPinHint, t.dim);
 
     // ---- Bottom display (320x240): header dot strip + custom 3x4 keypad
     c.fill({0, 0, 320, 240}, t.bg);
@@ -213,7 +214,7 @@ void PinGate::draw(Canvas& top, Canvas& c) {
 
     c.fill({0, 0, 320, 32}, t.raised);
     c.fill({0, 30, 320, 2}, ac);
-    c.text(bodyFont, 14, 6, "Codice", t.text);
+    c.text(bodyFont, 14, 6, i18n::kPinHeader, t.text);
     for (int i = 0; i < kPinLen; i++) {
         int dx = 186 + i * 20;
         bool filled = i < (int)entered_.size();
@@ -249,7 +250,7 @@ void PinGate::draw(Canvas& top, Canvas& c) {
 
     c.fill({0, 210, 320, 30}, t.raised);
     static const char* const fKeys[3] = {"A", "Y", "B"};
-    static const char* const fNames[3] = {"Ok", "Canc", "Annulla"};
+    static const char* const fNames[3] = {i18n::kPinFootOk, i18n::kPinFootDel, i18n::kCancel};
     for (int i = 0; i < 3; i++) {
         int fx = i * 320 / 3;
         int kw2 = textWidth(bodyFont, fKeys[i]), wtot = kw2 + 6 + textWidth(bodyFont, fNames[i]);
@@ -425,19 +426,11 @@ void Home::draw(Canvas& top, Canvas& c) {
     top.text(titleFont, x, 22, isX ? "Manga Extra" : "MangaDS", t.text);
     top.fill({x, 52, 48, 3}, pageAccent);
 
-    const char* heading = isX ? (sel_ == 0 ? "Store Extra  ·  nHentai" : "Libreria Extra  ·  nHentai")
-                              : (sel_ == 0 ? "Store Wi-Fi" : "Libreria locale");
+    const char* heading = isX ? (sel_ == 0 ? i18n::kHomeHeadExtraStore : i18n::kHomeHeadExtraLib)
+                              : (sel_ == 0 ? i18n::kHomeHeadStore : i18n::kHomeHeadLib);
     const char* desc = isX
-                           ? (sel_ == 0
-                                  ? "Catalogo nHentai ibrido: usa il server PC se acceso, oppure "
-                                    "passa in automatico al 3DS diretto (HTTPS + DoH e cache copertine)."
-                                  : "Apri solo le gallerie salvate in /manga/nHentai sulla scheda SD, "
-                                    "separate dai manga normali. Funziona completamente offline.")
-                           : (sel_ == 0
-                                  ? "Sfoglia manga installati (Tutti), PC (Locali), MangaWorld e "
-                                    "MangaDex in italiano con copertine, generi e trame."
-                                  : "Apri subito i tuoi file .cbz salvati in /manga sulla scheda SD. "
-                                    "Funziona completamente offline.");
+                           ? (sel_ == 0 ? i18n::kHomeDescExtraStore : i18n::kHomeDescExtraLib)
+                           : (sel_ == 0 ? i18n::kHomeDescStore : i18n::kHomeDescLib);
     Color hColor = isX ? (sel_ == 0 ? kXAccent : kXLib) : (sel_ == 0 ? seasonal : t.misprint);
     top.text(bodyFont, x, 68, heading, hColor);
     int y = 92;
@@ -446,10 +439,10 @@ void Home::draw(Canvas& top, Canvas& c) {
         y += 18;
     }
     top.text(bodyFont, x, 192,
-             isX ? std::string("L / R  Cambia spazio")
-                 : (std::string("Stagione: ") + seasonName(season)),
+             isX ? std::string(i18n::kHomeSwitchSpace)
+                 : (std::string(i18n::kSeasonPrefix) + seasonName(season)),
              pageAccent);
-    top.text(bodyFont, x, 212, std::string("Console: ") + plat::console().name, t.dim);
+    top.text(bodyFont, x, 212, std::string(i18n::kConsolePrefix) + plat::console().name, t.dim);
 
     // ---- Bottom display (320x240)
     c.fill({0, 0, 320, 240}, t.bg);
@@ -483,7 +476,7 @@ void Home::draw(Canvas& top, Canvas& c) {
             c.text(bodyFont, cx + 10, cy + 80, sub2, t.dim);
         }
 
-        const char* cta = on ? "Premi A \xc2\xbb" : "Tocca";
+        const char* cta = on ? i18n::kHomePressA : i18n::kHomeTap;
         c.fill({cx + 10, cy + ch - 32, cw - 20, 22}, on ? stripe : t.tone);
         int tw = textWidth(bodyFont, cta);
         c.text(bodyFont, cx + (cw - tw) / 2, cy + ch - 29, cta,
@@ -491,11 +484,11 @@ void Home::draw(Canvas& top, Canvas& c) {
     };
 
     if (!isX) {
-        drawCard(0, 12, 28, 142, 154, "Store", "MW \xc2\xb7 MDex", seasonName(season), seasonal);
-        drawCard(1, 166, 28, 142, 154, "Libreria", "I tuoi manga", ".cbz su SD", t.misprint);
+        drawCard(0, 12, 28, 142, 154, i18n::kHomeCardStoreTitle, "MW \xc2\xb7 MDex", seasonName(season), seasonal);
+        drawCard(1, 166, 28, 142, 154, i18n::kHomeCardLibTitle, i18n::kHomeCardLibSub1, i18n::kHomeCardLibSub2, t.misprint);
     } else {
-        drawCard(0, 12, 28, 142, 154, "Store Extra", "nHentai ibrido", "PC \xc2\xb7 Diretto 3DS", kXAccent);
-        drawCard(1, 166, 28, 142, 154, "Libreria Extra", "Solo gallerie", "/manga/nHentai", kXLib);
+        drawCard(0, 12, 28, 142, 154, i18n::kHomeCardExtraStoreTitle, i18n::kHomeCardExtraStoreSub1, i18n::kHomeCardExtraStoreSub2, kXAccent);
+        drawCard(1, 166, 28, 142, 154, i18n::kHomeCardExtraLibTitle, i18n::kHomeCardExtraLibSub1, "/manga/nHentai", kXLib);
     }
 
     c.fill({0, 210, 320, 30}, t.raised);
@@ -507,8 +500,8 @@ void Home::draw(Canvas& top, Canvas& c) {
         if (i)
             for (int k = 0; k < 30; k++) c.fill({fx + 1 - k / 10, 210 + k, 2, 1}, t.bg);
     };
-    footBtn(0, "START", "Impostazioni");
-    footBtn(1, "SELECT", "Esci");
+    footBtn(0, "START", i18n::kSettings);
+    footBtn(1, "SELECT", i18n::kExit);
 }
 
 }  // namespace

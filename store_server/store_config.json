@@ -3,6 +3,7 @@
   "discovery_port": 8788,
   "local_dirs": [],
   "cache_dir": "cache",
+  "store_password": "",
   "enable_mangadex": true,
   "enable_mangaworld": true,
   "enable_nhentai": true,

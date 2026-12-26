@@ -1,4 +1,5 @@
 #include "nh_direct.h"
+#include "../i18n.h"
 #include "library.h"
 #include "net.h"
 #include <algorithm>
@@ -20,20 +21,20 @@ namespace nh {
 #ifndef __3DS__
 void cleanup() {}
 bool search(const std::string&, int, std::vector<Item>&, bool&, std::string& err) {
-    err = "Modalità diretta disponibile solo su 3DS";
+    err = i18n::kErrNhOnly3ds;
     return false;
 }
 bool detail(const std::string&, Detail&, std::string& err) {
-    err = "Modalità diretta disponibile solo su 3DS";
+    err = i18n::kErrNhOnly3ds;
     return false;
 }
 bool fetchCover(const std::string&, std::vector<uint8_t>&, std::string& err) {
-    err = "Modalità diretta disponibile solo su 3DS";
+    err = i18n::kErrNhOnly3ds;
     return false;
 }
 bool downloadCbz(const std::string&, const std::string&, std::string&, std::atomic<int>&,
                  std::atomic<int>&, std::atomic<bool>&, std::string& err) {
-    err = "Modalità diretta disponibile solo su 3DS";
+    err = i18n::kErrNhOnly3ds;
     return false;
 }
 #else
@@ -80,7 +81,7 @@ static bool ensureCurl(std::string& err) {
     }
     bool ok = g_curlInited;
     LightLock_Unlock(&g_lock);
-    if (!ok) err = "Errore inizializzazione CURL";
+    if (!ok) err = i18n::kErrCurlInit;
     return ok;
 }
 
@@ -352,13 +353,13 @@ static std::string resolveDoh(const std::string& host, std::string& err) {
         JVal root;
         JParser parser((const char*)body.data(), (const char*)body.data() + body.size());
         if (!parser.parse(root)) {
-            lastDetail = std::string(kResolvers[ri]) + " JSON non valido";
+            lastDetail = std::string(kResolvers[ri]) + i18n::kErrDohBadJsonSuffix;
             nhLog("DOH " + host + " " + lastDetail);
             continue;
         }
         const JVal* ans = root.get("Answer");
         if (!ans || ans->type != JVal::Arr) {
-            lastDetail = std::string(kResolvers[ri]) + " nessuna risposta A";
+            lastDetail = std::string(kResolvers[ri]) + i18n::kErrDohNoASuffix;
             nhLog("DOH " + host + " " + lastDetail);
             continue;
         }
@@ -374,7 +375,7 @@ static std::string resolveDoh(const std::string& host, std::string& err) {
             }
         }
     }
-    err = lastDetail.empty() ? ("Errore DoH " + host) : ("DoH: " + lastDetail);
+    err = lastDetail.empty() ? (std::string(i18n::kErrDohPrefix) + host) : ("DoH: " + lastDetail);
     return "";
 }
 
@@ -385,7 +386,7 @@ static bool curlGet(CURL* c, const std::string& url, bool jsonAccept,
     outCode = 0;
     std::string host = hostOf(url);
     if (host.empty()) {
-        err = "URL non valido";
+        err = i18n::kErrBadUrl;
         return false;
     }
     std::string ip = resolveDoh(host, err);
@@ -427,24 +428,24 @@ static bool curlGet(CURL* c, const std::string& url, bool jsonAccept,
     curl_slist_free_all(resolve);
 
     if (cancel && cancel->load()) {
-        err = "Annullato";
+        err = i18n::kCancelled;
         return false;
     }
     if (rc != CURLE_OK) {
         std::string detail = errbuf[0] ? std::string(errbuf) : std::string(curl_easy_strerror(rc));
         nhLog("GET FAIL " + url + " [" + resEntry + "] rc=" + std::to_string((int)rc) +
               " (" + detail + ") http=" + std::to_string((int)outCode));
-        err = "Rete (" + std::to_string((int)rc) + "): " + detail;
+        err = std::string(i18n::kErrNetShortPrefix) + std::to_string((int)rc) + "): " + detail;
         return false;
     }
     if (outCode == 404) {
         nhLog("GET 404 " + url);
-        err = "Non trovato (404)";
+        err = i18n::kErrHttp404;
         return false;
     }
     if (outCode == 429) {
         nhLog("GET 429 " + url);
-        err = "Troppe richieste (429)";
+        err = i18n::kErrHttp429;
         return false;
     }
     if (outCode != 200) {
@@ -595,9 +596,7 @@ static bool parseDetailJson(const std::vector<uint8_t>& body, Detail& out) {
     out.item.favorites = nf ? (int)nf->asInt() : 0;
     out.item.lang = langCode.empty() ? detectLang(out.item.title) : langCode;
     out.item.info = "#" + out.item.code + " \xc2\xb7 " + std::to_string(out.item.pages) + "p";
-    out.item.desc = "Codice: #" + out.item.code + " \xc2\xb7 Preferiti: " +
-                    std::to_string(out.item.favorites) +
-                    (langs.empty() ? "" : " \xc2\xb7 Lingue: " + joinCsv(langs, 4));
+    out.item.desc = i18n::nhDetailDesc(out.item.code, out.item.favorites, langs.empty() ? "" : joinCsv(langs, 4));
     return true;
 }
 
@@ -613,7 +612,7 @@ bool detail(const std::string& code, Detail& outDetail, std::string& err) {
     LightLock_Unlock(&g_lock);
 
     CURL* c = curl_easy_init();
-    if (!c) { err = "CURL init fallito"; return false; }
+    if (!c) { err = i18n::kErrCurlInitShort; return false; }
     std::vector<uint8_t> body;
     long httpCode = 0;
     bool ok = curlGet(c, std::string(kApiBase) + "/galleries/" + code, true, body, httpCode, err,
@@ -621,7 +620,7 @@ bool detail(const std::string& code, Detail& outDetail, std::string& err) {
     curl_easy_cleanup(c);
     if (!ok) return false;
     if (!parseDetailJson(body, outDetail)) {
-        err = "Risposta JSON non valida";
+        err = i18n::kErrBadJson;
         return false;
     }
     LightLock_Lock(&g_lock);
@@ -656,7 +655,7 @@ bool search(const std::string& query, int page, std::vector<Item>& outItems, boo
     }
 
     CURL* c = curl_easy_init();
-    if (!c) { err = "CURL init fallito"; return false; }
+    if (!c) { err = i18n::kErrCurlInitShort; return false; }
     std::vector<uint8_t> body;
     long httpCode = 0;
     bool ok = curlGet(c, url, true, body, httpCode, err, 2u << 20, 15000, nullptr);
@@ -666,12 +665,12 @@ bool search(const std::string& query, int page, std::vector<Item>& outItems, boo
     JVal root;
     JParser parser((const char*)body.data(), (const char*)body.data() + body.size());
     if (!parser.parse(root) || root.type != JVal::Obj) {
-        err = "Risposta JSON non valida";
+        err = i18n::kErrBadJson;
         return false;
     }
     const JVal* res = root.get("result");
     if (!res || res->type != JVal::Arr) {
-        err = "Nessun campo result";
+        err = i18n::kErrNoResultField;
         return false;
     }
     for (const auto& obj : res->arr) {
@@ -692,9 +691,7 @@ bool search(const std::string& query, int page, std::vector<Item>& outItems, boo
         it.favorites = nf ? (int)nf->asInt() : 0;
         it.lang = detectLang(it.title);
         it.info = "#" + it.code + " \xc2\xb7 " + std::to_string(it.pages) + "p";
-        it.desc = "Codice: #" + it.code + " \xc2\xb7 " + std::to_string(it.pages) +
-                  " pagine \xc2\xb7 Preferiti: " + std::to_string(it.favorites) +
-                  ". Apri per tag, artista e download diretto.";
+        it.desc = i18n::nhSearchDesc(it.code, it.pages, it.favorites);
         outItems.push_back(std::move(it));
     }
     const JVal* numPages = root.get("num_pages");
@@ -704,12 +701,12 @@ bool search(const std::string& query, int page, std::vector<Item>& outItems, boo
 }
 
 bool fetchCover(const std::string& url, std::vector<uint8_t>& outBytes, std::string& err) {
-    if (url.empty()) { err = "Nessuna copertina"; return false; }
+    if (url.empty()) { err = i18n::kErrNoCover; return false; }
     if (!ensureCurl(err)) return false;
     // Reuse a persistent easy handle so TCP + TLS 1.2 session stay warm across covers.
     if (!g_coverCurl) {
         g_coverCurl = curl_easy_init();
-        if (!g_coverCurl) { err = "CURL init fallito"; return false; }
+        if (!g_coverCurl) { err = i18n::kErrCurlInitShort; return false; }
     }
     long httpCode = 0;
     bool ok = curlGet(g_coverCurl, url, false, outBytes, httpCode, err, 384 * 1024, 12000, nullptr);
@@ -829,7 +826,7 @@ bool downloadCbz(const std::string& code, const std::string& tmpPath, std::strin
     Detail det;
     if (!detail(code, det, err)) return false;
     if (det.pageUrls.empty()) {
-        err = "Nessuna pagina trovata";
+        err = i18n::kErrNoPagesFound;
         return false;
     }
     outFilename = cleanName("#" + det.item.code + " - " + det.item.title) + ".cbz";
@@ -838,11 +835,11 @@ bool downloadCbz(const std::string& code, const std::string& tmpPath, std::strin
     }
 
     FILE* f = fopen(tmpPath.c_str(), "wb");
-    if (!f) { err = "Impossibile scrivere sulla SD"; return false; }
+    if (!f) { err = i18n::kErrSdWrite; return false; }
     setvbuf(f, nullptr, _IOFBF, 65536);
 
     CURL* c = curl_easy_init();
-    if (!c) { fclose(f); remove(tmpPath.c_str()); err = "CURL init fallito"; return false; }
+    if (!c) { fclose(f); remove(tmpPath.c_str()); err = i18n::kErrCurlInitShort; return false; }
 
     std::vector<ZipEntry> cd;
     bool ok = true;
@@ -865,7 +862,7 @@ bool downloadCbz(const std::string& code, const std::string& tmpPath, std::strin
 
     std::vector<uint8_t> page;
     for (int i = 0; i < total && ok; i++) {
-        if (cancel.load()) { ok = false; err = "Download annullato"; break; }
+        if (cancel.load()) { ok = false; err = i18n::kStoreDlCancelled; break; }
         long httpCode = 0;
         if (!curlGet(c, det.pageUrls[i], false, page, httpCode, err, 8u << 20, 25000, &cancel)) {
             ok = false;
@@ -875,7 +872,7 @@ bool downloadCbz(const std::string& code, const std::string& tmpPath, std::strin
         snprintf(nameBuf, sizeof nameBuf, "%04d%s", i + 1, sniffExt(page));
         if (!writeZipEntry(f, cd, nameBuf, page.data(), page.size())) {
             ok = false;
-            err = "Spazio SD insufficiente";
+            err = i18n::kErrNetSdFull;
             break;
         }
         donePages = i + 1;
@@ -895,7 +892,7 @@ bool downloadCbz(const std::string& code, const std::string& tmpPath, std::strin
     if (ok) ok = finishZip(f, cd);
 
     curl_easy_cleanup(c);
-    if (fclose(f) != 0 && ok) { ok = false; err = "Errore chiusura file SD"; }
+    if (fclose(f) != 0 && ok) { ok = false; err = i18n::kErrNetSdClose; }
     if (!ok) remove(tmpPath.c_str());
     return ok;
 }

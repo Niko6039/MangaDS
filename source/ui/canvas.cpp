@@ -19,11 +19,60 @@ static int nextCode(const std::string& s, size_t& i) {
     return cp;
 }
 
+enum Diacritic { kNone = 0, kCircumflex, kCedilla, kTrema, kAcute, kTilde };
+
+static bool decomposeGlyph(int cp, int& base, int& mark) {
+    mark = kNone;
+    switch (cp) {
+        case 0x00E2: base = 'a'; mark = kCircumflex; return true;
+        case 0x00EA: base = 'e'; mark = kCircumflex; return true;
+        case 0x00EE: base = 'i'; mark = kCircumflex; return true;
+        case 0x00F4: base = 'o'; mark = kCircumflex; return true;
+        case 0x00FB: base = 'u'; mark = kCircumflex; return true;
+        case 0x00C2: base = 'A'; mark = kCircumflex; return true;
+        case 0x00CA: base = 'E'; mark = kCircumflex; return true;
+        case 0x00CE: base = 'I'; mark = kCircumflex; return true;
+        case 0x00D4: base = 'O'; mark = kCircumflex; return true;
+        case 0x00DB: base = 'U'; mark = kCircumflex; return true;
+        case 0x00E7: base = 'c'; mark = kCedilla; return true;
+        case 0x00C7: base = 'C'; mark = kCedilla; return true;
+        case 0x00E4: base = 'a'; mark = kTrema; return true;
+        case 0x00EB: base = 'e'; mark = kTrema; return true;
+        case 0x00EF: base = 'i'; mark = kTrema; return true;
+        case 0x00F6: base = 'o'; mark = kTrema; return true;
+        case 0x00FC: base = 'u'; mark = kTrema; return true;
+        case 0x00FF: base = 'y'; mark = kTrema; return true;
+        case 0x00C4: base = 'A'; mark = kTrema; return true;
+        case 0x00CB: base = 'E'; mark = kTrema; return true;
+        case 0x00CF: base = 'I'; mark = kTrema; return true;
+        case 0x00D6: base = 'O'; mark = kTrema; return true;
+        case 0x00DC: base = 'U'; mark = kTrema; return true;
+        case 0x00E1: base = 'a'; mark = kAcute; return true;
+        case 0x00ED: base = 'i'; mark = kAcute; return true;
+        case 0x00F3: base = 'o'; mark = kAcute; return true;
+        case 0x00FA: base = 'u'; mark = kAcute; return true;
+        case 0x00C1: base = 'A'; mark = kAcute; return true;
+        case 0x00CD: base = 'I'; mark = kAcute; return true;
+        case 0x00D3: base = 'O'; mark = kAcute; return true;
+        case 0x00DA: base = 'U'; mark = kAcute; return true;
+        case 0x00F1: base = 'n'; mark = kTilde; return true;
+        case 0x00D1: base = 'N'; mark = kTilde; return true;
+        case 0x00A0:
+        case 0x202F: base = ' '; return true;
+        case 0x2018: base = '\''; return true;
+        case 0x201C:
+        case 0x201D: base = '"'; return true;
+        default: return false;
+    }
+}
+
 static const Glyph& glyphFor(const Font& f, int cp) {
     if (cp >= 0x20 && cp < 0x7f) return f.glyphs[cp - 0x20];
     if (cp >= 0x410 && cp < 0x450) return f.glyphs[95 + cp - 0x410];
     for (size_t i = 0; i < sizeof kExtraCodes / sizeof *kExtraCodes; i++)
         if (kExtraCodes[i] == cp) return f.glyphs[159 + i];
+    int base = 0, mark = kNone;
+    if (decomposeGlyph(cp, base, mark)) return f.glyphs[base - 0x20];
     return f.glyphs['?' - 0x20];
 }
 
@@ -141,18 +190,98 @@ void Canvas::image(int x, int y, int w, int h, const uint16_t* px) {
 }
 
 void Canvas::text(const Font& f, int x, int y, const std::string& s, Color c) {
+    auto drawMask = [&](int ox, int oy, int mw, int mh, const uint8_t* mask) {
+        Rect r = {ox, oy, mw, mh};
+        if (!cut(r)) return;
+        for (int cy = r.y; cy < r.y + r.h; cy++)
+            for (int cx = r.x; cx < r.x + r.w; cx++) {
+                int a = mask[(cy - oy) * mw + (cx - ox)];
+                if (a) mix(at(cx, cy), c, a * 17 + 1);
+            }
+    };
+    const bool large = f.line > 20;
+    const int stemTop = large ? 13 : 8;
     for (size_t i = 0; i < s.size();) {
-        const Glyph& g = glyphFor(f, nextCode(s, i));
+        int cp = nextCode(s, i);
+        int base = 0, mark = kNone;
+        bool hasBaked = (cp >= 0x20 && cp < 0x7f) || (cp >= 0x410 && cp < 0x450);
+        if (!hasBaked) {
+            for (size_t k = 0; k < sizeof kExtraCodes / sizeof *kExtraCodes; k++)
+                if (kExtraCodes[k] == cp) { hasBaked = true; break; }
+        }
+        bool composed = !hasBaked && decomposeGlyph(cp, base, mark);
+        const Glyph& g = glyphFor(f, cp);
         Rect r = {x + g.x, y + g.y, g.w, g.h};
         int gx = r.x, gy = r.y, stride = (g.w + 1) / 2;
+        bool dotlessI = composed && base == 'i' && mark != kNone && mark != kCedilla;
+        int minGy = dotlessI ? (y + stemTop) : gy;
         if (cut(r)) {
             const uint8_t* bits = f.bits + g.offset;
-            for (int cy = r.y; cy < r.y + r.h; cy++)
+            for (int cy = std::max(r.y, minGy); cy < r.y + r.h; cy++)
                 for (int cx = r.x; cx < r.x + r.w; cx++) {
                     int col = cx - gx, b = bits[(cy - gy) * stride + col / 2];
                     int a = col & 1 ? b & 15 : b >> 4;
                     if (a) mix(at(cx, cy), c, a * 17 + 1);
                 }
+        }
+        if (composed && mark != kNone) {
+            int topY = dotlessI ? stemTop : (int)g.y;
+            int centerX = x + g.x + g.w / 2;
+            if (!large) {
+                static const uint8_t kCircS[15] = {
+                    0, 0, 15, 0, 0,
+                    0, 14, 6, 14, 0,
+                    13, 4, 0, 4, 13};
+                static const uint8_t kCedS[12] = {
+                    0, 10, 0, 0,
+                    0, 4, 14, 0,
+                    10, 14, 10, 0};
+                static const uint8_t kTremaS[10] = {
+                    14, 10, 0, 10, 14,
+                    12, 8, 0, 8, 12};
+                static const uint8_t kAcuteS[6] = {
+                    0, 10, 15,
+                    14, 10, 0};
+                static const uint8_t kTildeS[10] = {
+                    8, 15, 10, 0, 10,
+                    10, 0, 10, 15, 8};
+                if (mark == kCircumflex) drawMask(centerX - 2, y + topY - 4, 5, 3, kCircS);
+                else if (mark == kCedilla) drawMask(centerX - 2, y + g.y + g.h - 1, 4, 3, kCedS);
+                else if (mark == kTrema) drawMask(centerX - 2, y + topY - 3, 5, 2, kTremaS);
+                else if (mark == kAcute) drawMask(centerX - 1, y + topY - 3, 3, 2, kAcuteS);
+                else if (mark == kTilde) drawMask(centerX - 2, y + topY - 3, 5, 2, kTildeS);
+            } else {
+                static const uint8_t kCircL[45] = {
+                    0, 0, 0, 8, 15, 8, 0, 0, 0,
+                    0, 0, 10, 15, 15, 15, 10, 0, 0,
+                    0, 10, 15, 10, 0, 10, 15, 10, 0,
+                    8, 15, 10, 0, 0, 0, 10, 15, 8,
+                    10, 6, 0, 0, 0, 0, 0, 6, 10};
+                static const uint8_t kCedL[30] = {
+                    0, 0, 12, 10, 0, 0,
+                    0, 0, 8, 15, 10, 0,
+                    0, 0, 0, 10, 15, 6,
+                    6, 12, 14, 15, 12, 0,
+                    0, 10, 14, 10, 0, 0};
+                static const uint8_t kTremaL[27] = {
+                    0, 12, 12, 0, 0, 0, 12, 12, 0,
+                    10, 15, 15, 10, 0, 10, 15, 15, 10,
+                    0, 12, 12, 0, 0, 0, 12, 12, 0};
+                static const uint8_t kAcuteL[24] = {
+                    0, 0, 0, 8, 15, 12,
+                    0, 0, 10, 15, 12, 0,
+                    0, 12, 15, 8, 0, 0,
+                    10, 12, 0, 0, 0, 0};
+                static const uint8_t kTildeL[27] = {
+                    0, 12, 15, 12, 4, 0, 0, 6, 12,
+                    10, 14, 8, 12, 15, 12, 8, 14, 10,
+                    12, 6, 0, 0, 4, 12, 15, 12, 0};
+                if (mark == kCircumflex) drawMask(centerX - 4, y + topY - 6, 9, 5, kCircL);
+                else if (mark == kCedilla) drawMask(centerX - 3, y + g.y + g.h - 1, 6, 5, kCedL);
+                else if (mark == kTrema) drawMask(centerX - 4, y + topY - 5, 9, 3, kTremaL);
+                else if (mark == kAcute) drawMask(centerX - 3, y + topY - 5, 6, 4, kAcuteL);
+                else if (mark == kTilde) drawMask(centerX - 4, y + topY - 5, 9, 3, kTildeL);
+            }
         }
         x += g.advance;
     }

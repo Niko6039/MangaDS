@@ -1,4 +1,5 @@
 #include "library.h"
+#include "../i18n.h"
 #include "natsort.h"
 #include "shrink.h"
 #include <algorithm>
@@ -51,11 +52,11 @@ bool moveTo(const std::string& from, const std::string& to, std::string& err) {
     if (from == to) return true;
     bool onlyCase = from.size() == to.size() && hasExtension(from, to.c_str());
     if (!onlyCase && exists(to)) {
-        err = "Nome già in uso";
+        err = i18n::kErrNameInUse;
         return false;
     }
     if (rename(from.c_str(), to.c_str()) != 0) {
-        err = "Impossibile spostare " + baseName(from);
+        err = std::string(i18n::kErrCannotMovePrefix) + baseName(from);
         return false;
     }
     return true;
@@ -115,16 +116,16 @@ bool createFolder(const std::string& parent, const std::string& name, std::strin
                   std::string& err) {
     std::string clean = cleanName(name);
     if (clean.empty()) {
-        err = "Nome non valido";
+        err = i18n::kErrInvalidName;
         return false;
     }
     out = parent + "/" + clean;
     if (exists(out)) {
-        err = "Nome già in uso";
+        err = i18n::kErrNameInUse;
         return false;
     }
     if (mkdir(out.c_str(), 0777) != 0) {
-        err = "Impossibile creare la cartella";
+        err = i18n::kErrCreateFolder;
         return false;
     }
     return true;
@@ -138,7 +139,7 @@ bool moveInto(const std::string& path, const std::string& dir, std::string& out,
 bool renameItem(const Item& item, const std::string& name, std::string& out, std::string& err) {
     std::string clean = cleanName(name);
     if (clean.empty()) {
-        err = "Nome non valido";
+        err = i18n::kErrInvalidName;
         return false;
     }
     out = parentOf(item.path) + "/" + clean + (item.folder ? "" : ".cbz");
@@ -148,7 +149,7 @@ bool renameItem(const Item& item, const std::string& name, std::string& out, std
 static bool removeTree(const std::string& path, std::string& err) {
     DIR* d = opendir(path.c_str());
     if (!d) {
-        err = "Impossibile aprire " + baseName(path);
+        err = std::string(i18n::kErrCannotOpenPrefix) + baseName(path);
         return false;
     }
     std::vector<std::string> names;
@@ -164,13 +165,13 @@ static bool removeTree(const std::string& path, std::string& err) {
             if (!removeTree(child, err)) return false;
         } else {
             if (remove(child.c_str()) != 0) {
-                err = "Impossibile eliminare " + name;
+                err = std::string(i18n::kErrCannotDeletePrefix) + name;
                 return false;
             }
         }
     }
     if (rmdir(path.c_str()) != 0) {
-        err = "Impossibile eliminare " + baseName(path);
+        err = std::string(i18n::kErrCannotDeletePrefix) + baseName(path);
         return false;
     }
     return true;
@@ -179,7 +180,7 @@ static bool removeTree(const std::string& path, std::string& err) {
 bool deleteItem(const Item& item, std::string& err) {
     if (item.folder) return removeTree(item.path, err);
     if (remove(item.path.c_str()) != 0) {
-        err = "Impossibile eliminare " + baseName(item.path);
+        err = std::string(i18n::kErrCannotDeletePrefix) + baseName(item.path);
         return false;
     }
     return true;

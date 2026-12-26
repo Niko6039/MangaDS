@@ -2,6 +2,7 @@
 #include "../core/library.h"
 #include "../core/spreads.h"
 #include "../core/view.h"
+#include "../i18n.h"
 #include "../pages.h"
 #include "app.h"
 #include <algorithm>
@@ -11,7 +12,7 @@
 
 namespace {
 enum View { kBig, kBook, kPanels, kScroll, kViews };
-const char* const kViewNames[kViews] = {"Pagina intera", "Libro", "Pannelli", "Scorrimento"};
+const char* const kViewNames[kViews] = {i18n::kViewBig, i18n::kViewBook, i18n::kViewPanels, i18n::kViewScroll};
 const float kZooms[kViews][3] = {{1, 1.25f, 2}, {1, 1.5f, 2.25f}, {1, 1.5f, 1.5f}, {1, 1, 1}};
 const int kZoomCount[kViews] = {3, 3, 2, 1};
 const Color kWhite = {240, 244, 240}, kGray = {143, 165, 172}, kBlack = {0, 0, 0}, kInk = {10, 18, 24};
@@ -130,8 +131,7 @@ Reader::Reader(App& app, const std::string& path, uint64_t key) : Screen(app), k
     seenFast_ = app.performance();
     go(now_, 0);
     if (app.settings.hinted < 2) {  // one tip each time a book is opened
-        app.toast(app.settings.hinted++ ? "Tieni il pennino su un fumetto per ingrandirlo"
-                                        : "Y  vista     X  zoom     START  menu", App::kQuiet);
+        app.toast(app.settings.hinted++ ? i18n::kReaderTip1 : i18n::kReaderTip0, App::kQuiet);
         app.settings.save();
     }
 }
@@ -218,7 +218,7 @@ Reader::Layout Reader::layout(const Shot& s) const {
                 l.main = p;
             }
             if (p && !p->err.empty() && l.err.empty())
-                l.err = "Impossibile mostrare pagina " + std::to_string(k.page + 1) + "\n" + p->err;
+                l.err = i18n::cannotShowPage(k.page + 1, p->err);
             if (p && p->err.empty()) l.places.push_back({&p->image, -kBottomW / 2, kCanvasH / 2 - above - h, kBottomW, h});
             above += h;
         }
@@ -236,7 +236,7 @@ Reader::Layout Reader::layout(const Shot& s) const {
         if (!p) return Layout();
         if (!l.main) l.main = p;
         if (!p->err.empty()) {
-            if (l.err.empty()) l.err = "Impossibile mostrare pagina " + std::to_string(k.page + 1) + "\n" + p->err;
+            if (l.err.empty()) l.err = i18n::cannotShowPage(k.page + 1, p->err);
             continue;
         }
         int w, h;
@@ -443,7 +443,7 @@ void Reader::setView(int view) {
     app.settings.view = view;
     app.settings.save();
     go(to, 0);
-    app.toast(view == kBook ? "Libro: ruota il 3DS in senso orario" : view == kScroll ? "Scorrimento: scorri verso il basso" : kViewNames[view],
+    app.toast(view == kBook ? i18n::kReaderToastBook : view == kScroll ? i18n::kReaderToastScroll : kViewNames[view],
               App::kQuiet);
 }
 
@@ -499,7 +499,7 @@ void Reader::shiftPairs() {
 }
 
 void Reader::goToPage() {
-    std::string text, hint = "Pagina da 1 a " + std::to_string(pages_->count());
+    std::string text, hint = i18n::pageRangePrompt(pages_->count());
     if (!plat::askText(hint.c_str(), "", text, true)) return;
     Shot to = now_;
     to.page = std::min(std::max(atoi(text.c_str()) - 1, 0), pages_->count() - 1);
@@ -510,13 +510,13 @@ void Reader::goToPage() {
 
 void Reader::menu() {
     std::vector<Sheet::Row> rows;
-    rows.push_back({"Vista", [this] { setView((now_.view + 1) % kViews); }, [this] { return std::string(kViewNames[now_.view]); }});
-    rows.push_back({"Vai a pagina", [this] { goToPage(); }, nullptr});
-    if (now_.view == kBook) rows.push_back({"Sfasa coppie di una pagina", [this] { shiftPairs(); }, nullptr});
-    rows.push_back({"Dettagli pagina", [this] { info_ = !info_; }, [this] { return std::string(info_ ? "On" : "Off"); }});
-    rows.push_back({"Impostazioni", [this] { app.push(makeSettings(app)); }, nullptr});
-    rows.push_back({"Torna alla libreria", [this] { leave(); }, nullptr});
-    app.push(new Sheet(app, "Pagina " + std::to_string(now_.page + 1) + " di " + std::to_string(pages_->count()), "", rows));
+    rows.push_back({i18n::kReaderMenuView, [this] { setView((now_.view + 1) % kViews); }, [this] { return std::string(kViewNames[now_.view]); }});
+    rows.push_back({i18n::kReaderMenuGoToPage, [this] { goToPage(); }, nullptr});
+    if (now_.view == kBook) rows.push_back({i18n::kReaderMenuShiftPairs, [this] { shiftPairs(); }, nullptr});
+    rows.push_back({i18n::kReaderMenuPageDetails, [this] { info_ = !info_; }, [this] { return std::string(info_ ? i18n::kOn : i18n::kOff); }});
+    rows.push_back({i18n::kSettings, [this] { app.push(makeSettings(app)); }, nullptr});
+    rows.push_back({i18n::kBackToLibrary, [this] { leave(); }, nullptr});
+    app.push(new Sheet(app, i18n::pageOf(now_.page + 1, pages_->count()), "", rows));
 }
 
 // Panel view: points the camera at the current stop, plus any manual movement.
@@ -856,7 +856,7 @@ int Reader::idle() {
                 to.view = kScroll;
                 to.zoom = to.stop = 0;
                 go(to, 0);
-                app.toast("Striscia lunga: aperta in Scorrimento", App::kQuiet);
+                app.toast(i18n::kReaderToastLongStrip, App::kQuiet);
                 dirty = kBoth;
             }
         }
@@ -915,10 +915,10 @@ int Reader::update(const Input& in) {
             app.settings.save();
             const bool perf = app.performance();
             const int r = app.settings.panelRes;
-            const char* msg = r == 0 ? (perf ? "Risoluzione: Standard (640 px)" : "Risoluzione: Standard (800 px)")
-                            : r == 1 ? (perf ? "Risoluzione: Alta (960 px)" : "Risoluzione: Alta (1200 px)")
-                                     : (perf ? "Risoluzione: Ultra (1200 px)" : "Risoluzione: Ultra (1600 px)");
-            app.toast(msg, App::kQuiet);
+            const char* resLbl = r == 0 ? (perf ? i18n::kPanelResStd640 : i18n::kPanelResStd800)
+                               : r == 1 ? (perf ? i18n::kPanelResHigh960 : i18n::kPanelResHigh1200)
+                                        : (perf ? i18n::kPanelResUltra1200 : i18n::kPanelResUltra1600);
+            app.toast(std::string(i18n::kReaderResPrefix) + resLbl, App::kQuiet);
             seenPanelRes_ = r;
             stopsPage_ = -1;
             go(now_, 0);
@@ -978,7 +978,7 @@ void Reader::drawProblem(Canvas& c, const std::string& err) {
     size_t cut = err.find('\n');
     c.text(titleFont, 16, 60, err.substr(0, cut), kWhite);
     c.text(bodyFont, 16, 96, fitText(bodyFont, err.substr(cut + 1), 288), kGray);
-    c.text(bodyFont, 16, 118, "Cambia pagina per saltarla", kGray);
+    c.text(bodyFont, 16, 118, i18n::kReaderSkipPageHint, kGray);
 }
 
 void Reader::drawPanels(Canvas& top, Canvas& c) {
@@ -1025,15 +1025,15 @@ void Reader::drawPanels(Canvas& top, Canvas& c) {
     c.fill({x, y, 2, y1 - y}, a);
     c.fill({x1 - 2, y, 2, y1 - y}, a);
     if (x0 < 60) return;
-    c.text(bodyFont, 8, 10, "Pagina", kGray);
+    c.text(bodyFont, 8, 10, i18n::kReaderLabelPage, kGray);
     c.text(titleFont, 8, 28, std::to_string(now_.page + 1), kWhite);
-    c.text(bodyFont, x0 + w + 10, 10, "Pannello", kGray);
+    c.text(bodyFont, x0 + w + 10, 10, i18n::kReaderLabelPanel, kGray);
     c.text(titleFont, x0 + w + 10, 28, std::to_string(now_.stop + 1) + "/" + std::to_string(std::max(1, n)), kWhite);
     const Rect r = centreButton(x0 + w);
     c.fill(r, app.theme().accent);
     c.fill({r.x + 2, r.y + 2, r.w - 4, r.h - 4}, kInk);
     for (int i = 0; i < 2; i++) {
-        const char* line = i ? "TAP" : "Centra";
+        const char* line = i ? i18n::kReaderTap : i18n::kReaderCenter;
         c.text(bodyFont, r.x + (r.w - textWidth(bodyFont, line)) / 2, r.y + 3 + i * 18, line, i ? kGray : kWhite);
     }
 }
@@ -1042,9 +1042,9 @@ void Reader::draw(Canvas& top, Canvas& c) {
     if (!pages_) {
         top.fill({0, 0, 400, 240}, kBlack);
         c.fill({0, 0, 320, 240}, kBlack);
-        c.text(titleFont, 16, 60, "Impossibile aprire il libro", kWhite);
+        c.text(titleFont, 16, 60, i18n::kReaderCannotOpen, kWhite);
         c.text(bodyFont, 16, 96, fitText(bodyFont, err_, 288), kGray);
-        c.text(bodyFont, 16, 118, "Premi un tasto per tornare indietro", kGray);
+        c.text(bodyFont, 16, 118, i18n::kReaderPressAnyBack, kGray);
         return;
     }
     const Shot& s = waiting_ ? old_ : now_;
@@ -1088,22 +1088,22 @@ void Reader::draw(Canvas& top, Canvas& c) {
     if (!app.toastText().empty()) {
         pill(c, app.toastText());
     } else if (lens_ && !lensReady_) {
-        pill(c, "Ingrandimento…");
+        pill(c, i18n::kReaderZooming);
     } else if (now_.view == kScroll && !waiting_ && number_) {
-        pill(c, "Pagina " + std::to_string(now_.page + 1) + " di " + std::to_string(pages_->count()));
+        pill(c, i18n::pageOf(now_.page + 1, pages_->count()));
     } else if (now_.view == kScroll && !waiting_ && slow_ && !layout(now_).exact) {
-        pill(c, "Caricamento…");
+        pill(c, i18n::kReaderLoading);
     } else if (waiting_ && slow_) {
         bool sorting = now_.view == kBook && spreads_.empty();
-        pill(c, sorting ? "Abbinamento pagine…" : "Carico pagina " + std::to_string(now_.page + 1));
+        pill(c, sorting ? std::string(i18n::kReaderPairing) : i18n::loadingPage(now_.page + 1));
     } else if (const PageImage* p = info_ && !waiting_ ? layout(now_).main : nullptr) {
         c.blend({0, 196, 320, 44}, kInk, 225);
         char t[96];
-        snprintf(t, sizeof t, "Pag. %d di %d    %s %dx%d    %d KB", now_.page + 1, pages_->count(),
+        snprintf(t, sizeof t, i18n::kReaderHudLine1Fmt, now_.page + 1, pages_->count(),
                  p->info.kind, p->info.srcW, p->info.srcH, p->kb);
         c.text(bodyFont, 10, 198, t, kWhite);
-        snprintf(t, sizeof t, "Lett. %d ms    Dec. %d ms    800px %s", p->readMs, p->decodeMs,
-                 app.wideTop() ? "on" : "off");
+        snprintf(t, sizeof t, i18n::kReaderHudLine2Fmt, p->readMs, p->decodeMs,
+                 app.wideTop() ? i18n::kOnLower : i18n::kOffLower);
         c.text(bodyFont, 10, 217, t, kGray);
     }
 }

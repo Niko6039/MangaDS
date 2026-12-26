@@ -1,5 +1,6 @@
 #include "pages.h"
 #include "core/view.h"
+#include "i18n.h"
 #include "platform.h"
 #include <algorithm>
 #include <tuple>
@@ -127,7 +128,7 @@ bool Pages::work() {
     p->kb = (int)(data.size() / 1024);
     t = plat::nowMs();
     if (ok) ok = decodeImage(data, k.target, p->image, p->info, p->err);
-    if (!ok && p->err.empty()) p->err = "Impossibile mostrare la pagina";
+    if (!ok && p->err.empty()) p->err = i18n::kErrPageShow;
     if (ok && k.panels == 'b') {
         p->bubbles.load(p->image);
     } else if (ok && k.panels) {

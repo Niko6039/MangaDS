@@ -9,6 +9,7 @@ per il Nintendo 3DS (niente TLS/JSON pesante sulla console).
 from __future__ import annotations
 
 import hashlib
+import hmac
 import html as html_lib
 import io
 import json
@@ -23,6 +24,8 @@ import xml.etree.ElementTree as ET
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -107,6 +110,56 @@ IMG_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
 COVER_NAMES = ("cover.jpg", "cover.jpeg", "cover.png", "cover.webp", "folder.jpg", "folder.png")
 _BAD_SD_CHARS = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 _NUM_RE = re.compile(r"(\d+(?:\.\d+)?)")
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+_UUID_SEARCH_RE = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", re.I)
+_MW_URL_RE = re.compile(
+    r"^(?:https?://)?(?:www\.)?(mangaworld\.me|mangaworldadult\.org)(/manga/\d+(?:/[^/?#]+)?)(?:/read/.*)?/?(?:\?.*)?$",
+    re.I,
+)
+_NH_URL_RE = re.compile(r"^(?:https?://)?(?:www\.)?nhentai\.net/g/(\d+)(?:/\d+)?/?(?:\?.*)?$", re.I)
+_NH_CODE_RE = re.compile(r"^(?:#|(?:nh|nhentai)\s*:\s*)?(\d{1,8})$", re.I)
+_MAX_3DS_SIDE = 16383
+_SAFE_STRIP_HARD_MAX_H = 12000
+_SAFE_STRIP_TARGET_MAX_H = 6400
+
+_MD_AGE_RATING_MAP = {
+    "safe": "Everyone",
+    "suggestive": "Teen",
+    "erotica": "Mature 17+",
+    "pornographic": "Adults Only 18+",
+}
+
+
+def normalize_pinned_url(raw: str) -> Optional[Tuple[str, str]]:
+    """Normalizza e valida un link manga o codice supportato dallo Store.
+
+    Restituisce (source_name, canonical_url) oppure None se non riconosciuto.
+    """
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if _UUID_RE.match(text):
+        return "MangaDex", f"https://mangadex.org/title/{text.lower()}"
+    low = text.lower()
+    if "mangadex.org" in low:
+        m = _UUID_SEARCH_RE.search(text)
+        if m:
+            return "MangaDex", f"https://mangadex.org/title/{m.group(1).lower()}"
+        return None
+    m_mw = _MW_URL_RE.match(text)
+    if m_mw:
+        host = m_mw.group(1).lower()
+        path = re.sub(r"/{2,}", "/", m_mw.group(2)).rstrip("/")
+        if host == "mangaworldadult.org":
+            return "MangaWorldAdult", f"https://www.mangaworldadult.org{path}"
+        return "MangaWorld", f"https://www.mangaworld.me{path}"
+    m_nh_url = _NH_URL_RE.match(text)
+    if m_nh_url:
+        return "nHentai", f"https://nhentai.net/g/{m_nh_url.group(1)}/"
+    m_nh_code = _NH_CODE_RE.match(text)
+    if m_nh_code:
+        return "nHentai", f"https://nhentai.net/g/{m_nh_code.group(1)}/"
+    return None
 
 
 def load_config() -> Dict[str, Any]:
@@ -115,6 +168,7 @@ def load_config() -> Dict[str, Any]:
         "discovery_port": 8788,
         "local_dirs": [],
         "cache_dir": "cache",
+        "store_password": "",
         "enable_mangadex": True,
         "enable_mangaworld": True,
         "enable_nhentai": True,
@@ -208,15 +262,131 @@ def resize_cover_jpeg(raw: bytes, w: int = COVER_W, h: int = COVER_H) -> Optiona
         return None
 
 
-def optimize_page_jpeg(raw: bytes, max_width: int = 1200, quality: int = 85) -> Tuple[str, bytes]:
+def _sniff_img_ext(raw: bytes) -> str:
+    if raw.startswith(b"\x89PNG"):
+        return ".png"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return ".webp"
+    return ".jpg"
+
+
+def _flatten_image_for_jpeg(im: "Image.Image") -> "Image.Image":
+    """Converte trasparenze/palette su fondo bianco (come MangaDS) e normalizza modi 16-bit."""
+    if im.mode == "P":
+        im = im.convert("RGBA" if "transparency" in im.info else "RGB")
+    elif im.mode == "RGB" and "transparency" in im.info:
+        im = im.convert("RGBA")
+    if im.mode in ("RGBA", "LA", "PA"):
+        rgba = im.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.getchannel("A"))
+        return bg
+    if im.mode.startswith("I") or im.mode == "F":
+        return im.convert("L")
+    if im.mode not in ("RGB", "L"):
+        return im.convert("RGB")
+    return im
+
+
+def _find_gutter_cut_y(gray: "Image.Image", target_y: int, min_y: int, max_y: int) -> int:
+    """Cerca una riga uniforme (gutter bianco/nero) vicino a target_y per non tagliare vignette o balloon."""
+    lo = max(min_y, target_y - 140)
+    hi = min(max_y, target_y + 140)
+    if lo >= hi:
+        return max(min_y, min(max_y, target_y))
+    band = gray.crop((0, lo, gray.width, hi + 1))
+    sw = min(160, band.width)
+    if sw < band.width:
+        band = band.resize((sw, band.height), Image.Resampling.BILINEAR)
+    px = band.tobytes()
+    best_y = target_y
+    best_score = float("inf")
+    for idx in range(band.height):
+        row = px[idx * sw : (idx + 1) * sw]
+        if not row:
+            continue
+        mean = sum(row) / sw
+        var = sum(abs(v - mean) for v in row) / sw
+        dist_pen = abs((lo + idx) - target_y) * 0.015
+        score = var + dist_pen
+        if score < best_score:
+            best_score = score
+            best_y = lo + idx
+    return best_y
+
+
+def prepare_page_images(
+    raw: bytes,
+    max_width: int = 1200,
+    quality: int = 85,
+    max_strip_height: int = _SAFE_STRIP_TARGET_MAX_H,
+) -> List[Tuple[str, bytes, int, int]]:
+    """Ottimizza una pagina per 3DS (JPEG baseline, alfa su bianco, taglio strisce webtoon ultra-lunghe).
+
+    Restituisce lista di (ext, bytes, width, height) — tipicamente 1 elemento, oppure piu' slice
+    verticali senza cuciture se la striscia supera i limiti sicuri del 3DS (kMaxSide = 16383).
+    """
     if not HAS_PIL:
-        ext = ".png" if raw.startswith(b"\x89PNG") else ".webp" if len(raw) >= 12 and raw[8:12] == b"WEBP" else ".jpg"
-        return ext, raw
+        return [(_sniff_img_ext(raw), raw, 0, 0)]
     try:
         with Image.open(io.BytesIO(raw)) as im:
             im = ImageOps.exif_transpose(im)
-            if im.mode not in ("RGB", "L"):
-                im = im.convert("RGB")
+            im = _flatten_image_for_jpeg(im)
+            w, h = im.size
+            limit = max_width * 2 if w > h else max_width
+            if w > limit and max_width > 0:
+                nh = max(1, int(round(h * limit / w)))
+                im = im.resize((limit, nh), Image.Resampling.LANCZOS)
+                w, h = im.size
+
+            # Decide se servono slice verticali:
+            # 1) Mai superare _SAFE_STRIP_HARD_MAX_H (<< kMaxSide=16383 di MangaDS)
+            # 2) Strisce webtoon molto lunghe vengono divise mantenendo h/w > 2.5 per auto-scroll MangaDS
+            min_tall_slice = max(3200, int(w * 2.7))
+            need_slice = h > _SAFE_STRIP_HARD_MAX_H or (
+                max_strip_height > 0 and h > max(max_strip_height, min_tall_slice * 2)
+            )
+            if not need_slice:
+                out = io.BytesIO()
+                im.save(out, format="JPEG", quality=quality, optimize=True, progressive=False)
+                return [(".jpg", out.getvalue(), w, h)]
+
+            target_slice = min(_SAFE_STRIP_HARD_MAX_H, max(min_tall_slice, min(max_strip_height, 5600)))
+            n_slices = max(2, (h + target_slice - 1) // target_slice)
+            gray = im.convert("L")
+            cuts = [0]
+            for s in range(1, n_slices):
+                ideal = int(round(h * s / n_slices))
+                min_y = cuts[-1] + max(400, min_tall_slice // 2)
+                max_y = h - max(400, (n_slices - s) * (min_tall_slice // 2))
+                if min_y >= max_y:
+                    cuts.append(ideal)
+                else:
+                    cuts.append(_find_gutter_cut_y(gray, ideal, min_y, max_y))
+            cuts.append(h)
+
+            slices: List[Tuple[str, bytes, int, int]] = []
+            for y0, y1 in zip(cuts[:-1], cuts[1:]):
+                if y1 <= y0:
+                    continue
+                tile = im.crop((0, y0, w, y1))
+                out = io.BytesIO()
+                tile.save(out, format="JPEG", quality=quality, optimize=True, progressive=False)
+                slices.append((".jpg", out.getvalue(), w, y1 - y0))
+            if slices:
+                return slices
+    except Exception:
+        pass
+    return [(_sniff_img_ext(raw), raw, 0, 0)]
+
+
+def optimize_page_jpeg(raw: bytes, max_width: int = 1200, quality: int = 85) -> Tuple[str, bytes]:
+    if not HAS_PIL:
+        return _sniff_img_ext(raw), raw
+    try:
+        with Image.open(io.BytesIO(raw)) as im:
+            im = ImageOps.exif_transpose(im)
+            im = _flatten_image_for_jpeg(im)
             w, h = im.size
             limit = max_width * 2 if w > h else max_width
             if w > limit and max_width > 0:
@@ -226,8 +396,7 @@ def optimize_page_jpeg(raw: bytes, max_width: int = 1200, quality: int = 85) -> 
             im.save(out, format="JPEG", quality=quality, optimize=True, progressive=False)
             return ".jpg", out.getvalue()
     except Exception:
-        ext = ".png" if raw.startswith(b"\x89PNG") else ".jpg"
-        return ext, raw
+        return _sniff_img_ext(raw), raw
 
 
 @dataclass
@@ -238,20 +407,22 @@ class VolumeEntry:
     filename: str
     size: int = 0
     pages: int = 0
-    source: str = "local"  # local | mangadex | mangaworld
+    source: str = "local"  # local | mangadex | mangaworld | nhentai
     local_path: Optional[Path] = None
     remote_ref: str = ""  # chapter_id o chapter_url (fallback singolo)
     referer: str = ""
     manga_id: str = ""
     chapter_refs: List[Tuple[str, str]] = field(default_factory=list)  # [(ref, label), ...]
     cover_url: str = ""
+    volume_num: str = ""
+    chapter_num: str = ""
 
 
 @dataclass
 class MangaEntry:
     id: str
     title: str
-    source: str  # Locale | MangaDex | MangaWorld
+    source: str  # Locale | MangaDex | MangaWorld | MangaWorldAdult | nHentai
     genres: str = ""
     desc: str = ""
     status: str = ""
@@ -264,6 +435,15 @@ class MangaEntry:
     remote_id: str = ""
     volumes: List[VolumeEntry] = field(default_factory=list)
     total_size: int = 0
+    writer: str = ""
+    artist: str = ""
+    publisher: str = ""
+    year: str = ""
+    original_lang: str = ""
+    format_tags: List[str] = field(default_factory=list)
+    tags: List[str] = field(default_factory=list)
+    age_rating: str = ""
+    reading_direction: str = ""
 
     def has_cover(self) -> bool:
         return bool(self.cover_url or (self.cover_path and self.cover_path.is_file()) or (self.cover_cbz and self.cover_cbz.is_file()))
@@ -279,6 +459,185 @@ class PrepareJob:
     size: int = 0
     folder: str = ""
     filename: str = ""
+
+
+def detect_reading_profile(
+    meta: Optional[MangaEntry],
+    page_dims: List[Tuple[int, int]],
+) -> Dict[str, Any]:
+    """Determina direzione di lettura e profilo Webtoon/Manga secondo ComicInfo.xml v2.0 + MangaDS.
+
+    - MangaDS attiva automaticamente la vista Scorrimento quando srcH > srcW * 2.5.
+    - ComicInfo v2.0 usa <Manga>YesAndRightToLeft</Manga> per manga giapponesi RTL,
+      <Manga>Yes</Manga> + <Format>Webtoon</Format> per webtoon/manhwa/manhua a scorrimento,
+      e <Manga>No</Manga> per fumetti occidentali LTR.
+    """
+    valid_dims = [(w, h) for (w, h) in page_dims if w > 0 and h > 0]
+    tall_pages = sum(1 for (w, h) in valid_dims if h * 2 > w * 5)  # h > w * 2.5
+    geometry_webtoon = bool(valid_dims) and (
+        tall_pages >= max(1, int(len(valid_dims) * 0.4 + 0.5))
+    )
+
+    tokens: List[str] = []
+    orig_lang = ""
+    explicit_dir = ""
+    if meta:
+        orig_lang = (meta.original_lang or "").strip().lower()
+        explicit_dir = (meta.reading_direction or "").strip()
+        tokens.extend(meta.format_tags or [])
+        tokens.extend(meta.tags or [])
+        if meta.genres:
+            tokens.extend(p.strip() for p in meta.genres.split(",") if p.strip())
+    joined = " | ".join(t.lower() for t in tokens)
+
+    meta_webtoon = any(k in joined for k in ("long strip", "webtoon", "web comic", "vertical scroll"))
+    is_manhwa = orig_lang == "ko" or "manhwa" in joined
+    is_manhua = orig_lang in ("zh", "zh-hk", "zh-ro") or "manhua" in joined
+    is_western = (
+        any(k in joined for k in ("western", "bande dessinee", "comics", "fumetto"))
+        or (orig_lang in ("en", "fr", "it", "es", "de", "pt") and "manga" not in joined and not meta_webtoon)
+    )
+    is_webtoon = geometry_webtoon or meta_webtoon
+
+    if explicit_dir in ("YesAndRightToLeft", "Yes", "No", "Unknown"):
+        manga_tag = explicit_dir
+    elif is_western and not is_webtoon:
+        manga_tag = "No"
+    elif is_webtoon or is_manhwa or is_manhua:
+        manga_tag = "Yes"
+    else:
+        manga_tag = "YesAndRightToLeft"
+
+    if is_webtoon:
+        fmt_tag = "Webtoon"
+    elif "oneshot" in joined or "one-shot" in joined:
+        fmt_tag = "Oneshot"
+    elif "doujinshi" in joined:
+        fmt_tag = "Doujinshi"
+    elif "4-koma" in joined:
+        fmt_tag = "4-Koma"
+    elif is_manhwa:
+        fmt_tag = "Manhwa"
+    elif is_manhua:
+        fmt_tag = "Manhua"
+    elif manga_tag == "YesAndRightToLeft":
+        fmt_tag = "Manga"
+    else:
+        fmt_tag = ""
+
+    is_color = is_webtoon or any(
+        k in joined for k in ("full color", "full-color", "fullcolour", "colored", "artistcg")
+    )
+    bw_tag = "No" if is_color else ""
+
+    return {
+        "is_webtoon": is_webtoon,
+        "manga": manga_tag,
+        "format": fmt_tag,
+        "black_and_white": bw_tag,
+        "tall_pages": tall_pages,
+        "total_measured": len(valid_dims),
+    }
+
+
+def build_comic_info_xml(
+    meta: Optional[MangaEntry],
+    vol: VolumeEntry,
+    page_records: List[Dict[str, Any]],
+    has_cover: bool = False,
+) -> bytes:
+    """Genera ComicInfo.xml v2.0 completo e compatibile sia con MangaDS che con Komga/Kavita/Mihon."""
+    def xe(s: str) -> str:
+        return html_lib.escape(str(s or ""), quote=False)
+
+    def xa(s: Any) -> str:
+        return html_lib.escape(str(s or ""), quote=True)
+
+    content_dims = [
+        (int(p.get("w") or 0), int(p.get("h") or 0))
+        for p in page_records
+        if not p.get("is_cover")
+    ]
+    profile = detect_reading_profile(meta, content_dims)
+
+    series = meta.title if meta else vol.folder
+    genres_list: List[str] = []
+    if meta and meta.genres:
+        genres_list = [g.strip() for g in meta.genres.split(",") if g.strip()]
+    tags_list: List[str] = []
+    seen_tags = set()
+    for t in ((meta.format_tags if meta else []) + (meta.tags if meta else [])):
+        ts = str(t or "").strip()
+        if ts and ts.lower() not in seen_tags:
+            seen_tags.add(ts.lower())
+            tags_list.append(ts)
+    if profile["is_webtoon"] and "webtoon" not in seen_tags:
+        tags_list.insert(0, "Webtoon")
+        seen_tags.add("webtoon")
+
+    lines = [
+        '<?xml version="1.0" encoding="utf-8"?>',
+        '<ComicInfo xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">',
+        f"  <Title>{xe(vol.label)}</Title>",
+        f"  <Series>{xe(series)}</Series>",
+    ]
+    if vol.chapter_num:
+        lines.append(f"  <Number>{xe(vol.chapter_num)}</Number>")
+    if vol.volume_num:
+        lines.append(f"  <Volume>{xe(vol.volume_num)}</Volume>")
+    if meta and meta.desc:
+        lines.append(f"  <Summary>{xe(meta.desc)}</Summary>")
+    notes_parts = [f"Prepared by MangaDS Store ({meta.source if meta else vol.source})"]
+    if profile["is_webtoon"]:
+        notes_parts.append("Layout: Webtoon/Scroll")
+    lines.append(f"  <Notes>{xe(' | '.join(notes_parts))}</Notes>")
+    if meta and meta.year and re.match(r"^\d{4}$", str(meta.year).strip()):
+        lines.append(f"  <Year>{xe(str(meta.year).strip())}</Year>")
+    if meta and meta.writer:
+        lines.append(f"  <Writer>{xe(meta.writer)}</Writer>")
+    if meta and meta.artist:
+        lines.append(f"  <Penciller>{xe(meta.artist)}</Penciller>")
+    if meta and meta.publisher:
+        lines.append(f"  <Publisher>{xe(meta.publisher)}</Publisher>")
+    if genres_list:
+        lines.append(f"  <Genre>{xe(', '.join(genres_list))}</Genre>")
+    if tags_list:
+        lines.append(f"  <Tags>{xe(', '.join(tags_list))}</Tags>")
+    if meta and meta.remote_url:
+        lines.append(f"  <Web>{xe(meta.remote_url)}</Web>")
+    lines.append(f"  <PageCount>{len(page_records)}</PageCount>")
+    lang_iso = (meta.lang if meta and meta.lang else "").strip().lower()
+    if lang_iso:
+        lines.append(f"  <LanguageISO>{xe(lang_iso)}</LanguageISO>")
+    if profile["format"]:
+        lines.append(f"  <Format>{xe(profile['format'])}</Format>")
+    if profile["black_and_white"]:
+        lines.append(f"  <BlackAndWhite>{xe(profile['black_and_white'])}</BlackAndWhite>")
+    lines.append(f"  <Manga>{xe(profile['manga'])}</Manga>")
+    if meta and meta.age_rating:
+        lines.append(f"  <AgeRating>{xe(meta.age_rating)}</AgeRating>")
+    if meta and meta.status:
+        lines.append(f"  <Status>{xe(meta.status)}</Status>")
+    if page_records:
+        lines.append("  <Pages>")
+        for idx, rec in enumerate(page_records):
+            attrs = [f'Image="{idx}"']
+            if rec.get("is_cover") or (idx == 0 and has_cover):
+                attrs.append('Type="FrontCover"')
+            pw = int(rec.get("w") or 0)
+            ph = int(rec.get("h") or 0)
+            psz = int(rec.get("size") or 0)
+            if psz > 0:
+                attrs.append(f'ImageSize="{xa(psz)}"')
+            if pw > 0 and ph > 0:
+                attrs.append(f'ImageWidth="{xa(pw)}"')
+                attrs.append(f'ImageHeight="{xa(ph)}"')
+                if not rec.get("is_cover") and pw > ph:
+                    attrs.append('DoublePage="true"')
+            lines.append(f"    <Page {' '.join(attrs)} />")
+        lines.append("  </Pages>")
+    lines.append("</ComicInfo>")
+    return ("\n".join(lines) + "\n").encode("utf-8")
 
 
 def parse_comic_info(cbz_path: Path) -> Dict[str, Any]:
@@ -297,10 +656,18 @@ def parse_comic_info(cbz_path: Path) -> Dict[str, Any]:
                 out["series"] = tag("Series")
                 out["title"] = tag("Title")
                 out["genres"] = tag("Genre")
+                out["tags"] = tag("Tags")
                 out["desc"] = tag("Summary")
                 out["lang"] = tag("LanguageISO").upper()
                 out["status"] = tag("Status")
                 out["writer"] = tag("Writer")
+                out["artist"] = tag("Penciller")
+                out["publisher"] = tag("Publisher")
+                out["year"] = tag("Year")
+                out["web"] = tag("Web")
+                out["manga"] = tag("Manga")
+                out["format"] = tag("Format")
+                out["age_rating"] = tag("AgeRating")
     except Exception:
         pass
     return out
@@ -404,13 +771,49 @@ class StoreBackend:
                 self.md_hosted_cache[key] = tot
         return max(0, tot)
 
+    def expected_password(self) -> str:
+        return str(self.cfg.get("store_password") or "")
+
+    def check_password(self, candidate: str) -> bool:
+        expected = self.expected_password()
+        if not expected:
+            return True
+        if not candidate:
+            return False
+        return hmac.compare_digest(expected.encode("utf-8"), str(candidate).encode("utf-8"))
+
+    def _reload_runtime_config(self) -> None:
+        if CONFIG_PATH.is_file():
+            try:
+                loaded = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    if "store_password" in loaded:
+                        self.cfg["store_password"] = str(loaded.get("store_password") or "")
+                    if isinstance(loaded.get("local_dirs"), list):
+                        self.cfg["local_dirs"] = loaded["local_dirs"]
+            except Exception:
+                pass
+        self.pinned_urls = self._load_pinned()
+
     def _load_pinned(self) -> List[str]:
         if not PINNED_PATH.is_file():
             return []
         try:
             data = json.loads(PINNED_PATH.read_text(encoding="utf-8"))
             if isinstance(data, list):
-                return [str(x).strip() for x in data if str(x).strip()]
+                out: List[str] = []
+                seen = set()
+                for x in data:
+                    s = str(x).strip()
+                    if not s:
+                        continue
+                    norm = normalize_pinned_url(s)
+                    canon = norm[1] if norm else s
+                    key = canon.lower()
+                    if key not in seen:
+                        seen.add(key)
+                        out.append(canon)
+                return out
         except Exception:
             pass
         return []
@@ -419,14 +822,17 @@ class StoreBackend:
         PINNED_PATH.write_text(json.dumps(self.pinned_urls, indent=2, ensure_ascii=False), encoding="utf-8")
 
     def add_pinned_url(self, url: str) -> Tuple[bool, str]:
-        u = url.strip()
-        if not u:
+        raw = (url or "").strip()
+        if not raw:
             return False, "URL vuoto"
+        norm = normalize_pinned_url(raw)
+        u = norm[1] if norm else raw
         entry = self._fetch_url_entry(u)
         if not entry:
             return False, "URL non supportato o errore di rete"
         with self.lock:
-            if u not in self.pinned_urls:
+            existing_low = {x.lower() for x in self.pinned_urls}
+            if u.lower() not in existing_low:
                 self.pinned_urls.append(u)
                 self._save_pinned()
             self.items[entry.id] = entry
@@ -437,21 +843,35 @@ class StoreBackend:
         return True, entry.title
 
     def _fetch_url_entry(self, url: str) -> Optional[MangaEntry]:
-        low = url.lower()
-        if "mangadex.org" in low:
-            m = re.search(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", low)
+        norm = normalize_pinned_url(url)
+        if not norm:
+            return None
+        source_kind, canon = norm
+        if source_kind == "MangaDex":
+            m = _UUID_SEARCH_RE.search(canon)
             if m:
-                return self._md_fetch_manga(m.group(1))
-        if "mangaworld" in low and self.mw_scraper:
+                return self._md_fetch_manga(m.group(1).lower())
+            return None
+        if source_kind in ("MangaWorld", "MangaWorldAdult") and self.mw_scraper:
             try:
-                info = self.mw_scraper.fetch_manga(url)
+                info = self.mw_scraper.fetch_manga(canon)
                 eid = short_id("mw", info.url)
                 vols = self._pack_mw_volumes(info, eid)
+                is_adult = getattr(info, "is_adult", False) or source_kind == "MangaWorldAdult"
+                raw_genres = list(info.genres or [])
+                fmt_tags = [
+                    g for g in raw_genres
+                    if any(k in g.lower() for k in ("manhwa", "manhua", "webtoon", "oneshot", "doujinshi", "manga", "4-koma"))
+                ]
+                orig_lang = (
+                    "ko" if any("manhwa" in g.lower() for g in raw_genres)
+                    else ("zh" if any("manhua" in g.lower() for g in raw_genres) else "ja")
+                )
                 return MangaEntry(
                     id=eid,
                     title=info.title,
-                    source="MangaWorld",
-                    genres=", ".join(info.genres[:6]),
+                    source="MangaWorldAdult" if is_adult else "MangaWorld",
+                    genres=", ".join(raw_genres[:6]),
                     desc=info.description or "",
                     status=info.status or "",
                     lang=(info.language_iso or "it").upper(),
@@ -459,12 +879,33 @@ class StoreBackend:
                     cover_url=info.cover_url or "",
                     remote_url=info.url,
                     volumes=vols,
+                    original_lang=orig_lang,
+                    format_tags=fmt_tags,
+                    age_rating="Adults Only 18+" if is_adult else "",
                 )
             except Exception as exc:
                 print(f"[MW URL] errore: {exc}")
+            return None
+        if source_kind == "nHentai":
+            m_nh = _NH_URL_RE.match(canon)
+            if not m_nh:
+                return None
+            code = m_nh.group(1)
+            e = MangaEntry(
+                id=short_id("nh", code),
+                title=f"nHentai #{code}",
+                source="nHentai",
+                remote_id=code,
+                remote_url=f"https://nhentai.net/g/{code}/",
+                age_rating="Adults Only 18+",
+            )
+            vols = self._nh_load_gallery(e)
+            return e if vols else None
         return None
 
-    def rescan_local(self) -> int:
+    def rescan_local(self, reload_config: bool = False) -> int:
+        if reload_config:
+            self._reload_runtime_config()
         new_items: Dict[str, MangaEntry] = {}
         new_vols: Dict[str, VolumeEntry] = {}
         ordered_ids: List[str] = []
@@ -613,10 +1054,16 @@ class StoreBackend:
             cover_cbz=cbzs[0],
             volumes=vols,
             total_size=total_size,
+            writer=str(first_info.get("writer") or ""),
+            artist=str(first_info.get("artist") or ""),
+            publisher=str(first_info.get("publisher") or ""),
+            year=str(first_info.get("year") or ""),
+            age_rating=str(first_info.get("age_rating") or ""),
+            reading_direction=str(first_info.get("manga") or ""),
         )
 
     # ---- MangaDex ----
-    def _md_get(self, url: str, params: Optional[dict] = None) -> dict:
+    def _md_get(self, url: str, params: Any = None) -> dict:
         if not self.session:
             raise RuntimeError("requests non installato")
         with self.md_lock:
@@ -646,22 +1093,50 @@ class StoreBackend:
         title = self._pick_lang(attr.get("title"), ("it", "en", "ja-ro", "ja")) or mid
         desc = self._pick_lang(attr.get("description"), ("it", "en")) or "Nessuna descrizione."
         genres_list: List[str] = []
+        format_tags: List[str] = []
+        extra_tags: List[str] = []
         for tag in attr.get("tags") or []:
             tattr = tag.get("attributes") or {}
-            if tattr.get("group") in ("genre", "theme"):
-                name = self._pick_lang(tattr.get("name"), ("it", "en"))
-                if name:
-                    genres_list.append(name)
+            group = str(tattr.get("group") or "").lower()
+            name_en = self._pick_lang(tattr.get("name"), ("en", "it"))
+            name_loc = self._pick_lang(tattr.get("name"), ("it", "en"))
+            if group in ("genre", "theme"):
+                if name_loc:
+                    genres_list.append(name_loc)
+            elif group == "format":
+                if name_en:
+                    format_tags.append(name_en)
+            elif group == "content":
+                if name_en:
+                    extra_tags.append(name_en)
+        demo = str(attr.get("publicationDemographic") or "").strip()
+        if demo:
+            extra_tags.append(demo.capitalize())
         status_map = {"ongoing": "In corso", "completed": "Completato", "hiatus": "In pausa", "cancelled": "Cancellato"}
         status = status_map.get(str(attr.get("status") or ""), str(attr.get("status") or ""))
         cover_file = ""
+        authors: List[str] = []
+        artists: List[str] = []
         for rel in obj.get("relationships") or []:
-            if rel.get("type") == "cover_art":
-                cover_file = str((rel.get("attributes") or {}).get("fileName") or "")
-                break
+            rtype = rel.get("type")
+            rattr = rel.get("attributes") or {}
+            if rtype == "cover_art" and not cover_file:
+                cover_file = str(rattr.get("fileName") or "")
+            elif rtype == "author":
+                nm = str(rattr.get("name") or "").strip()
+                if nm and nm not in authors:
+                    authors.append(nm)
+            elif rtype == "artist":
+                nm = str(rattr.get("name") or "").strip()
+                if nm and nm not in artists:
+                    artists.append(nm)
         cover_url = f"https://uploads.mangadex.org/covers/{mid}/{cover_file}.256.jpg" if cover_file else ""
         langs = attr.get("availableTranslatedLanguages") or []
         lang = "IT" if "it" in langs else ("EN" if "en" in langs else (langs[0].upper() if langs else ""))
+        orig_lang = str(attr.get("originalLanguage") or "").strip().lower()
+        year = str(attr.get("year") or "").strip()
+        cr = str(attr.get("contentRating") or "").strip().lower()
+        age_rating = _MD_AGE_RATING_MAP.get(cr, "")
         return MangaEntry(
             id=short_id("md", mid),
             title=title,
@@ -674,11 +1149,21 @@ class StoreBackend:
             cover_url=cover_url,
             remote_id=mid,
             remote_url=f"https://mangadex.org/title/{mid}",
+            writer=", ".join(authors[:4]),
+            artist=", ".join(artists[:4]),
+            year=year,
+            original_lang=orig_lang,
+            format_tags=format_tags,
+            tags=extra_tags,
+            age_rating=age_rating,
         )
 
     def _md_fetch_manga(self, mid: str) -> Optional[MangaEntry]:
         try:
-            data = self._md_get(f"https://api.mangadex.org/manga/{mid}", {"includes[]": "cover_art"})
+            data = self._md_get(
+                f"https://api.mangadex.org/manga/{mid}",
+                [("includes[]", "cover_art"), ("includes[]", "author"), ("includes[]", "artist")],
+            )
             return self._md_entry_from_obj(data["data"])
         except Exception as exc:
             print(f"[MD fetch] errore: {exc}")
@@ -705,6 +1190,8 @@ class StoreBackend:
                 ("limit", str(raw_batch_size)),
                 ("offset", str(raw_offset)),
                 ("includes[]", "cover_art"),
+                ("includes[]", "author"),
+                ("includes[]", "artist"),
                 ("contentRating[]", "safe"),
                 ("contentRating[]", "suggestive"),
                 ("hasAvailableChapters", "true"),
@@ -806,8 +1293,13 @@ class StoreBackend:
 
     def _md_load_chapters(self, entry: MangaEntry) -> List[VolumeEntry]:
         langs = [str(x).lower() for x in (self.cfg.get("mangadex_langs") or ["it"])]
+        if "en" not in langs:
+            langs.append("en")
         chosen: List[dict] = []
         used_lang = ""
+        ratings = ["safe", "suggestive", "erotica"]
+        if entry.age_rating == "Adults Only 18+":
+            ratings.append("pornographic")
         for lg in langs:
             offset = 0
             found: List[dict] = []
@@ -818,9 +1310,7 @@ class StoreBackend:
                     ("translatedLanguage[]", lg),
                     ("order[volume]", "asc"),
                     ("order[chapter]", "asc"),
-                    ("contentRating[]", "safe"),
-                    ("contentRating[]", "suggestive"),
-                ]
+                ] + [("contentRating[]", r) for r in ratings]
                 try:
                     with self.md_lock:
                         wait = 0.25 - (time.monotonic() - self.md_last_req)
@@ -920,6 +1410,7 @@ class StoreBackend:
                             manga_id=entry.id,
                             chapter_refs=refs,
                             cover_url=entry.cover_url,
+                            chapter_num=f"{c0}-{c1}" if c0 != c1 else c0,
                         )
                     )
                 continue
@@ -938,6 +1429,9 @@ class StoreBackend:
             vcover = vol_covers.get(vnum, "") or entry.cover_url
             if not vcover and vnum:
                 vcover = vol_covers.get(vnum.lstrip("0") or "0", "")
+            first_ch = str((chs[0].get("attributes") or {}).get("chapter") or "").strip() if chs else ""
+            last_ch = str((chs[-1].get("attributes") or {}).get("chapter") or "").strip() if chs else ""
+            ch_span = f"{first_ch}-{last_ch}" if (first_ch and last_ch and first_ch != last_ch) else first_ch
             vols.append(
                 VolumeEntry(
                     id=vid,
@@ -950,6 +1444,8 @@ class StoreBackend:
                     manga_id=entry.id,
                     chapter_refs=refs,
                     cover_url=vcover,
+                    volume_num=vnum,
+                    chapter_num=ch_span,
                 )
             )
         entry.volumes = vols
@@ -1060,6 +1556,7 @@ class StoreBackend:
                     fname = clean_sd_name(f"{info.title} - {base_label}") + ".cbz"
                     refs = [(c.url, c.name) for c in b]
                     vid = short_id("mwvol", f"{info.url}|{base_label}|{len(b)}|{refs[0][0]}")
+                    mv = _NUM_RE.search(vol.name or "") if not vol.is_loose else None
                     vols.append(
                         VolumeEntry(
                             id=vid,
@@ -1072,6 +1569,8 @@ class StoreBackend:
                             manga_id=entry_id,
                             chapter_refs=refs,
                             cover_url=vcover,
+                            volume_num=mv.group(1) if mv else "",
+                            chapter_num=f"{c0}-{c1}" if c0 != c1 else c0,
                         )
                     )
                 continue
@@ -1086,6 +1585,11 @@ class StoreBackend:
             fname = clean_sd_name(f"{info.title} - {base_label}") + ".cbz"
             refs = [(c.url, c.name) for c in chs]
             vid = short_id("mwvol", f"{info.url}|{base_label}|{len(chs)}|{refs[0][0]}")
+            mv = _NUM_RE.search(vol.name or "") if not vol.is_loose else None
+            mc0 = _NUM_RE.search(chs[0].name) if chs else None
+            mc1 = _NUM_RE.search(chs[-1].name) if chs else None
+            c0 = mc0.group(1) if mc0 else ""
+            c1 = mc1.group(1) if mc1 else ""
             vols.append(
                 VolumeEntry(
                     id=vid,
@@ -1098,6 +1602,8 @@ class StoreBackend:
                     manga_id=entry_id,
                     chapter_refs=refs,
                     cover_url=vcover,
+                    volume_num=mv.group(1) if mv else "",
+                    chapter_num=f"{c0}-{c1}" if (c0 and c1 and c0 != c1) else c0,
                 )
             )
         return vols
@@ -1111,10 +1617,32 @@ class StoreBackend:
             print(f"[MW item] errore: {exc}")
             return []
         entry.title = info.title or entry.title
-        entry.genres = ", ".join(info.genres[:6]) or entry.genres
+        merged_genres: List[str] = []
+        seen_g = set()
+        for g in (
+            [x.strip() for x in (entry.genres or "").split(",") if x.strip()]
+            + [str(x).strip() for x in (info.genres or []) if str(x).strip()]
+        ):
+            if g.lower() not in seen_g:
+                seen_g.add(g.lower())
+                merged_genres.append(g)
+        if merged_genres:
+            entry.genres = ", ".join(merged_genres[:8])
         entry.desc = info.description or entry.desc
         entry.status = info.status or entry.status
         entry.cover_url = info.cover_url or entry.cover_url
+        if getattr(info, "is_adult", False) or "mangaworldadult.org" in (entry.remote_url or "").lower():
+            entry.source = "MangaWorldAdult"
+            entry.age_rating = "Adults Only 18+"
+        fmt_tags = [
+            g for g in merged_genres
+            if any(k in g.lower() for k in ("manhwa", "manhua", "webtoon", "oneshot", "doujinshi", "manga", "4-koma"))
+        ]
+        if fmt_tags:
+            entry.format_tags = fmt_tags
+        if not entry.original_lang:
+            low_g = " ".join(g.lower() for g in merged_genres)
+            entry.original_lang = "ko" if "manhwa" in low_g else ("zh" if "manhua" in low_g else "ja")
         vols = self._pack_mw_volumes(info, entry.id)
         entry.volumes = vols
         entry.info = f"{len(vols)} {'volume' if len(vols) == 1 else 'volumi'}" if vols else "Nessun volume"
@@ -1212,7 +1740,10 @@ class StoreBackend:
             entry.cover_url = f"{_NHENTAI_THUMB_CDN}/{cover_path}"
 
         artists: List[str] = []
+        groups: List[str] = []
         parodies: List[str] = []
+        characters: List[str] = []
+        categories: List[str] = []
         tags: List[str] = []
         langs: List[str] = []
         lang_code = ""
@@ -1225,8 +1756,14 @@ class StoreBackend:
                 continue
             if tt == "artist":
                 artists.append(tn)
+            elif tt == "group":
+                groups.append(tn)
             elif tt == "parody":
                 parodies.append(tn)
+            elif tt == "character":
+                characters.append(tn)
+            elif tt == "category":
+                categories.append(tn)
             elif tt == "tag":
                 tags.append(tn)
             elif tt == "language":
@@ -1254,6 +1791,27 @@ class StoreBackend:
             f" \u00b7 Lingue: {', '.join(langs)}" if langs else ""
         )
         entry.info = f"#{entry.remote_id} \u00b7 {pages_count}p"
+        entry.writer = ", ".join(artists[:4])
+        entry.artist = ", ".join(artists[:4])
+        entry.publisher = ", ".join(groups[:3])
+        entry.age_rating = "Adults Only 18+"
+        upload_ts = data.get("upload_date")
+        if isinstance(upload_ts, (int, float)) and upload_ts > 0:
+            entry.year = str(datetime.fromtimestamp(upload_ts, tz=timezone.utc).year)
+        cat_low = [c.lower() for c in categories]
+        tag_low = [t.lower() for t in tags]
+        entry.format_tags = list(categories)
+        if "webtoon" in tag_low and "Webtoon" not in entry.format_tags:
+            entry.format_tags.append("Webtoon")
+        if "full color" in tag_low and "Full Color" not in entry.format_tags:
+            entry.format_tags.append("Full Color")
+        entry.tags = list(dict.fromkeys(parodies[:4] + characters[:4] + tags[:16]))
+        if "western" in cat_low:
+            entry.original_lang = "en"
+        elif "webtoon" in tag_low:
+            entry.original_lang = "ko"
+        else:
+            entry.original_lang = "ja"
 
         fname = clean_sd_name(f"#{entry.remote_id} - {title}") + ".cbz"
         vid = short_id("nhvol", entry.remote_id)
@@ -1400,7 +1958,7 @@ class StoreBackend:
         if not e.volumes:
             if e.source == "MangaDex" and e.remote_id:
                 self._md_load_chapters(e)
-            elif e.source == "MangaWorld" and e.remote_url:
+            elif e.source in ("MangaWorld", "MangaWorldAdult") and e.remote_url:
                 self._mw_load_chapters(e)
             elif e.source == "nHentai" and e.remote_id:
                 self._nh_load_gallery(e)
@@ -1450,7 +2008,7 @@ class StoreBackend:
                 filename=v.filename,
                 msg="Pronto",
             )
-        cached = self.cbz_cache_dir / f"{vid}_vol4.cbz"
+        cached = self.cbz_cache_dir / f"{vid}_vol5.cbz"
         if cached.is_file() and cached.stat().st_size > 0:
             return PrepareJob(
                 state="ready",
@@ -1516,6 +2074,7 @@ class StoreBackend:
             # 2) Scarica la copertina reale (prima quella specifica del volume, poi quella della serie)
             cover_bytes: Optional[bytes] = None
             cover_ext = ".jpg"
+            cover_w, cover_h = 0, 0
             cover_candidates: List[str] = []
             if v.cover_url:
                 cover_candidates.append(v.cover_url)
@@ -1532,8 +2091,10 @@ class StoreBackend:
                     try:
                         cr = self.session.get(cu, headers=cov_headers, timeout=15)
                         if cr.ok and cr.content:
-                            cover_ext, cover_bytes = optimize_page_jpeg(cr.content, max_width=max_w, quality=qual)
-                            break
+                            cov_items = prepare_page_images(cr.content, max_width=max_w, quality=qual, max_strip_height=0)
+                            if cov_items:
+                                cover_ext, cover_bytes, cover_w, cover_h = cov_items[0]
+                                break
                     except Exception:
                         continue
 
@@ -1541,59 +2102,57 @@ class StoreBackend:
             job.done = 0
             done_lock = threading.Lock()
             page_num = 1
+            page_records: List[Dict[str, Any]] = []
 
             # 3) Scrive capitolo per capitolo nel CBZ (RAM contenuta anche per volumi grandi)
             with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_STORED) as zf:
                 if cover_bytes:
                     zf.writestr(f"0000_cover{cover_ext}", cover_bytes)
+                    page_records.append(
+                        {"is_cover": True, "w": cover_w, "h": cover_h, "size": len(cover_bytes)}
+                    )
                 for ci, (cref, urls) in enumerate(ch_pages):
                     headers = (
                         {"Referer": cref}
                         if v.source == "mangaworld"
                         else ({"Referer": "https://nhentai.net/"} if v.source == "nhentai" else {})
                     )
-                    ch_results: Dict[int, Tuple[str, bytes]] = {}
+                    ch_results: Dict[int, List[Tuple[str, bytes, int, int]]] = {}
 
-                    def dl_one(idx: int, url: str, ref: str = cref, hdr: Dict[str, str] = headers) -> Tuple[int, str, bytes]:
+                    def dl_one(
+                        idx: int,
+                        url: str,
+                        ref: str = cref,
+                        hdr: Dict[str, str] = headers,
+                    ) -> Tuple[int, List[Tuple[str, bytes, int, int]]]:
                         if v.source == "mangaworld" and self.mw_scraper:
                             raw = self.mw_scraper.download_bytes(url, referer=ref)
                         else:
                             r = self.session.get(url, headers=hdr, timeout=25)
                             r.raise_for_status()
                             raw = r.content
-                        ext, opt = optimize_page_jpeg(raw, max_width=max_w, quality=qual)
-                        return idx, ext, opt
+                        prepared = prepare_page_images(raw, max_width=max_w, quality=qual)
+                        return idx, prepared
 
                     with ThreadPoolExecutor(max_workers=workers) as ex:
                         futs = [ex.submit(dl_one, i, u) for i, u in enumerate(urls)]
                         for fut in as_completed(futs):
-                            idx, ext, opt = fut.result()
-                            ch_results[idx] = (ext, opt)
+                            idx, prepared = fut.result()
+                            ch_results[idx] = prepared
                             with done_lock:
                                 job.done += 1
                                 job.msg = f"PC: {job.done}/{job.total} pag. (cap.{ci + 1}/{len(ch_pages)})"
 
                     for i in range(len(urls)):
-                        ext, opt = ch_results[i]
-                        zf.writestr(f"{page_num:04d}{ext}", opt)
-                        page_num += 1
+                        for ext, opt, pw, ph in ch_results[i]:
+                            zf.writestr(f"{page_num:04d}{ext}", opt)
+                            page_records.append(
+                                {"is_cover": False, "w": pw, "h": ph, "size": len(opt)}
+                            )
+                            page_num += 1
 
-                if meta:
-                    def xe(s: str) -> str:
-                        return html_lib.escape(s or "", quote=False)
-                    ci_xml = (
-                        '<?xml version="1.0" encoding="utf-8"?>\n'
-                        "<ComicInfo>\n"
-                        f"  <Series>{xe(meta.title)}</Series>\n"
-                        f"  <Title>{xe(v.label)}</Title>\n"
-                        f"  <Genre>{xe(meta.genres)}</Genre>\n"
-                        f"  <Summary>{xe(meta.desc)}</Summary>\n"
-                        f"  <LanguageISO>{xe(meta.lang.lower())}</LanguageISO>\n"
-                        f"  <Status>{xe(meta.status)}</Status>\n"
-                        f"  <PageCount>{total_pages + (1 if cover_bytes else 0)}</PageCount>\n"
-                        "</ComicInfo>\n"
-                    )
-                    zf.writestr("ComicInfo.xml", ci_xml.encode("utf-8"))
+                ci_xml = build_comic_info_xml(meta, v, page_records, has_cover=bool(cover_bytes))
+                zf.writestr("ComicInfo.xml", ci_xml)
             tmp.replace(out_path)
             job.path = out_path
             job.size = out_path.stat().st_size
@@ -1642,33 +2201,88 @@ class StoreHandler(BaseHTTPRequestHandler):
         except (ConnectionResetError, BrokenPipeError, TimeoutError):
             print(f"[HTTP] {self.client_address[0]} connessione chiusa dal client")
 
-    def _send_text(self, text: str, code: int = 200, ctype: str = "text/plain; charset=utf-8") -> None:
+    def _send_text(
+        self,
+        text: str,
+        code: int = 200,
+        ctype: str = "text/plain; charset=utf-8",
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> None:
         data = text.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
+        if extra_headers:
+            for hk, hv in extra_headers.items():
+                self.send_header(hk, hv)
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(data)
+
+    def _extract_password(self, qs: Dict[str, List[str]]) -> Tuple[str, bool]:
+        """Estrae la password da header X-Store-Password, query ?pw= o cookie mangads_pw.
+
+        Restituisce (password, supplied_explicitly).
+        """
+        hdr_pw = self.headers.get("X-Store-Password")
+        if hdr_pw is not None:
+            return hdr_pw, True
+        if "pw" in qs:
+            return (qs.get("pw") or [""])[0], True
+        if "password" in qs:
+            return (qs.get("password") or [""])[0], True
+        raw_cookie = self.headers.get("Cookie")
+        if raw_cookie:
+            try:
+                jar = SimpleCookie()
+                jar.load(raw_cookie)
+                if "mangads_pw" in jar:
+                    return urllib.parse.unquote(jar["mangads_pw"].value), True
+            except Exception:
+                pass
+        return "", False
+
+    def _require_auth(self, qs: Dict[str, List[str]]) -> bool:
+        assert BACKEND is not None
+        if not BACKEND.expected_password():
+            return True
+        pw, _ = self._extract_password(qs)
+        if BACKEND.check_password(pw):
+            return True
+        self._send_text(
+            "ERR Password richiesta\n",
+            401,
+            extra_headers={"WWW-Authenticate": "X-Store-Password", "X-Store-Auth": "1"},
+        )
+        return False
 
     def do_GET(self) -> None:
         assert BACKEND is not None
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
+        auth_required = bool(BACKEND.expected_password())
 
         if path == "/ping":
             with BACKEND.lock:
                 n = len(BACKEND.local_ids)
-            self._send_text(f"OK\nMANGADS_STORE 1\n{n}\n")
+            self._send_text(
+                f"OK\nMANGADS_STORE 1\n{n}\nauth={1 if auth_required else 0}\n",
+                200,
+                extra_headers={"X-Store-Auth": "1" if auth_required else "0"},
+            )
             return
 
         if path == "/rescan":
-            n = BACKEND.rescan_local()
+            if not self._require_auth(qs):
+                return
+            n = BACKEND.rescan_local(reload_config=True)
             self._send_text(f"OK {n}\n")
             return
 
         if path == "/add_url":
+            if not self._require_auth(qs):
+                return
             url = (qs.get("url") or [""])[0]
             ok, msg = BACKEND.add_pinned_url(url)
             if ok:
@@ -1678,6 +2292,8 @@ class StoreHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/catalog":
+            if not self._require_auth(qs):
+                return
             src = (qs.get("src") or ["all"])[0]
             q = (qs.get("q") or [""])[0]
             try:
@@ -1692,6 +2308,8 @@ class StoreHandler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/item/"):
+            if not self._require_auth(qs):
+                return
             eid = path[len("/item/"):].strip("/")
             e = BACKEND.get_item(eid)
             if not e:
@@ -1733,6 +2351,8 @@ class StoreHandler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/prepare/"):
+            if not self._require_auth(qs):
+                return
             vid = path[len("/prepare/"):].strip("/")
             job = BACKEND.prepare_volume(vid)
             if job.state == "ready":
@@ -1746,6 +2366,8 @@ class StoreHandler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/download/"):
+            if not self._require_auth(qs):
+                return
             vid = path[len("/download/"):].strip("/")
             job = BACKEND.prepare_volume(vid)
             if job.state != "ready" or not job.path or not job.path.is_file():
@@ -1771,26 +2393,51 @@ class StoreHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/":
+            pw_val, pw_supplied = self._extract_password(qs)
+            extra_hdrs: Dict[str, str] = {}
+            if auth_required:
+                if not BACKEND.check_password(pw_val):
+                    err_html = "<p style='color:#ff7b8a'><b>Password errata. Riprova.</b></p>" if pw_supplied else ""
+                    login_page = f"""<!doctype html><html><head><meta charset='utf-8'><title>MangaDS Store — Accesso</title>
+<style>body{{font-family:sans-serif;background:#12202a;color:#eef3ee;max-width:520px;margin:48px auto;padding:0 16px}}
+input{{width:68%;padding:8px}}button{{padding:8px 14px;background:#ff5c7a;border:0;color:#fff;font-weight:bold;cursor:pointer}}</style></head><body>
+<h1>MangaDS Store Server</h1>
+<p>Questo store è protetto da password.</p>
+{err_html}
+<form action='/' method='get'>
+<input type='password' name='pw' placeholder='Inserisci password Store' autofocus>
+<button type='submit'>Accedi</button>
+</form>
+</body></html>"""
+                    self._send_text(login_page, 401 if pw_supplied else 200, "text/html; charset=utf-8")
+                    return
+                if "pw" in qs or "password" in qs:
+                    extra_hdrs["Set-Cookie"] = f"mangads_pw={urllib.parse.quote(pw_val)}; HttpOnly; SameSite=Lax; Path=/"
+
             with BACKEND.lock:
                 local_list = [BACKEND.items[i] for i in BACKEND.local_ids if i in BACKEND.items]
             rows = "".join(
                 f"<li><b>{html_lib.escape(e.title)}</b> ({html_lib.escape(e.source)}) — {html_lib.escape(e.info)}</li>"
                 for e in local_list
             )
+            hidden_pw = f"<input type='hidden' name='pw' value='{html_lib.escape(pw_val, quote=True)}'>" if auth_required else ""
+            rescan_href = f"/rescan?pw={urllib.parse.quote(pw_val)}" if auth_required else "/rescan"
+            auth_badge = "Protetto da password" if auth_required else "Accesso libero"
             page = f"""<!doctype html><html><head><meta charset='utf-8'><title>MangaDS Store Server</title>
 <style>body{{font-family:sans-serif;background:#12202a;color:#eef3ee;max-width:760px;margin:24px auto;padding:0 16px}}
 input{{width:72%;padding:8px}}button{{padding:8px 14px;background:#ff5c7a;border:0;color:#fff;font-weight:bold;cursor:pointer}}
 a{{color:#4fbec4}}</style></head><body>
 <h1>MangaDS Store Server</h1>
-<p>IP per il 3DS: <b>{get_lan_ip()}:{BACKEND.cfg['port']}</b></p>
+<p>IP per il 3DS: <b>{get_lan_ip()}:{BACKEND.cfg['port']}</b> · Autenticazione: <b>{auth_badge}</b></p>
 <form action='/add_url' method='get'>
-<input name='url' placeholder='Incolla URL MangaDex o MangaWorld da aggiungere allo Store'>
+{hidden_pw}
+<input name='url' placeholder='Incolla URL MangaDex, MangaWorld (.me/.org) o link/codice nHentai'>
 <button type='submit'>Aggiungi</button>
 </form>
-<p><a href='/rescan'>Riscansiona cartelle locali</a></p>
+<p><a href='{rescan_href}'>Riscansiona cartelle locali e link fissati</a></p>
 <h2>Catalogo locale / fissati ({len(local_list)})</h2><ul>{rows or '<li>Nessun manga locale trovato</li>'}</ul>
 </body></html>"""
-            self._send_text(page, 200, "text/html; charset=utf-8")
+            self._send_text(page, 200, "text/html; charset=utf-8", extra_headers=extra_hdrs)
             return
 
         self._send_text("ERR Endpoint sconosciuto\n", 404)
@@ -1829,6 +2476,7 @@ def main() -> None:
     print(f"  Indirizzo 3DS : {ip}:{port}")
     print(f"  Pagina web PC : http://{ip}:{port}/")
     print(f"  Discovery UDP : porta {disc_port}")
+    print(f"  Password Store: {'attiva' if BACKEND.expected_password() else 'nessuna (accesso libero)'}")
     print(f"  Locali trovati: {len(BACKEND.local_ids)}")
     print(f"  PIL={HAS_PIL}  requests={HAS_REQUESTS}  DoH={HAS_DOH}  MW={HAS_MANGAWORLD}")
     local_dirs = cfg.get("local_dirs") or []

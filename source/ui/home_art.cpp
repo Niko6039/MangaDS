@@ -1,4 +1,5 @@
 #include "home_art.h"
+#include "../i18n.h"
 #include "../core/image.h"
 #include "../worker.h"
 #include <algorithm>
@@ -3796,7 +3797,8 @@ int activeSeason(int setting) {
 }
 
 const char* seasonName(int season) {
-    static const char* const kNames[4] = {"Inverno", "Primavera", "Estate", "Autunno"};
+    static const char* const kNames[4] = {i18n::kSeasonWinter, i18n::kSeasonSpring,
+                                          i18n::kSeasonSummer, i18n::kSeasonAutumn};
     return kNames[(season >= 0 && season < 4) ? season : 0];
 }
 

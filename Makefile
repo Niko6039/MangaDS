@@ -50,11 +50,23 @@ GFXBUILD	:=	$(BUILD)
 #---------------------------------------------------------------------------------
 ARCH	:=	-march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 
+MANGADS_LANG	?=	it
+export MANGADS_LANG
+
+LANG_NORM	:=	$(strip $(MANGADS_LANG))
+ifneq (,$(filter en EN,$(LANG_NORM)))
+LANG_DEF	:=	-DMANGADS_LANG_EN
+else ifneq (,$(filter fr FR,$(LANG_NORM)))
+LANG_DEF	:=	-DMANGADS_LANG_FR
+else
+LANG_DEF	:=	-DMANGADS_LANG_IT
+endif
+
 CFLAGS	:=	-g -Wall -Os -mword-relocations \
 			-ffunction-sections -fdata-sections \
 			$(ARCH)
 
-CFLAGS	+=	$(INCLUDE) -D__3DS__
+CFLAGS	+=	$(INCLUDE) -D__3DS__ $(LANG_DEF)
 
 CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++17
 
@@ -166,6 +178,7 @@ endif
 
 #---------------------------------------------------------------------------------
 all: $(BUILD) $(GFXBUILD) $(DEPSDIR) $(ROMFS_T3XFILES) $(T3XHFILES)
+	@if [ ! -f "$(BUILD)/.lang" ] || [ "$$(cat "$(BUILD)/.lang")" != "$(LANG_DEF)" ]; then printf '%s' "$(LANG_DEF)" > "$(BUILD)/.lang"; fi #
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 
 $(BUILD):
@@ -200,7 +213,7 @@ else
 #---------------------------------------------------------------------------------
 $(OUTPUT).3dsx	:	$(OUTPUT).elf $(_3DSXDEPS)
 
-$(OFILES_SOURCES) : $(HFILES)
+$(OFILES_SOURCES) : $(HFILES) .lang
 
 # Speed matters in the code that touches every pixel or sample; everything else stays small.
 scaler.o view.o canvas.o panels.o synth.o image.o : CXXFLAGS += -O2

@@ -1,4 +1,5 @@
 #include "net.h"
+#include "../i18n.h"
 #include "../platform.h"
 #include <algorithm>
 #include <cctype>
@@ -63,20 +64,20 @@ std::string urlDecode(const std::string& s) {
 
 #ifndef __3DS__
 bool ensureInit(std::string& err) {
-    err = "Rete non disponibile nella build PC";
+    err = i18n::kErrNetPcBuild;
     return false;
 }
 void shutdown() {}
 bool discover(int, std::string&, int&, int) { return false; }
 bool httpGet(const std::string&, int, const std::string&, std::vector<uint8_t>&,
              std::map<std::string, std::string>&, int&, std::string& err, int, size_t) {
-    err = "Rete non disponibile";
+    err = i18n::kErrNetUnavail;
     return false;
 }
 bool httpDownloadFile(const std::string&, int, const std::string&, const std::string&,
                       std::atomic<uint64_t>&, std::atomic<uint64_t>&, std::atomic<bool>&,
                       std::map<std::string, std::string>&, std::string& err, int) {
-    err = "Rete non disponibile";
+    err = i18n::kErrNetUnavail;
     return false;
 }
 #else
@@ -89,14 +90,14 @@ bool ensureInit(std::string& err) {
     if (g_socReady) return true;
     g_socBuf = (u32*)memalign(0x1000, kSocBufSize);
     if (!g_socBuf) {
-        err = "Memoria rete insufficiente";
+        err = i18n::kErrNetMem;
         return false;
     }
     Result r = socInit(g_socBuf, kSocBufSize);
     if (R_FAILED(r)) {
         free(g_socBuf);
         g_socBuf = nullptr;
-        err = "Wi-Fi non attivo o errore SOC";
+        err = i18n::kErrNetWifiSoc;
         return false;
     }
     g_socReady = true;
@@ -124,7 +125,7 @@ static int connectHost(const std::string& host, int port, int timeoutMs, std::st
     if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
         struct hostent* he = gethostbyname(host.c_str());
         if (!he || !he->h_addr_list[0]) {
-            err = "Indirizzo server non valido";
+            err = i18n::kErrNetBadHost;
             return -1;
         }
         memcpy(&addr.sin_addr, he->h_addr_list[0], sizeof(addr.sin_addr));
@@ -132,7 +133,7 @@ static int connectHost(const std::string& host, int port, int timeoutMs, std::st
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
-        err = "Errore apertura socket";
+        err = i18n::kErrNetSocket;
         return -1;
     }
     setNonBlock(fd, true);
@@ -141,7 +142,7 @@ static int connectHost(const std::string& host, int port, int timeoutMs, std::st
         errno != EWOULDBLOCK && errno != -26) {
         int e = errno;
         close(fd);
-        err = "Connessione rifiutata (" + std::to_string(e) + ")";
+        err = std::string(i18n::kErrNetConnRefusedPrefix) + std::to_string(e) + ")";
         return -1;
     }
     if (rc != 0) {
@@ -151,7 +152,7 @@ static int connectHost(const std::string& host, int port, int timeoutMs, std::st
             double rem = endMs - plat::nowMs();
             if (rem <= 0) {
                 close(fd);
-                err = "Timeout connessione server";
+                err = i18n::kErrNetConnTimeout;
                 return -1;
             }
             fd_set wfds, efds;
@@ -180,20 +181,20 @@ static int connectHost(const std::string& host, int port, int timeoutMs, std::st
                     soErr != EWOULDBLOCK && soErr != -26) {
                     if (FD_ISSET(fd, &efds)) {
                         close(fd);
-                        err = "Server irraggiungibile (" + std::to_string(soErr) + ")";
+                        err = std::string(i18n::kErrNetUnreachablePrefix) + std::to_string(soErr) + ")";
                         return -1;
                     }
                     // Give getpeername() one more short wait unless clearly refused.
                     if (soErr == ECONNREFUSED || soErr == EHOSTUNREACH || soErr == ENETUNREACH) {
                         close(fd);
-                        err = "Server irraggiungibile (" + std::to_string(soErr) + ")";
+                        err = std::string(i18n::kErrNetUnreachablePrefix) + std::to_string(soErr) + ")";
                         return -1;
                     }
                 }
             } else if (sr < 0 && errno != EINTR) {
                 int e = errno;
                 close(fd);
-                err = "Errore connessione (" + std::to_string(e) + ")";
+                err = std::string(i18n::kErrNetConnPrefix) + std::to_string(e) + ")";
                 return -1;
             }
         }
@@ -292,9 +293,9 @@ static bool readHttpHead(int fd, std::string& outHead, std::string& outLeftover,
     char tmp[1024];
     while (buf.size() < 16384) {
         ssize_t n = recvTimeout(fd, tmp, sizeof(tmp), timeoutMs, cancel);
-        if (n == -2) { err = "Annullato"; return false; }
-        if (n == -3) { err = "Timeout risposta server"; return false; }
-        if (n <= 0) { err = "Connessione interrotta"; return false; }
+        if (n == -2) { err = i18n::kCancelled; return false; }
+        if (n == -3) { err = i18n::kErrNetRespTimeout; return false; }
+        if (n <= 0) { err = i18n::kErrNetConnLost; return false; }
         buf.append(tmp, (size_t)n);
         size_t sep = buf.find("\r\n\r\n");
         if (sep != std::string::npos) {
@@ -303,7 +304,7 @@ static bool readHttpHead(int fd, std::string& outHead, std::string& outLeftover,
             return true;
         }
     }
-    err = "Header HTTP troppo lungo";
+    err = i18n::kErrNetHeaderLong;
     return false;
 }
 
@@ -373,7 +374,7 @@ bool httpGet(const std::string& host, int port, const std::string& path,
                       "\r\nConnection: close\r\n\r\n";
     if (!sendAll(fd, req.data(), req.size())) {
         close(fd);
-        err = "Errore invio richiesta";
+        err = i18n::kErrNetSendReq;
         return false;
     }
 
@@ -384,14 +385,14 @@ bool httpGet(const std::string& host, int port, const std::string& path,
     }
     if (!parseHeaders(head, outStatus, outHeaders)) {
         close(fd);
-        err = "Risposta HTTP non valida";
+        err = i18n::kErrNetBadHttp;
         return false;
     }
 
     if (!left.empty()) {
         if (left.size() > maxBytes) {
             close(fd);
-            err = "Risposta troppo grande";
+            err = i18n::kErrNetRespTooBig;
             return false;
         }
         outBody.insert(outBody.end(), left.begin(), left.end());
@@ -401,7 +402,7 @@ bool httpGet(const std::string& host, int port, const std::string& path,
         size_t cl = (size_t)strtoul(it->second.c_str(), nullptr, 10);
         if (cl > maxBytes) {
             close(fd);
-            err = "Risposta troppo grande";
+            err = i18n::kErrNetRespTooBig;
             return false;
         }
         outBody.reserve(cl);
@@ -413,12 +414,12 @@ bool httpGet(const std::string& host, int port, const std::string& path,
         if (n == 0) break;
         if (n < 0) {
             close(fd);
-            err = n == -3 ? "Timeout scaricamento" : "Errore lettura risposta";
+            err = n == -3 ? i18n::kErrNetRecvTimeout : i18n::kErrNetReadResp;
             return false;
         }
         if (outBody.size() + (size_t)n > maxBytes) {
             close(fd);
-            err = "Risposta troppo grande";
+            err = i18n::kErrNetRespTooBig;
             return false;
         }
         outBody.insert(outBody.end(), buf, buf + n);
@@ -444,7 +445,7 @@ bool httpDownloadFile(const std::string& host, int port, const std::string& path
                       "\r\nConnection: close\r\n\r\n";
     if (!sendAll(fd, req.data(), req.size())) {
         close(fd);
-        err = "Errore invio richiesta";
+        err = i18n::kErrNetSendReq;
         return false;
     }
 
@@ -456,7 +457,7 @@ bool httpDownloadFile(const std::string& host, int port, const std::string& path
     int status = 0;
     if (!parseHeaders(head, status, outHeaders) || status != 200) {
         close(fd);
-        err = status ? ("Errore server HTTP " + std::to_string(status)) : "Risposta HTTP non valida";
+        err = status ? i18n::storeServerHttpErr(status) : std::string(i18n::kErrNetBadHttp);
         return false;
     }
 
@@ -470,7 +471,7 @@ bool httpDownloadFile(const std::string& host, int port, const std::string& path
     FILE* f = fopen(tmpPath.c_str(), "wb");
     if (!f) {
         close(fd);
-        err = "Impossibile scrivere sulla SD";
+        err = i18n::kErrSdWrite;
         return false;
     }
     setvbuf(f, nullptr, _IOFBF, 65536);
@@ -480,7 +481,7 @@ bool httpDownloadFile(const std::string& host, int port, const std::string& path
     if (!left.empty()) {
         if (fwrite(left.data(), 1, left.size(), f) != left.size()) {
             ok = false;
-            err = "Errore scrittura SD";
+            err = i18n::kErrNetSdWriteErr;
         } else {
             written += left.size();
             doneBytes = written;
@@ -491,24 +492,24 @@ bool httpDownloadFile(const std::string& host, int port, const std::string& path
     while (ok) {
         if (cancel.load()) {
             ok = false;
-            err = "Download annullato";
+            err = i18n::kStoreDlCancelled;
             break;
         }
         ssize_t n = recvTimeout(fd, buf.data(), buf.size(), timeoutMs, &cancel);
         if (n == 0) break;
         if (n == -2) {
             ok = false;
-            err = "Download annullato";
+            err = i18n::kStoreDlCancelled;
             break;
         }
         if (n < 0) {
             ok = false;
-            err = n == -3 ? "Timeout download" : "Connessione interrotta";
+            err = n == -3 ? i18n::kErrNetDlTimeout : i18n::kErrNetConnLost;
             break;
         }
         if (fwrite(buf.data(), 1, (size_t)n, f) != (size_t)n) {
             ok = false;
-            err = "Spazio SD insufficiente";
+            err = i18n::kErrNetSdFull;
             break;
         }
         written += (size_t)n;
@@ -517,12 +518,12 @@ bool httpDownloadFile(const std::string& host, int port, const std::string& path
 
     if (fclose(f) != 0 && ok) {
         ok = false;
-        err = "Errore chiusura file SD";
+        err = i18n::kErrNetSdClose;
     }
     close(fd);
     if (ok && expected > 0 && written != expected) {
         ok = false;
-        err = "Download incompleto";
+        err = i18n::kErrNetDlIncomplete;
     }
     if (!ok) remove(tmpPath.c_str());
     return ok;

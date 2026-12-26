@@ -1,5 +1,6 @@
 // Shows progress while books are made smaller, then a summary.
 #include "../core/library.h"
+#include "../i18n.h"
 #include "app.h"
 
 namespace {
@@ -49,7 +50,7 @@ public:
         }
         int pages = app.worker.progress.pages, n = (int)books_.size();
         bool checking = pages && page_ >= pages;
-        top.text(titleFont, 24, 40, stopping_ ? "Arresto in corso" : "Riduzione in corso", t.text);
+        top.text(titleFont, 24, 40, stopping_ ? i18n::kShrinkStopping : i18n::kShrinkRunning, t.text);
         int y = 78;
         for (auto& line : wrapText(bodyFont, name(books_[book_]), 350, 2)) {
             top.text(bodyFont, 24, y, line, t.dim);
@@ -59,16 +60,16 @@ public:
         int dots = pages ? (int)((int64_t)page_ * 210 / pages) : 0;
         for (int i = 0; i < 210; i++)
             top.dot(29 + i % 35 * 10, 140 + i / 35 * 10, i < dots ? 8 : 3, i < dots ? t.accent : t.dim);
-        top.text(bodyFont, 24, 206, !pages ? "Apertura…" : checking ? "Controllo del nuovo file…"
-                 : "Pagina " + std::to_string(page_) + " di " + std::to_string(pages), t.text);
-        c.text(bodyFont, 16, 20, "Libro " + std::to_string(book_ + 1) + " di " + std::to_string(n), t.text);
+        top.text(bodyFont, 24, 206, !pages ? std::string(i18n::kShrinkOpening) : checking ? std::string(i18n::kShrinkChecking)
+                 : i18n::pageOf(page_, pages), t.text);
+        c.text(bodyFont, 16, 20, i18n::bookOf(book_ + 1, n), t.text);
         y = 44;
-        for (auto& line : wrapText(bodyFont, "Tieni il 3DS aperto e carico. Fermando, il libro corrente resta intatto.", 288, 3)) {
+        for (auto& line : wrapText(bodyFont, i18n::kShrinkKeepOpenNote, 288, 3)) {
             c.text(bodyFont, 16, y, line, t.dim);
             y += 19;
         }
         c.text(bodyFont, 16, 206, "B", t.accent);
-        c.text(bodyFont, 30, 206, "Ferma", t.text);
+        c.text(bodyFont, 30, 206, i18n::kShrinkStopBtn, t.text);
     }
 
 private:
@@ -99,12 +100,12 @@ private:
 
     void drawSummary(Canvas& top, Canvas& c) {
         const Theme& t = app.theme();
-        top.text(titleFont, 24, 40, made_ ? countText(made_, "libro ridotto", "libri ridotti") : "Nessuna modifica", t.text);
+        top.text(titleFont, 24, 40, made_ ? countText(made_, i18n::kShrunkBookOne, i18n::kShrunkBookMany) : i18n::kShrinkNoChanges, t.text);
         if (made_) {
-            std::string line = sizeText(before_) + " ora è " + sizeText(after_);
+            std::string line = i18n::shrinkBeforeAfter(sizeText(before_), sizeText(after_));
             top.text(titleFont, 24, 90, line, t.accent);
-            top.text(bodyFont, 24, 126, opt_.replace ? "Liberati " + sizeText(before_ - after_) + " sulla SD"
-                                                     : "Gli originali sono ancora sulla SD", t.dim);
+            top.text(bodyFont, 24, 126, opt_.replace ? i18n::shrinkFreedOnSd(sizeText(before_ - after_))
+                                                     : std::string(i18n::kShrinkOriginalsKept), t.dim);
         }
         int y = 14, left = 0;
         for (const ShrinkResult& r : app.worker.results) {
@@ -117,9 +118,9 @@ private:
             c.text(bodyFont, 16, y + 17, fitText(bodyFont, r.note, 288), t.accent);
             y += 40;
         }
-        if (left) c.text(bodyFont, 16, y, "e altri " + std::to_string(left), t.dim);
+        if (left) c.text(bodyFont, 16, y, i18n::shrinkAndMore(left), t.dim);
         c.text(bodyFont, 16, 206, "A", t.accent);
-        c.text(bodyFont, 30, 206, "Torna alla libreria", t.text);
+        c.text(bodyFont, 30, 206, i18n::kBackToLibrary, t.text);
     }
 
     std::vector<std::string> books_;
