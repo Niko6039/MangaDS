@@ -640,6 +640,18 @@ inline std::string storeSdDownloadAllMissing(int n) {
 #endif
 }
 
+inline constexpr const char* const kStoreMissingBadge = I18N_TR("MANCA", "MISS", "MANQ");
+
+inline std::string storeSdAllPresentStatus(const std::string& src) {
+#if defined(MANGADS_LANG_FR)
+    return "Tous sur SD \xc2\xb7 " + src;
+#elif defined(MANGADS_LANG_EN)
+    return "All on SD \xc2\xb7 " + src;
+#else
+    return "Tutti su SD \xc2\xb7 " + src;
+#endif
+}
+
 inline std::string storeSdMissingStatus(int n, const std::string& src) {
 #if defined(MANGADS_LANG_FR)
     return std::to_string(n) + " manquants \xc2\xb7 " + src;

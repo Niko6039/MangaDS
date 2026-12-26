@@ -75,6 +75,8 @@ struct JobReq {
     std::string sdWeb;
     std::string sdSrcHint;
     std::string sdLang;
+    std::string sdOriginId;
+    bool sdAutoInline = false;
     StoreVol vol;
     bool forceDiscover = false;
     std::string manualHost;

@@ -146,9 +146,11 @@ void extractSdSourceMeta(const StoreVol& vol, const StoreItem& detailItem,
     outSrc = primary.xmlNotes;
     outSeries = primary.xmlSeries;
     outLang = primary.xmlLang;
+    int extraChecked = 0;
     for (const auto& sv : allVols) {
         if (!sv.localSd || sv.sdPath.empty() || sv.sdPath == vol.sdPath) continue;
-        if (!outWeb.empty() && !outSrc.empty() && !outSeries.empty()) break;
+        if (!outWeb.empty() && !outSeries.empty()) break;
+        if (++extraChecked > 3) break;
         LocalCbzMeta sib = readCbzMeta(sv.sdPath, sv.sdKey);
         if (outWeb.empty()) outWeb = sib.xmlWeb;
         if (outSrc.empty()) outSrc = sib.xmlNotes;
@@ -281,7 +283,7 @@ private:
     void loadSdCatalog();
     void openSdItem(const StoreItem& it, bool keepSavedPos = false);
     void activateVolume(int idx);
-    void startCheckSdMissing(const StoreVol& vol);
+    void startCheckSdMissing(const StoreVol& vol, bool autoInline = false);
     int listCount() const;
     void maybeLoadMore();
     void startOpenItem();
@@ -327,6 +329,8 @@ private:
     StoreItem detailItem_;
     StoreItem sdOriginItem_;
     bool sdDirty_ = false;
+    bool sdMergedView_ = false;
+    bool sdAutoPendingConnect_ = false;
     std::vector<StoreVol> vols_;
     int sel_ = 0, first_ = 0, savedSel_ = 0, savedFirst_ = 0;
     float wipe_ = 1.f;
@@ -383,6 +387,8 @@ private:
     std::vector<StoreItem> resItems_;
     bool resItemDone_ = false;
     bool resSdCheckDone_ = false;
+    bool resSdAutoInline_ = false;
+    std::string resSdOriginId_;
     StoreItem resDetail_;
     std::vector<StoreVol> resVols_;
     StoreVol resSdCheckedVol_;
@@ -875,6 +881,8 @@ void Store::runJob(const JobReq& req) {
         if (parsedOk) {
             S_LOCK();
             resSdCheckDone_ = true;
+            resSdAutoInline_ = req.sdAutoInline;
+            resSdOriginId_ = req.sdOriginId;
             resDetail_ = std::move(item);
             resVols_ = std::move(vols);
             resSdCheckedVol_ = req.vol;
@@ -886,6 +894,8 @@ void Store::runJob(const JobReq& req) {
             else if (err.empty()) err = i18n::kStoreSdCheckNotFound;
             S_LOCK();
             resSdCheckDone_ = true;
+            resSdAutoInline_ = req.sdAutoInline;
+            resSdOriginId_ = req.sdOriginId;
             resDetail_ = StoreItem();
             resVols_.clear();
             resSdCheckedVol_ = req.vol;
@@ -1300,6 +1310,10 @@ void Store::loadSdCatalog() {
 void Store::openSdItem(const StoreItem& it, bool keepSavedPos) {
     if (it.source == "SD") sdOriginItem_ = it;
     detailItem_ = it;
+    if (!keepSavedPos) {
+        sdMergedView_ = false;
+        sdAutoPendingConnect_ = false;
+    }
     vols_.clear();
     if (!it.sdFolder) {
         StoreVol v;
@@ -1337,12 +1351,21 @@ void Store::openSdItem(const StoreItem& it, bool keepSavedPos) {
     inDetail_ = true;
     statusText_ = countText((int)vols_.size(), i18n::kVolumeOne, i18n::kVolumeMany);
     syncCoverCache();
+    if (!keepSavedPos && !vols_.empty()) {
+        if (connected_ && (!nhentaiOnly_ || nhUsePc_)) {
+            startCheckSdMissing(vols_[0], true);
+        } else if (!(nhentaiOnly_ && nhMode_ == NhMode::DirectOnly)) {
+            sdAutoPendingConnect_ = true;
+            if (!busy_.load()) startConnect(host_.empty());
+        }
+    }
 }
 
-void Store::startCheckSdMissing(const StoreVol& vol) {
+void Store::startCheckSdMissing(const StoreVol& vol, bool autoInline) {
     std::string web, srcHint, series, lang;
     extractSdSourceMeta(vol, detailItem_, vols_, web, srcHint, series, lang);
-    if (!connected_) {
+    if (!connected_ || (nhentaiOnly_ && !nhUsePc_)) {
+        if (autoInline) return;
         std::string srcName = srcHint;
         size_t op = srcName.find("Prepared by MangaDS Store (");
         if (op != std::string::npos) {
@@ -1366,6 +1389,8 @@ void Store::startCheckSdMissing(const StoreVol& vol) {
     r.sdSrcHint = srcHint;
     r.query = series;
     r.sdLang = lang;
+    r.sdAutoInline = autoInline;
+    r.sdOriginId = sdOriginItem_.id;
     r.vol = vol;
     enqueue(r);
 }
@@ -1373,8 +1398,8 @@ void Store::startCheckSdMissing(const StoreVol& vol) {
 void Store::activateVolume(int idx) {
     if (idx < 0 || idx >= (int)vols_.size()) return;
     StoreVol v = vols_[idx];
-    if (v.localSd) {
-        startCheckSdMissing(v);
+    if (v.localSd && !sdMergedView_) {
+        startCheckSdMissing(v, false);
         return;
     }
     if (v.existsOnSd) {
@@ -1385,7 +1410,18 @@ void Store::activateVolume(int idx) {
                 app.push(makeReader(app, v.sdPath, v.sdKey));
             }, nullptr});
         }
-        rows.push_back({i18n::kStoreRedownload, [this, v] { startDownload(v); }, nullptr});
+        std::vector<StoreVol> missingVols;
+        for (const auto& mv : vols_) {
+            if (!mv.existsOnSd && !mv.localSd) missingVols.push_back(mv);
+        }
+        if (!missingVols.empty()) {
+            rows.push_back({i18n::storeSdDownloadAllMissing((int)missingVols.size()), [this, missingVols] {
+                                for (const auto& mv : missingVols) startDownload(mv);
+                            }, nullptr});
+        }
+        if (!v.localSd) {
+            rows.push_back({i18n::kStoreRedownload, [this, v] { startDownload(v); }, nullptr});
+        }
         rows.push_back({i18n::kCancel, nullptr, nullptr});
         app.push(new Sheet(app, v.label, i18n::kStoreExistsOnSdNote, std::move(rows)));
         return;
@@ -1418,6 +1454,8 @@ void Store::selectSourceIndex(int idx) {
     }
     inDetail_ = false;
     sdOriginItem_ = StoreItem();
+    sdMergedView_ = false;
+    sdAutoPendingConnect_ = false;
     items_.clear();
     vols_.clear();
     sel_ = first_ = 0;
@@ -1601,6 +1639,10 @@ void Store::refreshSdFlags() {
         std::string f = cleanRelPath(v.folder), fn = cleanName(v.filename);
         std::string path = std::string(plat::kMangaDir) + "/" + (f.empty() ? "" : f + "/") + fn;
         v.existsOnSd = !fn.empty() && exists(path);
+        if (v.existsOnSd && v.sdPath.empty()) {
+            v.sdPath = path;
+            v.sdKey = bookKey(path, fileSize(path));
+        }
     }
 }
 
@@ -2073,10 +2115,12 @@ void Store::openServerMenu() {
 void Store::back() {
     if (inDetail_) {
         app.sound.play(Sfx::Back);
-        if (!sdOriginItem_.id.empty() && detailItem_.id != sdOriginItem_.id) {
+        sdAutoPendingConnect_ = false;
+        if (!sdMergedView_ && !sdOriginItem_.id.empty() && detailItem_.id != sdOriginItem_.id) {
             openSdItem(sdOriginItem_, true);
             return;
         }
+        sdMergedView_ = false;
         sdOriginItem_ = StoreItem();
         inDetail_ = false;
         if (sdDirty_ && currentSrcId() == "sd") {
@@ -2222,8 +2266,8 @@ int Store::update(const Input& in) {
 
     // Drain async results from the network thread.
     if (hasResult_.exchange(false)) {
-        bool cDone, cOk, cNeedsAuth, catDone, catAppend, catHasNext, itDone, sdCheckDone, covDone, dlDone, dlOk, tBad, unauth;
-        std::string h, err, st, toast, covId, dlVid;
+        bool cDone, cOk, cNeedsAuth, catDone, catAppend, catHasNext, itDone, sdCheckDone, sdAutoInl, covDone, dlDone, dlOk, tBad, unauth;
+        std::string h, err, st, toast, covId, dlVid, sdOrigId;
         int p = kDefaultPort, catPage = 1;
         std::vector<StoreSourceTab> newSources;
         std::vector<StoreSourceTab> newExtraSources;
@@ -2247,6 +2291,8 @@ int Store::update(const Input& in) {
         if (catDone) newItems.swap(resItems_);
         itDone = resItemDone_; resItemDone_ = false;
         sdCheckDone = resSdCheckDone_; resSdCheckDone_ = false;
+        sdAutoInl = resSdAutoInline_; resSdAutoInline_ = false;
+        sdOrigId = resSdOriginId_; resSdOriginId_.clear();
         if (itDone || sdCheckDone) { newDetail = std::move(resDetail_); newVols.swap(resVols_); }
         if (sdCheckDone) checkedVol = std::move(resSdCheckedVol_);
         covDone = resCoverDone_; resCoverDone_ = false;
@@ -2284,6 +2330,10 @@ int Store::update(const Input& in) {
                         enterStorePassword(true);
                     } else {
                         switchNhBackend(true, true, std::string(i18n::kStoreConnectedPcPrefix) + h);
+                        if (inDetail_ && sdAutoPendingConnect_ && currentSrcId() == "sd" && !vols_.empty()) {
+                            sdAutoPendingConnect_ = false;
+                            startCheckSdMissing(vols_[0], true);
+                        }
                     }
                 } else if (nhMode_ == NhMode::Auto) {
                     connected_ = true;
@@ -2320,6 +2370,9 @@ int Store::update(const Input& in) {
                         statusText_ = st;
                         if (cNeedsAuth && password_.empty()) enterStorePassword(true);
                         else startCatalog(false);
+                    } else if (inDetail_ && sdAutoPendingConnect_ && !vols_.empty()) {
+                        sdAutoPendingConnect_ = false;
+                        if (!cNeedsAuth || !password_.empty()) startCheckSdMissing(vols_[0], true);
                     }
                 } else if (currentSrcId() != "sd") {
                     statusText_ = st;
@@ -2384,7 +2437,47 @@ int Store::update(const Input& in) {
             dirty |= kBoth;
         }
         if (sdCheckDone) {
-            if (!newDetail.id.empty()) {
+            if (sdAutoInl) {
+                if (inDetail_ && !sdOriginItem_.id.empty() && sdOrigId == sdOriginItem_.id) {
+                    if (!newDetail.id.empty()) {
+                        std::string sdPathHint = sdOriginItem_.sdFolder ? sdOriginItem_.sdPath : checkedVol.sdPath;
+                        matchSdVolumes(newVols, newDetail, sdPathHint);
+                        std::vector<StoreVol> missingVols, haveVols;
+                        for (const auto& rv : newVols) {
+                            if (rv.existsOnSd) haveVols.push_back(rv);
+                            else missingVols.push_back(rv);
+                        }
+                        int missCnt = (int)missingVols.size();
+                        std::vector<StoreVol> merged;
+                        merged.reserve(newVols.size() + vols_.size());
+                        for (auto& mv : missingVols) merged.push_back(std::move(mv));
+                        for (auto& hv : haveVols) merged.push_back(std::move(hv));
+                        for (const auto& lv : vols_) {
+                            if (lv.sdPath.empty()) continue;
+                            bool seenPath = false;
+                            for (const auto& mv : merged) {
+                                if (mv.sdPath == lv.sdPath) { seenPath = true; break; }
+                            }
+                            if (!seenPath) merged.push_back(lv);
+                        }
+                        vols_ = std::move(merged);
+                        sel_ = first_ = 0;
+                        sdMergedView_ = true;
+                        detailItem_.source = newDetail.source;
+                        if (!newDetail.lang.empty()) detailItem_.lang = newDetail.lang;
+                        if (!newDetail.genres.empty()) detailItem_.genres = newDetail.genres;
+                        if (!newDetail.desc.empty()) detailItem_.desc = newDetail.desc;
+                        if (!newDetail.status.empty()) detailItem_.status = newDetail.status;
+                        if (!newDetail.rating.empty()) detailItem_.rating = newDetail.rating;
+                        detailItem_.info = newDetail.info;
+                        statusText_ = missCnt > 0 ? i18n::storeSdMissingStatus(missCnt, newDetail.source)
+                                                  : i18n::storeSdAllPresentStatus(newDetail.source);
+                    } else {
+                        statusText_ = countText((int)vols_.size(), i18n::kVolumeOne, i18n::kVolumeMany);
+                    }
+                }
+                dirty |= kBoth;
+            } else if (!newDetail.id.empty()) {
                 std::string sdPathHint = sdOriginItem_.sdFolder ? sdOriginItem_.sdPath : checkedVol.sdPath;
                 matchSdVolumes(newVols, newDetail, sdPathHint);
                 std::vector<StoreVol> missingVols;
@@ -2517,7 +2610,8 @@ int Store::update(const Input& in) {
     }
 
     int total = listCount();
-    if (in.down & kA && total > 0 && (connected_ || currentSrcId() == "sd" || (inDetail_ && detailItem_.source == "SD"))) {
+    if (in.down & kA && total > 0 &&
+        (connected_ || currentSrcId() == "sd" || (inDetail_ && (detailItem_.source == "SD" || !sdOriginItem_.id.empty())))) {
         app.sound.play(Sfx::Open);
         if (!inDetail_ && sel_ == (int)items_.size()) {
             startCatalog(true);
@@ -2596,7 +2690,7 @@ void Store::drawTop(Canvas& top) {
     }
 
     auto drawCover = [&](const std::string& cid, int edge) {
-        if (it->source == "SD" && cid == it->id && !it->sdCoverPath.empty()) {
+        if (!it->sdCoverPath.empty() && cid == it->id) {
             const Cover* c = app.worker.cover(it->sdKey, it->sdCoverPath);
             if (c && !c->bad && c->pixels.size() == (size_t)kCoverW * kCoverH) {
                 top.slantImage(edge, kCoverW, kCoverH, c->pixels.data());
@@ -2813,7 +2907,11 @@ void Store::drawBottom(Canvas& c) {
                 } else if (v.pages) {
                     right = std::to_string(v.pages) + "p";
                 }
-                if (v.existsOnSd) right = "SD" + (right.empty() ? "" : " \xc2\xb7 " + right);
+                if (v.existsOnSd) {
+                    right = "SD" + (right.empty() ? "" : " \xc2\xb7 " + right);
+                } else if (!sdOriginItem_.id.empty()) {
+                    right = std::string(i18n::kStoreMissingBadge) + (right.empty() ? "" : " \xc2\xb7 " + right);
+                }
                 int rw = textWidth(bodyFont, right);
                 c.text(bodyFont, 18, y + 4, fitText(bodyFont, v.label, 276 - rw),
                        on ? Color{255, 255, 255} : t.text);
