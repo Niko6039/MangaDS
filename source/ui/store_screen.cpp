@@ -622,7 +622,8 @@ void Store::runJob(const JobReq& req) {
         std::vector<StoreSourceTab> pingExtraSources;
         std::string targetH = req.manualHost.empty() ? h : req.manualHost;
         int targetP = req.manualHost.empty() ? p : req.manualPort;
-        int pingMs = req.fastProbe ? 1200 : 2500;
+        bool isRemote = !req.forceDiscover && net::isRemoteHost(targetH, targetP);
+        int pingMs = isRemote ? 65000 : (req.fastProbe ? 1200 : 2500);
         int discMs = req.fastProbe ? 1200 : 1800;
 
         if (!net::ensureInit(err)) {
@@ -642,8 +643,9 @@ void Store::runJob(const JobReq& req) {
         if (!ok && req.manualHost.empty()) {
             std::string dh;
             int dp = kDefaultPort;
+            int lanPingMs = req.fastProbe ? 1200 : 2500;
             if (net::discover(kDiscPort, dh, dp, discMs) &&
-                pingServer(dh, dp, err, needsAuth, pingSources, pingExtraSources, pingMs)) {
+                pingServer(dh, dp, err, needsAuth, pingSources, pingExtraSources, lanPingMs)) {
                 targetH = dh;
                 targetP = dp;
                 ok = true;
@@ -662,7 +664,7 @@ void Store::runJob(const JobReq& req) {
             resSources_ = std::move(pingSources);
             resExtraSources_ = std::move(pingExtraSources);
             resErr_.clear();
-            resStatus_ = "PC " + targetH;
+            resStatus_ = net::isHttpsHost(targetH, targetP) ? net::buildBaseUrl(targetH, targetP) : ("PC " + targetH);
         } else {
             resErr_ = err;
             resStatus_ = i18n::kStoreOffline;
@@ -749,7 +751,8 @@ void Store::runJob(const JobReq& req) {
         std::map<std::string, std::string> hdr;
         int status = 0;
         std::string err;
-        bool ok = net::httpGet(h, p, path, body, hdr, status, err, 20000, 1u << 20);
+        int catTimeout = net::isRemoteHost(h, p) ? 50000 : 20000;
+        bool ok = net::httpGet(h, p, path, body, hdr, status, err, catTimeout, 1u << 20);
         std::vector<StoreItem> parsed;
         int gotPage = req.page;
         bool gotNext = false;
@@ -837,7 +840,8 @@ void Store::runJob(const JobReq& req) {
         std::map<std::string, std::string> hdr;
         int status = 0;
         std::string err;
-        bool ok = net::httpGet(h, p, withPw("/item/" + req.itemId, pw), body, hdr, status, err, 15000, 1u << 20);
+        int itemTimeout = net::isRemoteHost(h, p) ? 45000 : 15000;
+        bool ok = net::httpGet(h, p, withPw("/item/" + req.itemId, pw), body, hdr, status, err, itemTimeout, 1u << 20);
         StoreItem item;
         std::vector<StoreVol> vols;
         if (ok && status == 200 && parseItemDetail(body, item, vols)) {
@@ -872,7 +876,8 @@ void Store::runJob(const JobReq& req) {
         std::map<std::string, std::string> hdr;
         int status = 0;
         std::string err;
-        bool ok = net::httpGet(h, p, path, body, hdr, status, err, 25000, 1u << 20);
+        int resTimeout = net::isRemoteHost(h, p) ? 45000 : 25000;
+        bool ok = net::httpGet(h, p, path, body, hdr, status, err, resTimeout, 1u << 20);
         StoreItem item;
         std::vector<StoreVol> vols;
         bool parsedOk = (ok && status == 200 && parseItemDetail(body, item, vols));
@@ -931,7 +936,8 @@ void Store::runJob(const JobReq& req) {
                 if (!covUrl.empty()) gotBytes = nh::fetchCover(covUrl, body, err);
             }
         } else {
-            gotBytes = net::httpGet(h, p, "/cover/" + req.coverId, body, hdr, status, err, 8000, 256 * 1024) &&
+            int covTimeout = net::isRemoteHost(h, p) ? 15000 : 8000;
+            gotBytes = net::httpGet(h, p, withPw("/cover/" + req.coverId, pw), body, hdr, status, err, covTimeout, 256 * 1024) &&
                        status == 200;
         }
         if (gotBytes && !body.empty()) {
@@ -1051,11 +1057,12 @@ void Store::runDownload(const StoreVol& vol) {
     bool ready = false;
 
     double startMs = plat::nowMs();
+    int prepTimeout = net::isRemoteHost(h, p) ? 35000 : 10000;
     while (!cancelDl_.load()) {
         std::vector<uint8_t> body;
         std::map<std::string, std::string> hdr;
         int status = 0;
-        if (!net::httpGet(h, p, withPw("/prepare/" + vol.id, pw), body, hdr, status, err, 10000, 16384)) {
+        if (!net::httpGet(h, p, withPw("/prepare/" + vol.id, pw), body, hdr, status, err, prepTimeout, 16384)) {
             break;
         }
         std::string text(body.begin(), body.end());
@@ -1113,8 +1120,9 @@ void Store::runDownload(const StoreVol& vol) {
         std::string finalPath = dir + "/" + filename;
         std::string tmpPath = finalPath + ".part";
         std::map<std::string, std::string> hdr;
+        int dlTimeout = net::isRemoteHost(h, p) ? 45000 : 20000;
         ok = net::httpDownloadFile(h, p, withPw("/download/" + vol.id, pw), tmpPath, dlDone_, dlTotal_,
-                                   cancelDl_, hdr, err, 20000);
+                                   cancelDl_, hdr, err, dlTimeout);
         if (ok) {
             remove(finalPath.c_str());
             if (rename(tmpPath.c_str(), finalPath.c_str()) != 0) {
@@ -1850,7 +1858,8 @@ std::vector<std::string> Store::fetchSuggestionsNow(const std::string& prefix) {
     std::map<std::string, std::string> hdr;
     int status = 0;
     std::string err;
-    if (net::httpGet(h, p, path, body, hdr, status, err, 2500, 65536) && status == 200) {
+    int sugTimeout = net::isRemoteHost(h, p) ? 6000 : 2500;
+    if (net::httpGet(h, p, path, body, hdr, status, err, sugTimeout, 65536) && status == 200) {
         std::vector<std::string> live = parseSuggestLines(body);
         if (!live.empty()) {
             for (const auto& s : live) {
@@ -2014,16 +2023,13 @@ void Store::openFilterMenu() {
 }
 
 void Store::enterManualIp() {
-    std::string init = host_.empty() ? "192.168.1." : (host_ + ":" + std::to_string(port_));
+    std::string init = host_.empty() ? "https://" : net::buildBaseUrl(host_, port_);
     std::string out;
     if (!plat::askText(i18n::kStoreIpPrompt, init, out)) return;
-    std::string h = out;
+    std::string h;
     int p = kDefaultPort;
-    size_t col = out.rfind(':');
-    if (col != std::string::npos) {
-        h = out.substr(0, col);
-        int parsed = atoi(out.substr(col + 1).c_str());
-        if (parsed > 0 && parsed < 65536) p = parsed;
+    if (!net::parseEndpoint(out, h, p, kDefaultPort)) {
+        h = out;
     }
     inDetail_ = false;
     startConnect(false, h, p);
@@ -2038,8 +2044,9 @@ void Store::enterStorePassword(bool retryCatalog) {
     saveStoreCfg(host_, port_, nhMode_, password_);
     S_UNLOCK();
     app.toast(i18n::kStorePasswordSaved, App::kGood);
-    if (retryCatalog && connected_ && currentSrcId() != "sd") {
-        startCatalog(false);
+    if (retryCatalog && connected_) {
+        if (currentSrcId() != "sd") startCatalog(false);
+        else if (inDetail_ && !sdOriginItem_.id.empty() && !vols_.empty()) startCheckSdMissing(vols_[0], true);
     }
 }
 
@@ -2059,11 +2066,13 @@ void Store::openSourceMenu() {
 void Store::openServerMenu() {
     std::string note;
     if (nhentaiOnly_) {
+        std::string srvLabel = net::isHttpsHost(host_, port_) ? net::buildBaseUrl(host_, port_) : ("PC " + host_ + ":" + std::to_string(port_));
         note = std::string(nhModeLabel()) + " \xc2\xb7 " +
-               (nhUsePc_ ? ("PC " + host_ + ":" + std::to_string(port_))
+               (nhUsePc_ ? srvLabel
                          : std::string(i18n::kStoreDirectNote));
     } else {
-        note = connected_ ? (std::string(i18n::kStoreConnectedToPrefix) + host_ + ":" + std::to_string(port_))
+        std::string srvLabel = net::isHttpsHost(host_, port_) ? net::buildBaseUrl(host_, port_) : (host_ + ":" + std::to_string(port_));
+        note = connected_ ? (std::string(i18n::kStoreConnectedToPrefix) + srvLabel)
                           : std::string(i18n::kStoreStartServerHint);
     }
     std::vector<Sheet::Row> rows;

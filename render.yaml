@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: mangads-store
+    runtime: python
+    plan: free
+    buildCommand: pip install --no-cache-dir -r store_server/requirements.txt
+    startCommand: python -u store_server/mangads_store_server.py
+    healthCheckPath: /ping
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: MANGADS_CLOUD_MODE
+        value: "1"
+      - key: MANGADS_STORE_PASSWORD
+        sync: false
+      - key: MANGADS_STORE_LANG
+        value: it

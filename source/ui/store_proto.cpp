@@ -125,27 +125,37 @@ void loadStoreCfg(std::string& host, int& port, NhMode& nhMode, std::string& pas
     password = defaultStorePassword();
     bool hasPwLine = false;
     FILE* f = fopen(storeConfigPath().c_str(), "r");
-    if (!f) return;
-    char line[256];
-    while (fgets(line, sizeof line, f)) {
-        size_t len = strlen(line);
-        while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n')) line[--len] = '\0';
-        char buf[128] = "";
-        int v = 0;
-        if (strncmp(line, "pw ", 3) == 0) {
-            password = line + 3;
-            hasPwLine = true;
-        } else if (strcmp(line, "pw") == 0) {
-            password.clear();
-            hasPwLine = true;
-        } else if (sscanf(line, "nhmode %d", &v) == 1) {
-            if (v >= 0 && v <= 2) nhMode = (NhMode)v;
-        } else if (host.empty() && sscanf(line, "%127s %d", buf, &v) >= 1 && strcmp(buf, "nhmode") != 0) {
-            host = buf;
-            if (v > 0 && v < 65536) port = v;
+    if (f) {
+        char line[256];
+        while (fgets(line, sizeof line, f)) {
+            size_t len = strlen(line);
+            while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n')) line[--len] = '\0';
+            char buf[200] = "";
+            int v = 0;
+            if (strncmp(line, "pw ", 3) == 0) {
+                password = line + 3;
+                hasPwLine = true;
+            } else if (strcmp(line, "pw") == 0) {
+                password.clear();
+                hasPwLine = true;
+            } else if (sscanf(line, "nhmode %d", &v) == 1) {
+                if (v >= 0 && v <= 2) nhMode = (NhMode)v;
+            } else if (host.empty() && sscanf(line, "%199s %d", buf, &v) >= 1 && strcmp(buf, "nhmode") != 0) {
+                std::string parsedH;
+                int parsedP = kDefaultPort;
+                if (net::parseEndpoint(buf, parsedH, parsedP, kDefaultPort)) {
+                    host = parsedH;
+                    port = (v > 0 && v < 65536) ? v : parsedP;
+                    if (port == 443 && host.rfind("https://", 0) != 0) host = "https://" + host;
+                }
+            }
         }
+        fclose(f);
     }
-    fclose(f);
+    if (host.empty()) {
+        std::string defUrl = defaultStoreUrl();
+        if (!defUrl.empty()) net::parseEndpoint(defUrl, host, port, kDefaultPort);
+    }
     if (!hasPwLine && password.empty()) password = defaultStorePassword();
 }
 
@@ -158,9 +168,7 @@ void saveStoreCfg(const std::string& host, int port, NhMode nhMode, const std::s
     fclose(f);
 }
 
-std::string defaultStorePassword() {
-#ifdef MANGADS_STORE_PW_HEX
-    const char* hex = MANGADS_STORE_PW_HEX;
+static std::string decodeHexEnv(const char* hex) {
     std::string out;
     auto hexVal = [](char c) -> int {
         if (c >= '0' && c <= '9') return c - '0';
@@ -174,6 +182,19 @@ std::string defaultStorePassword() {
         out.push_back((char)((hi << 4) | lo));
     }
     return out;
+}
+
+std::string defaultStorePassword() {
+#ifdef MANGADS_STORE_PW_HEX
+    return decodeHexEnv(MANGADS_STORE_PW_HEX);
+#else
+    return "";
+#endif
+}
+
+std::string defaultStoreUrl() {
+#ifdef MANGADS_STORE_URL_HEX
+    return decodeHexEnv(MANGADS_STORE_URL_HEX);
 #else
     return "";
 #endif

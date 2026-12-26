@@ -34,10 +34,12 @@ from store_common import (
     MangaEntry,
     PrepareJob,
     VolumeEntry,
+    apply_runtime_env_overrides,
     clean_field,
     clean_sd_name,
     get_lan_ip,
     human_size,
+    is_cloud_mode,
     load_config,
     merge_enabled_sites,
     multi_sources,
@@ -72,10 +74,13 @@ except ImportError:
     HAS_REQUESTS = False
 
 AGY_DIR = BASE_DIR.parent.parent
-MDEX_DIR = AGY_DIR / "MangaDex_Translator"
-MWORLD_DIR = AGY_DIR / "MangaWorld_Downloader"
-
-for _p in (MDEX_DIR, MWORLD_DIR):
+for _p in (
+    BASE_DIR,
+    AGY_DIR / "Download manga" / "MangaDex_Translator",
+    AGY_DIR / "Download manga" / "MangaWorld_Downloader",
+    AGY_DIR / "MangaDex_Translator",
+    AGY_DIR / "MangaWorld_Downloader",
+):
     if _p.is_dir() and str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
@@ -177,7 +182,8 @@ class StoreBackend:
         self.md_hosted_path = self.cache_dir / "md_hosted_cache.json"
         self.md_hosted_cache: Dict[str, int] = self._load_md_hosted_cache()
         self.md_page_cursor: Dict[Tuple[str, int], int] = {}
-        self.prep_sem = threading.Semaphore(2)  # prepara max 2 volumi in parallelo (attivo + successivo)
+        self.cloud_mode = is_cloud_mode()
+        self.prep_sem = threading.Semaphore(1 if self.cloud_mode else 2)  # in cloud mantiene RAM entro 512 MB
         self._config_mtime: int = CONFIG_PATH.stat().st_mtime_ns if CONFIG_PATH.is_file() else 0
 
         self.rescan_local()
@@ -277,6 +283,7 @@ class StoreBackend:
                     need_mw = self.cfg.get("enable_mangaworld", True) or self.cfg.get("enable_mangaworldadult", True)
                     if need_mw and self.mw_scraper is None and HAS_MANGAWORLD:
                         self.mw_scraper = MangaWorldScraper(timeout=25)
+                    apply_runtime_env_overrides(self.cfg)
             except Exception:
                 pass
         self.pinned_urls = self._load_pinned()
@@ -2450,6 +2457,9 @@ class StoreBackend:
             job.filename = v.filename
             job.state = "ready"
             job.msg = "Pronto"
+            if self.cloud_mode:
+                _trim_cache_files(self.cbz_cache_dir, max_bytes=120 * 1024 * 1024, keep_path=out_path)
+                _trim_cache_files(self.covers_dir, max_bytes=25 * 1024 * 1024)
         except Exception as exc:
             if tmp.exists():
                 tmp.unlink(missing_ok=True)
@@ -2461,9 +2471,9 @@ class StoreBackend:
 
 
 class StoreHTTPServer(ThreadingHTTPServer):
-    """Server HTTP con bind esclusivo su Windows per evitare doppie istanze fantasma sulla stessa porta."""
+    """Server HTTP con bind esclusivo su Windows e reuse standard su container Linux."""
 
-    allow_reuse_address = False
+    allow_reuse_address = sys.platform != "win32"
 
     def server_bind(self) -> None:
         if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -2472,6 +2482,27 @@ class StoreHTTPServer(ThreadingHTTPServer):
             except OSError:
                 pass
         super().server_bind()
+
+
+def _trim_cache_files(folder: Path, max_bytes: int, keep_path: Optional[Path] = None) -> None:
+    try:
+        files = [(p.stat().st_mtime, p.stat().st_size, p) for p in folder.iterdir() if p.is_file()]
+    except OSError:
+        return
+    total = sum(sz for _, sz, _ in files)
+    if total <= max_bytes:
+        return
+    files.sort(key=lambda t: t[0])
+    for _mt, sz, p in files:
+        if total <= max_bytes:
+            break
+        if keep_path is not None and p == keep_path:
+            continue
+        try:
+            p.unlink(missing_ok=True)
+            total -= sz
+        except OSError:
+            pass
 
 
 def _parse_adult_override(argv: List[str]) -> Optional[bool]:
@@ -2503,14 +2534,19 @@ def main() -> None:
     BACKEND = StoreBackend(cfg, adult_override=adult_override)
     StoreHandler.backend = BACKEND
 
-    threading.Thread(target=run_discovery, args=(port, disc_port), daemon=True).start()
+    cloud = is_cloud_mode()
+    if not cloud:
+        threading.Thread(target=run_discovery, args=(port, disc_port), daemon=True).start()
     ip = get_lan_ip()
     mwa_on = bool(BACKEND.cfg.get("enable_mangaworldadult", True))
     print("=" * 56)
     print("  MangaDS Store Server attivo!")
-    print(f"  Indirizzo 3DS : {ip}:{port}")
-    print(f"  Pagina web PC : http://{ip}:{port}/")
-    print(f"  Discovery UDP : porta {disc_port}")
+    if cloud:
+        print(f"  Modalita Cloud: ON (porta {port}, workers={BACKEND.cfg.get('download_workers', 2)})")
+    else:
+        print(f"  Indirizzo 3DS : {ip}:{port}")
+        print(f"  Pagina web PC : http://{ip}:{port}/")
+        print(f"  Discovery UDP : porta {disc_port}")
     print(f"  Password Store: {'attiva' if BACKEND.expected_password() else 'nessuna (accesso libero)'}")
     print(f"  Store Extra   : nHentai=attivo | MangaAdult={'visibile' if mwa_on else 'nascosto'}")
     print(f"  Locali trovati: {len(BACKEND.local_ids)}")

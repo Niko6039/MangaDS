@@ -11,6 +11,7 @@
 #include <3ds.h>
 #include <arpa/inet.h>
 #include <cerrno>
+#include <curl/curl.h>
 #include <fcntl.h>
 #include <malloc.h>
 #include <netdb.h>
@@ -62,6 +63,111 @@ std::string urlDecode(const std::string& s) {
     return out;
 }
 
+static std::string toLower(std::string s) {
+    for (char& c : s) c = (char)tolower((unsigned char)c);
+    return s;
+}
+
+static std::string trim(std::string s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n'))
+        s.erase(s.begin());
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n'))
+        s.pop_back();
+    return s;
+}
+
+static std::string stripScheme(const std::string& host, bool* outWasHttps = nullptr, bool* outWasHttp = nullptr) {
+    if (outWasHttps) *outWasHttps = false;
+    if (outWasHttp) *outWasHttp = false;
+    std::string low = toLower(host);
+    if (low.rfind("https://", 0) == 0) {
+        if (outWasHttps) *outWasHttps = true;
+        return host.substr(8);
+    }
+    if (low.rfind("http://", 0) == 0) {
+        if (outWasHttp) *outWasHttp = true;
+        return host.substr(7);
+    }
+    return host;
+}
+
+bool isHttpsHost(const std::string& host, int port) {
+    std::string low = toLower(trim(host));
+    return low.rfind("https://", 0) == 0 || port == 443;
+}
+
+bool isRemoteHost(const std::string& host, int port) {
+    std::string h = trim(host);
+    if (h.empty()) return false;
+    if (isHttpsHost(h, port)) return true;
+    std::string bare = toLower(stripScheme(h));
+    size_t slash = bare.find('/');
+    if (slash != std::string::npos) bare = bare.substr(0, slash);
+    size_t col = bare.rfind(':');
+    if (col != std::string::npos) bare = bare.substr(0, col);
+    if (bare.empty() || bare == "localhost" || bare.rfind("127.", 0) == 0 ||
+        bare.rfind("192.168.", 0) == 0 || bare.rfind("10.", 0) == 0) {
+        return false;
+    }
+    if (bare.rfind("172.", 0) == 0) {
+        int sec = atoi(bare.c_str() + 4);
+        if (sec >= 16 && sec <= 31) return false;
+    }
+    if (bare.size() >= 6 && bare.compare(bare.size() - 6, 6, ".local") == 0) return false;
+    if (bare.size() >= 4 && bare.compare(bare.size() - 4, 4, ".lan") == 0) return false;
+    if (bare.size() >= 5 && bare.compare(bare.size() - 5, 5, ".home") == 0) return false;
+    return bare.find('.') != std::string::npos;
+}
+
+std::string buildBaseUrl(const std::string& host, int port) {
+    bool https = isHttpsHost(host, port);
+    std::string bare = stripScheme(trim(host));
+    size_t slash = bare.find('/');
+    if (slash != std::string::npos) bare = bare.substr(0, slash);
+    std::string url = std::string(https ? "https://" : "http://") + bare;
+    if (port > 0 && ((https && port != 443) || (!https && port != 80))) {
+        url += ":" + std::to_string(port);
+    }
+    return url;
+}
+
+bool parseEndpoint(const std::string& raw, std::string& outHost, int& outPort, int defaultPort) {
+    std::string s = trim(raw);
+    if (s.empty()) return false;
+    bool wasHttps = false, wasHttp = false;
+    std::string auth = stripScheme(s, &wasHttps, &wasHttp);
+    size_t slash = auth.find('/');
+    if (slash != std::string::npos) auth = auth.substr(0, slash);
+    auth = trim(auth);
+    if (auth.empty()) return false;
+
+    int parsedPort = -1;
+    size_t col = auth.rfind(':');
+    if (col != std::string::npos) {
+        int p = atoi(auth.substr(col + 1).c_str());
+        if (p > 0 && p < 65536) {
+            parsedPort = p;
+            auth = trim(auth.substr(0, col));
+        }
+    }
+    if (auth.empty()) return false;
+
+    std::string lowAuth = toLower(auth);
+    if (parsedPort <= 0) {
+        if (wasHttps) parsedPort = 443;
+        else if (wasHttp) parsedPort = 80;
+        else if (lowAuth.size() >= 13 && lowAuth.compare(lowAuth.size() - 13, 13, ".onrender.com") == 0)
+            parsedPort = 443;
+        else
+            parsedPort = defaultPort;
+    }
+
+    bool https = wasHttps || parsedPort == 443;
+    outHost = https ? ("https://" + auth) : auth;
+    outPort = parsedPort;
+    return true;
+}
+
 #ifndef __3DS__
 bool ensureInit(std::string& err) {
     err = i18n::kErrNetPcBuild;
@@ -84,32 +190,56 @@ bool httpDownloadFile(const std::string&, int, const std::string&, const std::st
 
 static u32* g_socBuf = nullptr;
 static bool g_socReady = false;
+static bool g_curlReady = false;
+static LightLock g_netLock;
+static bool g_netLockInit = false;
 static const u32 kSocBufSize = 0x40000;  // 256 KB page-aligned, light enough for Old 3DS XL
 
 bool ensureInit(std::string& err) {
-    if (g_socReady) return true;
-    g_socBuf = (u32*)memalign(0x1000, kSocBufSize);
-    if (!g_socBuf) {
-        err = i18n::kErrNetMem;
-        return false;
+    if (!g_netLockInit) {
+        LightLock_Init(&g_netLock);
+        g_netLockInit = true;
     }
-    Result r = socInit(g_socBuf, kSocBufSize);
-    if (R_FAILED(r)) {
-        free(g_socBuf);
-        g_socBuf = nullptr;
-        err = i18n::kErrNetWifiSoc;
-        return false;
+    LightLock_Lock(&g_netLock);
+    if (!g_socReady) {
+        g_socBuf = (u32*)memalign(0x1000, kSocBufSize);
+        if (!g_socBuf) {
+            LightLock_Unlock(&g_netLock);
+            err = i18n::kErrNetMem;
+            return false;
+        }
+        Result r = socInit(g_socBuf, kSocBufSize);
+        if (R_FAILED(r)) {
+            free(g_socBuf);
+            g_socBuf = nullptr;
+            LightLock_Unlock(&g_netLock);
+            err = i18n::kErrNetWifiSoc;
+            return false;
+        }
+        g_socReady = true;
     }
-    g_socReady = true;
+    if (!g_curlReady) {
+        if (curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK) {
+            g_curlReady = true;
+        }
+    }
+    LightLock_Unlock(&g_netLock);
     return true;
 }
 
 void shutdown() {
-    if (!g_socReady) return;
-    socExit();
-    free(g_socBuf);
-    g_socBuf = nullptr;
-    g_socReady = false;
+    if (g_netLockInit) LightLock_Lock(&g_netLock);
+    if (g_curlReady) {
+        curl_global_cleanup();
+        g_curlReady = false;
+    }
+    if (g_socReady) {
+        socExit();
+        free(g_socBuf);
+        g_socBuf = nullptr;
+        g_socReady = false;
+    }
+    if (g_netLockInit) LightLock_Unlock(&g_netLock);
 }
 
 static bool setNonBlock(int fd, bool on) {
@@ -249,19 +379,6 @@ static ssize_t recvTimeout(int fd, void* buf, size_t len, int timeoutMs, std::at
     }
 }
 
-static std::string toLower(std::string s) {
-    for (char& c : s) c = (char)tolower((unsigned char)c);
-    return s;
-}
-
-static std::string trim(std::string s) {
-    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n'))
-        s.erase(s.begin());
-    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n'))
-        s.pop_back();
-    return s;
-}
-
 static bool parseHeaders(const std::string& head, int& status,
                          std::map<std::string, std::string>& headers) {
     status = 0;
@@ -285,6 +402,243 @@ static bool parseHeaders(const std::string& head, int& status,
         }
     }
     return status > 0;
+}
+
+struct CurlBufCtx {
+    std::vector<uint8_t>* body;
+    size_t maxBytes;
+    bool overflow = false;
+};
+
+struct CurlHdrCtx {
+    std::map<std::string, std::string>* headers;
+    int status = 0;
+};
+
+struct CurlFileCtx {
+    FILE* f = nullptr;
+    std::atomic<uint64_t>* doneBytes = nullptr;
+    std::atomic<uint64_t>* totalBytes = nullptr;
+    std::atomic<bool>* cancel = nullptr;
+    CurlHdrCtx* hdrCtx = nullptr;
+    uint64_t written = 0;
+    bool sdErr = false;
+    bool sdFull = false;
+};
+
+static size_t curlHeaderCb(char* buffer, size_t size, size_t nitems, void* userdata) {
+    size_t total = size * nitems;
+    CurlHdrCtx* ctx = (CurlHdrCtx*)userdata;
+    std::string line(buffer, total);
+    while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+    if (line.rfind("HTTP/", 0) == 0) {
+        if (ctx->headers) ctx->headers->clear();
+        size_t sp = line.find(' ');
+        ctx->status = (sp != std::string::npos) ? atoi(line.c_str() + sp + 1) : 0;
+        return total;
+    }
+    size_t col = line.find(':');
+    if (col != std::string::npos && ctx->headers) {
+        std::string k = toLower(trim(line.substr(0, col)));
+        std::string v = trim(line.substr(col + 1));
+        (*ctx->headers)[k] = v;
+        if (ctx->status == 200 && k == "content-length") {
+            // Leave final handling to download context if needed.
+        }
+    }
+    return total;
+}
+
+static size_t curlWriteBufCb(char* ptr, size_t size, size_t nmemb, void* userdata) {
+    size_t total = size * nmemb;
+    CurlBufCtx* ctx = (CurlBufCtx*)userdata;
+    if (ctx->body->size() + total > ctx->maxBytes) {
+        ctx->overflow = true;
+        return 0;
+    }
+    ctx->body->insert(ctx->body->end(), (uint8_t*)ptr, (uint8_t*)ptr + total);
+    return total;
+}
+
+static size_t curlWriteFileCb(char* ptr, size_t size, size_t nmemb, void* userdata) {
+    size_t total = size * nmemb;
+    CurlFileCtx* ctx = (CurlFileCtx*)userdata;
+    if (ctx->cancel && ctx->cancel->load()) return 0;
+    if (ctx->hdrCtx && ctx->hdrCtx->status >= 300) {
+        // Consume non-200 / redirect bodies without polluting the .cbz file on SD.
+        return total;
+    }
+    if (fwrite(ptr, 1, total, ctx->f) != total) {
+        ctx->sdErr = true;
+        ctx->sdFull = true;
+        return 0;
+    }
+    ctx->written += total;
+    if (ctx->doneBytes) *ctx->doneBytes = ctx->written;
+    return total;
+}
+
+static int curlXferCb(void* userdata, curl_off_t dltotal, curl_off_t, curl_off_t, curl_off_t) {
+    CurlFileCtx* ctx = (CurlFileCtx*)userdata;
+    if (ctx->cancel && ctx->cancel->load()) return 1;
+    if (dltotal > 0 && ctx->totalBytes && ctx->totalBytes->load() == 0 && ctx->hdrCtx && ctx->hdrCtx->status == 200) {
+        *ctx->totalBytes = (uint64_t)dltotal;
+    }
+    return 0;
+}
+
+static void applyTlsOpts(CURL* c) {
+    // Same 3DS homebrew mbedTLS 2.28.8 setting as nh_direct: TLS 1.2 encryption without
+    // strict RTC/system-CA checks that fail on unconfigured 3DS clocks.
+    curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(c, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
+}
+
+static bool curlHttpGet(const std::string& host, int port, const std::string& path,
+                        std::vector<uint8_t>& outBody, std::map<std::string, std::string>& outHeaders,
+                        int& outStatus, std::string& err, int timeoutMs, size_t maxBytes) {
+    if (!g_curlReady) {
+        err = i18n::kErrCurlInit;
+        return false;
+    }
+    CURL* c = curl_easy_init();
+    if (!c) {
+        err = i18n::kErrCurlInitShort;
+        return false;
+    }
+    std::string url = buildBaseUrl(host, port) + path;
+    CurlBufCtx bctx{&outBody, maxBytes, false};
+    CurlHdrCtx hctx{&outHeaders, 0};
+    char errbuf[CURL_ERROR_SIZE] = {0};
+
+    curl_easy_setopt(c, CURLOPT_ERRORBUFFER, errbuf);
+    curl_easy_setopt(c, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(c, CURLOPT_USERAGENT, "MangaDS-3DS/1.0");
+    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(c, CURLOPT_MAXREDIRS, 4L);
+    curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, curlHeaderCb);
+    curl_easy_setopt(c, CURLOPT_HEADERDATA, &hctx);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, curlWriteBufCb);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, &bctx);
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, (long)std::min(timeoutMs, 25000));
+    curl_easy_setopt(c, CURLOPT_TIMEOUT_MS, (long)timeoutMs);
+    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+    applyTlsOpts(c);
+
+    CURLcode rc = curl_easy_perform(c);
+    long code = 0;
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+    curl_easy_cleanup(c);
+
+    if (bctx.overflow) {
+        outBody.clear();
+        err = i18n::kErrNetRespTooBig;
+        return false;
+    }
+    if (rc != CURLE_OK) {
+        outBody.clear();
+        if (rc == CURLE_OPERATION_TIMEDOUT) {
+            err = i18n::kErrNetRespTimeout;
+        } else {
+            std::string det = errbuf[0] ? std::string(errbuf) : std::string(curl_easy_strerror(rc));
+            err = std::string(i18n::kErrNetShortPrefix) + std::to_string((int)rc) + "): " + det;
+        }
+        return false;
+    }
+    outStatus = (int)(code ? code : hctx.status);
+    if (outStatus <= 0) {
+        err = i18n::kErrNetBadHttp;
+        return false;
+    }
+    return true;
+}
+
+static bool curlDownloadFile(const std::string& host, int port, const std::string& path,
+                             const std::string& tmpPath, std::atomic<uint64_t>& doneBytes,
+                             std::atomic<uint64_t>& totalBytes, std::atomic<bool>& cancel,
+                             std::map<std::string, std::string>& outHeaders, std::string& err,
+                             int timeoutMs) {
+    if (!g_curlReady) {
+        err = i18n::kErrCurlInit;
+        return false;
+    }
+    FILE* f = fopen(tmpPath.c_str(), "wb");
+    if (!f) {
+        err = i18n::kErrSdWrite;
+        return false;
+    }
+    setvbuf(f, nullptr, _IOFBF, 65536);
+
+    CURL* c = curl_easy_init();
+    if (!c) {
+        fclose(f);
+        remove(tmpPath.c_str());
+        err = i18n::kErrCurlInitShort;
+        return false;
+    }
+
+    std::string url = buildBaseUrl(host, port) + path;
+    CurlHdrCtx hctx{&outHeaders, 0};
+    CurlFileCtx fctx{f, &doneBytes, &totalBytes, &cancel, &hctx, 0, false, false};
+    char errbuf[CURL_ERROR_SIZE] = {0};
+
+    curl_easy_setopt(c, CURLOPT_ERRORBUFFER, errbuf);
+    curl_easy_setopt(c, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(c, CURLOPT_USERAGENT, "MangaDS-3DS/1.0");
+    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(c, CURLOPT_MAXREDIRS, 4L);
+    curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, curlHeaderCb);
+    curl_easy_setopt(c, CURLOPT_HEADERDATA, &hctx);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, curlWriteFileCb);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, &fctx);
+    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, curlXferCb);
+    curl_easy_setopt(c, CURLOPT_XFERINFODATA, &fctx);
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, 25000L);
+    curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+    curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, (long)std::max(25, timeoutMs / 1000));
+    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+    applyTlsOpts(c);
+
+    CURLcode rc = curl_easy_perform(c);
+    long code = 0;
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+    curl_easy_cleanup(c);
+
+    bool closeOk = (fclose(f) == 0);
+    int status = (int)(code ? code : hctx.status);
+    auto clIt = outHeaders.find("content-length");
+    uint64_t expected = (clIt != outHeaders.end()) ? strtoull(clIt->second.c_str(), nullptr, 10) : 0;
+    if (expected > 0 && totalBytes.load() == 0 && status == 200) totalBytes = expected;
+
+    bool ok = true;
+    if (cancel.load()) {
+        ok = false;
+        err = i18n::kStoreDlCancelled;
+    } else if (fctx.sdErr) {
+        ok = false;
+        err = fctx.sdFull ? i18n::kErrNetSdFull : i18n::kErrNetSdWriteErr;
+    } else if (rc != CURLE_OK) {
+        ok = false;
+        if (rc == CURLE_OPERATION_TIMEDOUT) {
+            err = i18n::kErrNetDlTimeout;
+        } else {
+            std::string det = errbuf[0] ? std::string(errbuf) : std::string(curl_easy_strerror(rc));
+            err = std::string(i18n::kErrNetShortPrefix) + std::to_string((int)rc) + "): " + det;
+        }
+    } else if (status != 200) {
+        ok = false;
+        err = status ? i18n::storeServerHttpErr(status) : std::string(i18n::kErrNetBadHttp);
+    } else if (!closeOk) {
+        ok = false;
+        err = i18n::kErrNetSdClose;
+    } else if (expected > 0 && fctx.written != expected) {
+        ok = false;
+        err = i18n::kErrNetDlIncomplete;
+    }
+    if (!ok) remove(tmpPath.c_str());
+    return ok;
 }
 
 static bool readHttpHead(int fd, std::string& outHead, std::string& outLeftover, int timeoutMs,
@@ -366,6 +720,9 @@ bool httpGet(const std::string& host, int port, const std::string& path,
     outHeaders.clear();
     outStatus = 0;
     if (!ensureInit(err)) return false;
+    if (isHttpsHost(host, port)) {
+        return curlHttpGet(host, port, path, outBody, outHeaders, outStatus, err, timeoutMs, maxBytes);
+    }
 
     int fd = connectHost(host, port, std::min(timeoutMs, 3500), err);
     if (fd < 0) return false;
@@ -437,6 +794,10 @@ bool httpDownloadFile(const std::string& host, int port, const std::string& path
     totalBytes = 0;
     outHeaders.clear();
     if (!ensureInit(err)) return false;
+    if (isHttpsHost(host, port)) {
+        return curlDownloadFile(host, port, path, tmpPath, doneBytes, totalBytes, cancel,
+                                outHeaders, err, timeoutMs);
+    }
 
     int fd = connectHost(host, port, 4000, err);
     if (fd < 0) return false;

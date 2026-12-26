@@ -1,6 +1,6 @@
 #pragma once
-// Minimal plain-HTTP + UDP LAN discovery client for the MangaDS Wi-Fi Store.
-// Keeps TLS and heavy JSON off the 3DS; the companion PC server handles external sources.
+// HTTP / HTTPS + UDP LAN discovery client for the MangaDS Wi-Fi & Cloud Store.
+// Keeps LAN plain-HTTP on fast TCP sockets and routes HTTPS/TLS requests through libcurl.
 #include <atomic>
 #include <cstdint>
 #include <map>
@@ -14,6 +14,12 @@ void shutdown();
 
 std::string urlEncode(const std::string& s);
 std::string urlDecode(const std::string& s);
+
+// Endpoint parsing & classification helpers shared with store config / UI.
+bool parseEndpoint(const std::string& raw, std::string& outHost, int& outPort, int defaultPort = 8787);
+bool isHttpsHost(const std::string& host, int port);
+bool isRemoteHost(const std::string& host, int port);
+std::string buildBaseUrl(const std::string& host, int port);
 
 // Broadcasts MANGADS_DISCOVER over the local Wi-Fi subnet and returns the server IP/port.
 bool discover(int discPort, std::string& outHost, int& outPort, int timeoutMs = 1500);

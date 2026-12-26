@@ -13,5 +13,6 @@ __pycache__/
 store_server/launcher_rs/target/
 store_server/cache/
 store_server/pinned_urls.json
+store_server/store_config.json
 tools/build_meta.json
 MangaDS_Store.lnk

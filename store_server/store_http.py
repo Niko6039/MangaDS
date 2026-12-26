@@ -242,6 +242,8 @@ class StoreHandler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/cover/"):
+            if not self._require_auth(qs):
+                return
             eid = path[len("/cover/"):].strip("/")
             small = (qs.get("small") or ["0"])[0] == "1"
             jpg = backend.get_cover(eid, small=small)

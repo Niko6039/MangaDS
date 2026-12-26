@@ -223,7 +223,9 @@ class BuildGuiWindow(QMainWindow):
         sl.addWidget(sec2)
 
         self.store_url_edit = QLineEdit()
-        self.store_url_edit.setPlaceholderText("Opzionale: IP/URL del tuo PC Server (es. http://192.168.0.198:8787)")
+        self.store_url_edit.setPlaceholderText(
+            "Opzionale: IP PC LAN o URL HTTPS Render (es. http://192.168.0.198:8787 o https://tuo-store.onrender.com)"
+        )
         r_url = QHBoxLayout()
         l_url = QLabel("URL Store Server:")
         l_url.setFixedWidth(210)
@@ -496,7 +498,11 @@ class BuildGuiWindow(QMainWindow):
         self.build_btn.setEnabled(False)
 
         self._thread = QThread(self)
-        self._worker = BuildWorker(lang=code, store_password=self.store_pass_edit.text())
+        self._worker = BuildWorker(
+            lang=code,
+            store_password=self.store_pass_edit.text(),
+            store_url=self.store_url_edit.text().strip(),
+        )
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.log.connect(self.log_box.appendPlainText)

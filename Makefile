@@ -56,6 +56,9 @@ export MANGADS_LANG
 MANGADS_STORE_PW_HEX	?=
 export MANGADS_STORE_PW_HEX
 
+MANGADS_STORE_URL_HEX	?=
+export MANGADS_STORE_URL_HEX
+
 LANG_NORM	:=	$(strip $(MANGADS_LANG))
 ifneq (,$(filter en EN,$(LANG_NORM)))
 LANG_DEF	:=	-DMANGADS_LANG_EN
@@ -70,11 +73,16 @@ ifneq (,$(strip $(MANGADS_STORE_PW_HEX)))
 PW_DEF		:=	-DMANGADS_STORE_PW_HEX=\"$(strip $(MANGADS_STORE_PW_HEX))\"
 endif
 
+URL_DEF		:=
+ifneq (,$(strip $(MANGADS_STORE_URL_HEX)))
+URL_DEF		:=	-DMANGADS_STORE_URL_HEX=\"$(strip $(MANGADS_STORE_URL_HEX))\"
+endif
+
 CFLAGS	:=	-g -Wall -Os -mword-relocations \
 			-ffunction-sections -fdata-sections \
 			$(ARCH)
 
-CFLAGS	+=	$(INCLUDE) -D__3DS__ $(LANG_DEF) $(PW_DEF)
+CFLAGS	+=	$(INCLUDE) -D__3DS__ $(LANG_DEF) $(PW_DEF) $(URL_DEF)
 
 CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++17
 

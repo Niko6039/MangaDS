@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import socket
 from dataclasses import dataclass, field
@@ -127,6 +128,31 @@ def normalize_pinned_url(raw: str) -> Optional[Tuple[str, str]]:
     return None
 
 
+def is_cloud_mode() -> bool:
+    return bool(
+        (os.environ.get("RENDER") or "").strip().lower() in ("1", "true", "yes")
+        or (os.environ.get("MANGADS_CLOUD_MODE") or "").strip().lower() in ("1", "true", "yes", "on")
+    )
+
+
+def apply_runtime_env_overrides(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Applica variabili d'ambiente cloud/Render (PORT, MANGADS_STORE_PASSWORD, ecc.) sopra la config."""
+    env_port = (os.environ.get("PORT") or "").strip()
+    if env_port.isdigit() and 1 <= int(env_port) <= 65535:
+        cfg["port"] = int(env_port)
+    if "MANGADS_STORE_PASSWORD" in os.environ:
+        cfg["store_password"] = os.environ["MANGADS_STORE_PASSWORD"]
+    env_lang = (os.environ.get("MANGADS_STORE_LANG") or "").strip().lower()
+    if env_lang in ("it", "en", "fr"):
+        cfg["store_lang"] = env_lang
+        cfg["mangadex_langs"] = [env_lang]
+    if is_cloud_mode():
+        cfg["local_dirs"] = []
+        cfg["download_workers"] = min(2, max(1, int(cfg.get("download_workers", 2))))
+        cfg["max_page_width"] = min(1000, max(480, int(cfg.get("max_page_width", 1000))))
+    return cfg
+
+
 def load_config(path: Path = CONFIG_PATH) -> Dict[str, Any]:
     defaults: Dict[str, Any] = dict(PORTABLE_STORE_CONFIG_DEFAULTS)
     defaults["enabled_sites"] = dict(DEFAULT_ENABLED_SITES)
@@ -138,10 +164,10 @@ def load_config(path: Path = CONFIG_PATH) -> Dict[str, Any]:
                 defaults["enabled_sites"] = merge_enabled_sites(loaded.get("enabled_sites"))
         except Exception as exc:
             print(f"[AVVISO] Errore lettura {path}: {exc}")
-    else:
+    elif not is_cloud_mode():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(defaults, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    return defaults
+    return apply_runtime_env_overrides(defaults)
 
 
 def read_store_config_password(path: Path = CONFIG_PATH) -> str:
