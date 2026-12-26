@@ -5,8 +5,8 @@
 #include <jerror.h>
 #define UNUSED_PART(name) void name(j_common_ptr cinfo) { ERREXIT(cinfo, JERR_NOT_COMPILED); }
 #define NO_SIMD(name) int name(void) { return 0; }
-/* Only libjpeg calls this, for an environment variable that a console never has. */
-int sscanf(const char* s, const char* format, ...) { (void)s; (void)format; return 0; }
+/* Real sscanf from newlib is required by libctru inet_pton() (used by libcurl CURLOPT_RESOLVE)
+ * and by Store UDP discovery / progress parsing. */
 UNUSED_PART(j12init_1pass_quantizer)
 UNUSED_PART(j12init_2pass_quantizer)
 UNUSED_PART(j12init_c_coef_controller)

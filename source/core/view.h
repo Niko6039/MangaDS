@@ -21,4 +21,5 @@ void shrinkTo(const Bitmap& from, int w, int h, Bitmap& out);
 
 // Smooth, freely scaled view of an Upright or Sideways page on the top screen. (cx, cy) is the page point
 // shown in the middle, and scale is screen pixels per page pixel.
-void drawCamera(uint8_t* fb, bool wide, const Bitmap& page, float cx, float cy, float scale);
+void drawCamera(uint8_t* fb, bool wide, const Bitmap& page, float cx, float cy, float scale,
+                bool crisp = false);

@@ -31,7 +31,7 @@ void App::start() {
     progress.load();
     worker.start();
     sound.start();
-    push(makeLibrary(*this));
+    push(makeHome(*this));
 }
 
 void App::stop() {
@@ -105,8 +105,8 @@ std::string sizeText(uint64_t bytes) {
     return std::to_string(tenths / 10) + "." + std::to_string(tenths % 10) + " MB";
 }
 
-std::string countText(int n, const char* one) {
-    return std::to_string(n) + " " + one + (n == 1 ? "" : "s");
+std::string countText(int n, const char* one, const char* many) {
+    return std::to_string(n) + " " + (n == 1 ? one : many);
 }
 
 void drawDots(Canvas& c, int x, int y, int count, int done, int total, Color on, Color off) {

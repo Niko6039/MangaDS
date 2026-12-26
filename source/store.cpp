@@ -16,9 +16,15 @@ struct Field {
 static const Field kFields[] = {
     {"light", &Settings::light, nullptr, 1},     {"animate", &Settings::animate, nullptr, 1},
     {"ltr", &Settings::leftToRight, nullptr, 1}, {"wide", &Settings::wide, nullptr, 1},
+    {"panelFrame", &Settings::panelFrame, nullptr, 1}, {"panelOverlay", &Settings::panelOverlay, nullptr, 1},
+    {"panelZoomStops", &Settings::panelZoomStops, nullptr, 1},
+    {"panelSens", nullptr, &Settings::panelSens, 2},   {"panelPaper", nullptr, &Settings::panelPaper, 2},
+    {"panelGap", nullptr, &Settings::panelGap, 2},     {"panelZoom", nullptr, &Settings::panelZoom, 4},
+    {"panelBleed", nullptr, &Settings::panelBleed, 3}, {"panelRes", nullptr, &Settings::panelRes, 2},
     {"hinted", nullptr, &Settings::hinted, 2},   {"view", nullptr, &Settings::view, 3},
     {"zoom", nullptr, &Settings::zoom, 2},       {"music", nullptr, &Settings::music, 5},
     {"sounds", nullptr, &Settings::sounds, 5},   {"mode", nullptr, &Settings::mode, 2},
+    {"storeSeason", nullptr, &Settings::storeSeason, 4},
 };
 
 void Settings::load() {

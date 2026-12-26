@@ -1,6 +1,7 @@
 // Cover shelf: folders and books on the bottom screen, details on the top one.
 #include "../core/library.h"
 #include "app.h"
+#include "home_art.h"
 #include <algorithm>
 #include <cstdlib>
 #include <set>
@@ -11,9 +12,22 @@ const int kViewY = 26, kViewH = 184, kFootY = 210;
 const int kPanel = 168;  // where the slanted cover panel ends on the top screen
 const Color kInk = {18, 32, 42};
 
+static bool isNhFolderName(const std::string& name) {
+    std::string low;
+    low.reserve(name.size());
+    for (unsigned char c : name) low += (char)tolower(c);
+    return low == "nhentai";
+}
+
 class Library : public Screen {
 public:
-    explicit Library(App& app) : Screen(app), dir_(plat::kMangaDir) { refresh(""); }
+    explicit Library(App& app, bool nhentaiOnly = false)
+        : Screen(app),
+          nhentaiOnly_(nhentaiOnly),
+          rootDir_(nhentaiOnly ? (std::string(plat::kMangaDir) + "/nHentai") : std::string(plat::kMangaDir)),
+          dir_(rootDir_) {
+        refresh("");
+    }
     int update(const Input& in) override;
     void draw(Canvas& top, Canvas& bottom) override;
     bool music() const override { return true; }
@@ -31,6 +45,7 @@ private:
     void options();
     void pickFolder(const std::vector<std::string>& books);
     void rename();
+    void confirmDelete();
     void shrink(const std::vector<std::string>& books);
     void shrinkCustom(const std::vector<std::string>& books);
     void shrinkWith(const std::vector<std::string>& books, ShrinkOptions opt);
@@ -39,6 +54,8 @@ private:
     void drawTile(Canvas& c, int i, int x, int y);
     void drawTop(Canvas& c);
 
+    bool nhentaiOnly_ = false;
+    std::string rootDir_;
     std::string dir_;
     std::vector<Item> items_;
     std::set<std::string> marks_;
@@ -71,6 +88,11 @@ void Library::refresh(const std::string& want) {
     app.worker.clearQueue();
     app.worker.trim();
     items_ = listFolder(dir_);
+    if (!nhentaiOnly_ && dir_ == rootDir_) {
+        items_.erase(std::remove_if(items_.begin(), items_.end(),
+                                    [](const Item& it) { return it.folder && isNhFolderName(it.name); }),
+                     items_.end());
+    }
     std::set<std::string> still;
     int found = std::min(sel_, std::max(0, (int)items_.size() - 1));
     for (size_t i = 0; i < items_.size(); i++) {
@@ -139,12 +161,12 @@ void Library::moveTo(const std::vector<std::string>& books, const std::string& d
     marks_.clear();
     refresh("");
     if (!err.empty()) app.toast(err, App::kProblem);
-    else app.toast("Moved " + countText(moved, "book"));
+    else app.toast("Spostati: " + countText(moved, "libro", "libri"));
 }
 
 void Library::newFolder(const std::vector<std::string>& thenMove) {
     std::string name, path, err;
-    if (!plat::askText("Folder name", "", name)) return;
+    if (!plat::askText("Nome cartella", "", name)) return;
     if (!createFolder(dir_, name, path, err)) {
         app.toast(err, App::kProblem);
     } else if (!thenMove.empty()) {
@@ -152,14 +174,14 @@ void Library::newFolder(const std::vector<std::string>& thenMove) {
         refresh(path);
     } else {
         refresh(path);
-        app.toast("Folder created");
+        app.toast("Cartella creata");
     }
 }
 
 void Library::rename() {
     const Item* it = current();
     std::string name, path, err;
-    if (!it || !plat::askText("New name", it->name, name)) return;
+    if (!it || !plat::askText("Nuovo nome", it->name, name)) return;
     Item old = *it;
     if (!renameItem(old, name, path, err)) {
         app.toast(err, App::kProblem);
@@ -172,25 +194,64 @@ void Library::rename() {
         Worker::rekeyCache(old.key, key);
     }
     refresh(path);
-    app.toast("Renamed");
+    app.toast("Rinominato");
+}
+
+void Library::confirmDelete() {
+    std::vector<Item> targets;
+    if (!marks_.empty()) {
+        for (const auto& it : items_)
+            if (marks_.count(it.path)) targets.push_back(it);
+    } else if (const Item* it = current()) {
+        targets.push_back(*it);
+    }
+    if (targets.empty()) return;
+
+    std::string title = targets.size() == 1 ? targets[0].name
+                                            : countText((int)targets.size(), "libro", "libri");
+    std::string note = targets.size() == 1 && targets[0].folder
+                           ? "Elimina la cartella e tutto il suo contenuto dalla SD."
+                           : "L'eliminazione dalla SD è definitiva.";
+    app.push(new Sheet(app, "Eliminare " + title + "?", note,
+                       {{"Elimina", [this, targets] {
+                             int removed = 0;
+                             std::string err;
+                             for (const auto& it : targets) {
+                                 if (deleteItem(it, err)) {
+                                     if (it.key) Worker::dropCache(it.key);
+                                     removed++;
+                                 } else {
+                                     break;
+                                 }
+                             }
+                             marks_.clear();
+                             refresh("");
+                             if (!err.empty()) app.toast(err, App::kProblem);
+                             else if (removed == 1) app.toast("Eliminato");
+                             else app.toast("Eliminati: " + countText(removed, "elemento", "elementi"));
+                         }, nullptr},
+                        {"Annulla", nullptr, nullptr}}));
 }
 
 void Library::pickFolder(const std::vector<std::string>& books) {
     std::vector<std::string> folders;
-    std::string root = plat::kMangaDir;
+    std::string root = rootDir_;
+    std::string nhPrefix = std::string(plat::kMangaDir) + "/nHentai";
     listAllFolders(root, 4, folders);
     std::vector<Sheet::Row> rows;
-    rows.push_back({"+ New folder", [this, books] { newFolder(books); }, nullptr});
-    if (dir_ != root) rows.push_back({"Library (no folder)", [this, books, root] { moveTo(books, root); }, nullptr});
-    for (auto& f : folders)
-        if (f != dir_)
-            rows.push_back({f.substr(root.size() + 1), [this, books, f] { moveTo(books, f); }, nullptr});
-    app.push(new Sheet(app, "Move " + countText((int)books.size(), "book"), "", rows));
+    rows.push_back({"+ Nuova cartella", [this, books] { newFolder(books); }, nullptr});
+    if (dir_ != root) rows.push_back({nhentaiOnly_ ? "Libreria Extra (radice)" : "Libreria (radice)", [this, books, root] { moveTo(books, root); }, nullptr});
+    for (auto& f : folders) {
+        if (f == dir_) continue;
+        if (!nhentaiOnly_ && (f == nhPrefix || f.rfind(nhPrefix + "/", 0) == 0)) continue;
+        rows.push_back({f.substr(root.size() + 1), [this, books, f] { moveTo(books, f); }, nullptr});
+    }
+    app.push(new Sheet(app, "Sposta " + countText((int)books.size(), "libro", "libri"), "", rows));
 }
 
 void Library::shrink(const std::vector<std::string>& books) {
     if (books.empty()) {
-        app.toast("This folder has no books", App::kProblem);
+        app.toast("Questa cartella è vuota", App::kProblem);
         return;
     }
     // Expected sizes, as far as the page counts are known from the covers.
@@ -215,8 +276,8 @@ void Library::shrink(const std::vector<std::string>& books) {
         if (guess && guess < size && guess < 2u << 20) hint = "\xc2\xb7 " + sizeText(guess);
         rows.push_back({l.name, [this, books, o] { shrinkWith(books, o); }, nullptr, nullptr, hint});
     }
-    rows.push_back({"Custom", [this, books] { shrinkCustom(books); }, nullptr});
-    app.push(new Sheet(app, "Make smaller", pages > 0 ? "Now " + sizeText(size) + ". The sizes below are estimates." : "From gentle to strong.", rows));
+    rows.push_back({"Personalizzato", [this, books] { shrinkCustom(books); }, nullptr});
+    app.push(new Sheet(app, "Riduci dimensioni", pages > 0 ? "Ora " + sizeText(size) + ". Le misure qui sotto sono stime." : "Da leggero a massimo.", rows));
 }
 
 void Library::shrinkCustom(const std::vector<std::string>& books) {
@@ -227,12 +288,12 @@ void Library::shrinkCustom(const std::vector<std::string>& books) {
         while (i < n && list[i] != v) i++;
         v = list[i + 1 < n ? i + 1 : 0];
     };
-    app.push(new Sheet(app, "Custom", "",
-                       {{"Page width", [&o, step] { step(o.width, widths, 6); },
-                         [&o] { return o.width ? std::to_string(o.width) + " px" : std::string("Keep"); }},
-                        {"Picture quality", [&o, step] { step(o.quality, qualities, 7); }, [&o] { return std::to_string(o.quality); }},
-                        {"Colour pages", [&o] { o.gray = !o.gray; }, [&o] { return std::string(o.gray ? "Black and white" : "Keep colour"); }},
-                        {"Start", [this, books] { shrinkWith(books, custom_); }, nullptr}}));
+    app.push(new Sheet(app, "Personalizzato", "",
+                       {{"Larghezza pagina", [&o, step] { step(o.width, widths, 6); },
+                         [&o] { return o.width ? std::to_string(o.width) + " px" : std::string("Originale"); }},
+                        {"Qualità immagine", [&o, step] { step(o.quality, qualities, 7); }, [&o] { return std::to_string(o.quality); }},
+                        {"Pagine a colori", [&o] { o.gray = !o.gray; }, [&o] { return std::string(o.gray ? "Bianco e nero" : "Mantieni colori"); }},
+                        {"Avvia", [this, books] { shrinkWith(books, custom_); }, nullptr}}));
 }
 
 void Library::shrinkWith(const std::vector<std::string>& books, ShrinkOptions opt) {
@@ -244,11 +305,11 @@ void Library::shrinkWith(const std::vector<std::string>& books, ShrinkOptions op
             refresh("");
         }));
     };
-    app.push(new Sheet(app, "Keep the originals?",
-                       "Replacing deletes each original from the SD card after its small copy is checked.",
-                       {{"Keep both", [go] { go(false); }, nullptr},
-                        {"Replace originals", [go] { go(true); }, nullptr},
-                        {"Cancel", nullptr, nullptr}}));
+    app.push(new Sheet(app, "Tenere gli originali?",
+                       "Sostituire elimina ogni originale dalla SD dopo il controllo della copia ridotta.",
+                       {{"Tieni entrambi", [go] { go(false); }, nullptr},
+                        {"Sostituisci originali", [go] { go(true); }, nullptr},
+                        {"Annulla", nullptr, nullptr}}));
 }
 
 void Library::options() {
@@ -258,15 +319,16 @@ void Library::options() {
     std::vector<Sheet::Row> rows;
     std::string title = it->name;
     if (!marks_.empty()) {
-        title = countText((int)marks_.size(), "book") + " marked";
+        title = countText((int)marks_.size(), "libro segnato", "libri segnati");
     } else {
-        rows.push_back({"Open", [this] { open(); }, nullptr});
-        rows.push_back({"Rename", [this] { rename(); }, nullptr});
+        rows.push_back({"Apri", [this] { open(); }, nullptr});
+        rows.push_back({"Rinomina", [this] { rename(); }, nullptr});
     }
     if (!marks_.empty() || !it->folder)
-        rows.push_back({"Move to folder", [this, books] { pickFolder(books); }, nullptr});
-    rows.push_back({"Make smaller", [this, books] { shrink(books); }, nullptr});
-    if (!marks_.empty()) rows.push_back({"Clear marks", [this] { marks_.clear(); }, nullptr});
+        rows.push_back({"Sposta in cartella", [this, books] { pickFolder(books); }, nullptr});
+    rows.push_back({"Riduci dimensioni", [this, books] { shrink(books); }, nullptr});
+    rows.push_back({"Elimina", [this] { confirmDelete(); }, nullptr});
+    if (!marks_.empty()) rows.push_back({"Deseleziona tutto", [this] { marks_.clear(); }, nullptr});
     app.push(new Sheet(app, title, "", rows));
 }
 
@@ -316,12 +378,15 @@ int Library::update(const Input& in) {
     int dirty = kNothing, n = (int)items_.size(), old = sel_;
     if (in.down & kA) { open(); return kBoth; }
     if (in.down & kB) {
-        if (!marks_.empty() || dir_ != plat::kMangaDir) app.sound.play(Sfx::Back);
+        app.sound.play(Sfx::Back);
         if (!marks_.empty()) {
             marks_.clear();
-        } else if (dir_ != plat::kMangaDir) {
+        } else if (dir_ != rootDir_) {
             std::string child = dir_;
             enter(parentOf(dir_), child, -320);
+        } else {
+            app.worker.clearQueue();
+            app.pop();
         }
         return kBoth;
     }
@@ -413,13 +478,27 @@ void Library::drawTop(Canvas& c) {
 
     const int x = kPanel + 18, w = 400 - x - 10;
     if (!it) {
-        bool root = dir_ == plat::kMangaDir;
-        c.slantFill(0, kPanel, t.tone);
-        c.slantFill(kPanel, kPanel + 5, t.accent);
-        c.text(titleFont, x, 40, root ? "No manga yet" : "Empty folder", t.text);
-        int y = 76;
-        for (auto& line : wrapText(bodyFont, root ? "Copy .cbz files to the /manga folder on your SD card, then open MangaDS again."
-                                                  : "Go back, mark books with Y, then press X to move them here.", w, 5)) {
+        bool root = dir_ == rootDir_;
+        Color ac = nhentaiOnly_ ? Color{186, 98, 245} : t.accent;
+        const std::vector<uint16_t>& art = libraryArt565();
+        if (art.size() == (size_t)kCoverW * kCoverH) {
+            c.slantImage(kPanel, kCoverW, kCoverH, art.data());
+        } else {
+            c.slantFill(0, kPanel, t.tone);
+        }
+        c.slantFill(kPanel, kPanel + 5, ac);
+        const char* emptyTitle = root ? (nhentaiOnly_ ? "Libreria Extra vuota" : "Nessun manga") : "Cartella vuota";
+        auto tlines = wrapText(titleFont, emptyTitle, w, 2);
+        int ty = tlines.size() > 1 ? 34 : 40;
+        for (const auto& line : tlines) {
+            c.text(titleFont, x, ty, line, t.text);
+            ty += 27;
+        }
+        int y = tlines.size() > 1 ? ty + 8 : 76;
+        const char* msg = root ? (nhentaiOnly_ ? "Scarica gallerie da Store Extra (pagina Manga Extra) oppure copia i .cbz in /manga/nHentai."
+                                               : "Copia i file .cbz nella cartella /manga della tua SD, poi riapri MangaDS.")
+                               : "Torna indietro, seleziona i libri con Y e premi X per spostarli qui.";
+        for (auto& line : wrapText(bodyFont, msg, w, 5)) {
             c.text(bodyFont, x, y, line, t.dim);
             y += 19;
         }
@@ -446,26 +525,26 @@ void Library::drawTop(Canvas& c) {
     }
     y += 6;
     if (it->folder) {
-        c.text(bodyFont, x, y, it->books ? countText(it->books, "book") : "No books inside", t.dim);
+        c.text(bodyFont, x, y, it->books ? countText(it->books, "libro", "libri") : "Nessun libro", t.dim);
         return;
     }
     std::string info = sizeText(it->size);
-    if (cover && cover->pages) info = countText(cover->pages, "page") + " \xc2\xb7 " + info;
+    if (cover && cover->pages) info = countText(cover->pages, "pagina", "pagine") + " \xc2\xb7 " + info;
     c.text(bodyFont, x, y, info, t.dim);
-    if (cover && cover->shrunk) c.text(bodyFont, x, y + 19, "Small version", t.dim);
+    if (cover && cover->shrunk) c.text(bodyFont, x, y + 19, "Versione ridotta", t.dim);
     if (cover && cover->bad && !cover->pages) {
-        c.text(bodyFont, x, y + 19, "This file can't be read", t.accent);
+        c.text(bodyFont, x, y + 19, "Impossibile leggere il file", t.accent);
         return;
     }
 
     const Progress::Mark* m = app.progress.find(it->key);
     if (m && m->pages > 0) {
         bool done = m->page + 1 >= m->pages;
-        c.text(bodyFont, x - 8, 192, done ? "Finished" : "Page " + std::to_string(m->page + 1) + " of " +
+        c.text(bodyFont, x - 8, 192, done ? "Completato" : "Pagina " + std::to_string(m->page + 1) + " di " +
                                             std::to_string(m->pages), t.text);
         drawDots(c, x - 4, 222, 20, m->page + 1, m->pages, t.accent, t.dim);
     } else {
-        c.text(bodyFont, x - 8, 212, "Not started", t.dim);
+        c.text(bodyFont, x - 8, 212, "Non iniziato", t.dim);
     }
 }
 
@@ -500,23 +579,27 @@ void Library::draw(Canvas& top, Canvas& c) {
         c.text(bodyFont, 10, 2, fitText(bodyFont, app.toastText(), 300),
                app.toastIsProblem() ? Color{255, 255, 255} : t.accent);
     } else {
-        bool root = dir_ == plat::kMangaDir;
-        std::string right = marks_.empty() ? "" : std::to_string(marks_.size()) + " marked";
+        bool root = dir_ == rootDir_;
+        std::string right = marks_.empty() ? "" : std::to_string(marks_.size()) + (marks_.size() == 1 ? " segnato" : " segnati");
         if (right.empty()) right = std::to_string(items_.size());
         int rw = textWidth(bodyFont, right), x = 10;
         if (!root) {
             c.fill({0, 0, 6, 24}, App::tint(baseName(dir_)));
-            c.text(bodyFont, x, 2, "B", t.accent);
+            c.text(bodyFont, x, 2, "B", nhentaiOnly_ ? Color{186, 98, 245} : t.accent);
             x += 16;
+        } else if (nhentaiOnly_) {
+            c.fill({0, 0, 6, 24}, {186, 98, 245});
+            x = 12;
         }
-        c.text(bodyFont, x, 2, fitText(bodyFont, root ? "Library" : baseName(dir_), 290 - rw - x), t.text);
+        std::string title = root ? (nhentaiOnly_ ? "Libreria Extra" : "Libreria") : baseName(dir_);
+        c.text(bodyFont, x, 2, fitText(bodyFont, title, 290 - rw - x), t.text);
         c.text(bodyFont, 310 - rw, 2, right, marks_.empty() ? t.dim : t.accent);
     }
 
     // Footer buttons, divided by the same slant as the cover panel.
     c.fill({0, kFootY, 320, 30}, t.raised);
     static const char* const keys[3] = {"X", "SELECT", "START"};
-    static const char* const names[3] = {"Options", "Folder+", "Settings"};
+    static const char* const names[3] = {"Opzioni", "Cart.+", "Impost."};
     for (int i = 0; i < 3; i++) {
         int x = i * 320 / 3;
         int kw = textWidth(bodyFont, keys[i]), w = kw + 6 + textWidth(bodyFont, names[i]);
@@ -528,7 +611,7 @@ void Library::draw(Canvas& top, Canvas& c) {
 }
 }  // namespace
 
-Screen* makeLibrary(App& app) { return new Library(app); }
+Screen* makeLibrary(App& app, bool nhentaiOnly) { return new Library(app, nhentaiOnly); }
 
 Screen* makeSettings(App& app) {
     auto toggle = [&app](bool Settings::*field) {
@@ -545,12 +628,12 @@ Screen* makeSettings(App& app) {
         app.settings.save();
     };
     auto mode = [&app]() -> std::string {
-        const char* name = app.performance() ? "Performance" : "Standard";
+        const char* name = app.performance() ? "Prestazioni" : "Standard";
         return app.settings.mode ? name : std::string("Auto: ") + name;
     };
     auto wide = [&app]() -> std::string {
-        if (!plat::console().wide) return "Not on 2DS";
-        if (app.performance()) return "Standard mode only";
+        if (!plat::console().wide) return "Non su 2DS";
+        if (app.performance()) return "Solo modo Standard";
         return app.settings.wide ? "800 px" : "400 px";
     };
     auto toggleWide = [&app] {
@@ -558,13 +641,78 @@ Screen* makeSettings(App& app) {
         app.settings.wide = !app.settings.wide;
         app.settings.save();
     };
-    return new Sheet(app, "Settings", std::string("Console: ") + plat::console().name,
-                     {{"Theme", toggle(&Settings::light), show(&Settings::light, "Light", "Dark")},
-                      {"Animations", toggle(&Settings::animate), show(&Settings::animate, "On", "Off")},
-                      {"Next page", toggle(&Settings::leftToRight), show(&Settings::leftToRight, "Right", "Left (manga)")},
-                      {"Music", nullptr, nullptr, &app.settings.music},
-                      {"Sounds", nullptr, nullptr, &app.settings.sounds},
-                      {"Mode", nextMode, mode},
-                      {"Top screen", toggleWide, wide},
-                      {"Quit MangaDS", [&app] { app.quit = true; }, nullptr}});
+    auto nextSeason = [&app] {
+        app.settings.storeSeason = (app.settings.storeSeason + 1) % 5;
+        app.settings.save();
+    };
+    auto seasonText = [&app]() -> std::string {
+        int v = app.settings.storeSeason;
+        if (v == 0) return std::string("Auto (") + seasonName(activeSeason(0)) + ")";
+        return seasonName(v - 1);
+    };
+    return new Sheet(app, "Impostazioni", std::string("Console: ") + plat::console().name,
+                     {{"Tema", toggle(&Settings::light), show(&Settings::light, "Chiaro", "Scuro")},
+                      {"Animazioni", toggle(&Settings::animate), show(&Settings::animate, "On", "Off")},
+                      {"Pagina successiva", toggle(&Settings::leftToRight), show(&Settings::leftToRight, "Destra", "Sinistra (manga)")},
+                      {"Musica", nullptr, nullptr, &app.settings.music},
+                      {"Suoni", nullptr, nullptr, &app.settings.sounds},
+                      {"Modalità", nextMode, mode},
+                      {"Schermo superiore", toggleWide, wide},
+                      {"Stagione Store", nextSeason, seasonText},
+                      {"Panels", [&app] { app.push(makePanelSettings(app)); }, nullptr, nullptr, "\xc2\xbb"},
+                      {"Esci da MangaDS", [&app] { app.quit = true; }, nullptr}});
+}
+
+Screen* makePanelSettings(App& app) {
+    auto toggle = [&app](bool Settings::*field) {
+        return [&app, field] {
+            app.settings.*field = !(app.settings.*field);
+            app.settings.save();
+        };
+    };
+    auto show = [&app](bool Settings::*field, const char* on, const char* off) {
+        return [&app, field, on, off] { return std::string(app.settings.*field ? on : off); };
+    };
+    auto cycleN = [&app](int Settings::*field, int n) {
+        return [&app, field, n] {
+            app.settings.*field = (app.settings.*field + 1) % n;
+            app.settings.save();
+        };
+    };
+    auto label3 = [&app](int Settings::*field, const char* a, const char* b, const char* c) {
+        return [&app, field, a, b, c]() -> std::string {
+            int v = app.settings.*field;
+            return v == 0 ? a : v == 1 ? b : c;
+        };
+    };
+    auto label4 = [&app](int Settings::*field, const char* a, const char* b, const char* c, const char* d) {
+        return [&app, field, a, b, c, d]() -> std::string {
+            int v = app.settings.*field;
+            return v == 0 ? a : v == 1 ? b : v == 2 ? c : d;
+        };
+    };
+    auto label5 = [&app](int Settings::*field, const char* a, const char* b, const char* c, const char* d,
+                         const char* e) {
+        return [&app, field, a, b, c, d, e]() -> std::string {
+            int v = app.settings.*field;
+            return v == 0 ? a : v == 1 ? b : v == 2 ? c : v == 3 ? d : e;
+        };
+    };
+    auto panelResText = [&app]() -> std::string {
+        const bool perf = app.performance();
+        const int r = app.settings.panelRes;
+        if (r == 0) return perf ? "Standard (640 px)" : "Standard (800 px)";
+        if (r == 1) return perf ? "Alta (960 px)" : "Alta (1200 px)";
+        return perf ? "Ultra (1200 px)" : "Ultra (1600 px)";
+    };
+    return new Sheet(app, "Panels", "Attiva Contorni vignette per vedere i tagli",
+                     {{"Trascina pannelli", toggle(&Settings::panelFrame), show(&Settings::panelFrame, "Sposta riquadro", "Sposta pagina")},
+                      {"Sensibilità tagli", cycleN(&Settings::panelSens, 3), label3(&Settings::panelSens, "Rigida (1 px)", "Media (0.8%)", "Tollerante (2.2%)")},
+                      {"Taglio nuvolette", cycleN(&Settings::panelBleed, 4), label4(&Settings::panelBleed, "Off", "Leggero (65%)", "Medio (50%)", "Forte (38%)")},
+                      {"Sfondo margini", cycleN(&Settings::panelPaper, 3), label3(&Settings::panelPaper, "Auto", "Bianco", "Nero")},
+                      {"Spazio minimo", cycleN(&Settings::panelGap, 3), label3(&Settings::panelGap, "Stretto (2 px)", "Normale (3 px)", "Largo (5 px)")},
+                      {"Tappe in zoom", toggle(&Settings::panelZoomStops), show(&Settings::panelZoomStops, "Auto (X/A)", "Singola")},
+                      {"Zoom massimo", cycleN(&Settings::panelZoom, 5), label5(&Settings::panelZoom, "Basso (1.8x)", "Normale (2.2x)", "Alto (3.0x)", "Extra (4.0x)", "Max (5.0x)")},
+                      {"Risoluzione", cycleN(&Settings::panelRes, 3), panelResText},
+                      {"Contorni vignette", toggle(&Settings::panelOverlay), show(&Settings::panelOverlay, "On", "Off")}});
 }

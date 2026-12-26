@@ -11,7 +11,7 @@
 
 namespace {
 enum View { kBig, kBook, kPanels, kScroll, kViews };
-const char* const kViewNames[kViews] = {"Big page", "Book", "Panels", "Scroll"};
+const char* const kViewNames[kViews] = {"Pagina intera", "Libro", "Pannelli", "Scorrimento"};
 const float kZooms[kViews][3] = {{1, 1.25f, 2}, {1, 1.5f, 2.25f}, {1, 1.5f, 1.5f}, {1, 1, 1}};
 const int kZoomCount[kViews] = {3, 3, 2, 1};
 const Color kWhite = {240, 244, 240}, kGray = {143, 165, 172}, kBlack = {0, 0, 0}, kInk = {10, 18, 24};
@@ -91,9 +91,11 @@ private:
     float slide_ = 0;
     std::vector<Spread> spreads_;
     std::set<int> shifted_;
+    std::vector<Box> detected_;
     std::vector<Stop> stops_;
-    int stopsPage_ = -1;
-    float camX_ = 0, camY_ = 0, camScale_ = 1, toX_ = 0, toY_ = 0, toScale_ = 1;
+    int stopsPage_ = -1, stopsKey_ = -1, stopsZoom_ = -1, seenPanelKey_ = -1, seenPanelRes_ = -1;
+    bool seenOverlay_ = false;
+    float camX_ = 0, camY_ = 0, camScale_ = 1, toX_ = 0, toY_ = 0, toScale_ = 1, panelMag_ = 1;
     // Lens: the page under the stylus, enlarged on the top screen.
     int lensPage_ = -1, lensX_ = 0, lensY_ = 0;
     bool lens_ = false, lensReady_ = false;
@@ -113,6 +115,10 @@ Reader::Reader(App& app, const std::string& path, uint64_t key) : Screen(app), k
     pages_ = Pages::open(path, key, err_);
     if (!pages_) return;
     app.worker.attach(pages_);
+    pages_->setPanelOptions(app.panelOptions());
+    seenPanelKey_ = app.panelOptions().fullKey();
+    seenPanelRes_ = app.settings.panelRes;
+    seenOverlay_ = app.settings.panelOverlay;
     if (const Progress::Mark* m = app.progress.find(key)) {
         if (m->page > 0 && m->page + 1 < pages_->count()) now_.page = m->page;
         shifted_ = m->shifted;
@@ -124,8 +130,8 @@ Reader::Reader(App& app, const std::string& path, uint64_t key) : Screen(app), k
     seenFast_ = app.performance();
     go(now_, 0);
     if (app.settings.hinted < 2) {  // one tip each time a book is opened
-        app.toast(app.settings.hinted++ ? "Hold the stylus on a bubble to enlarge it"
-                                        : "Y  view     X  zoom     START  menu", App::kQuiet);
+        app.toast(app.settings.hinted++ ? "Tieni il pennino su un fumetto per ingrandirlo"
+                                        : "Y  vista     X  zoom     START  menu", App::kQuiet);
         app.settings.save();
     }
 }
@@ -157,8 +163,12 @@ std::vector<PageKey> Reader::keys(const Shot& s) const {
         }
         return out;
     }
-    if (s.view == kPanels)
-        return {{s.page, {Target::Width, app.performance() ? 640 : 800, 0, Order::Upright, 1}, app.settings.leftToRight ? 'l' : 'r'}};
+    if (s.view == kPanels) {
+        static const int kPerfW[3] = {640, 960, 1200}, kStdW[3] = {800, 1200, 1600};
+        const int r = std::min(std::max(app.settings.panelRes, 0), 2);
+        const int w = app.performance() ? kPerfW[r] : kStdW[r];
+        return {{s.page, {Target::MaxWidth, w, 0, Order::Upright, 1}, app.settings.leftToRight ? 'l' : 'r'}};
+    }
     std::vector<PageKey> out;
     if (spreads_.empty()) return out;
     const Spread& p = spreadOf(s);
@@ -208,7 +218,7 @@ Reader::Layout Reader::layout(const Shot& s) const {
                 l.main = p;
             }
             if (p && !p->err.empty() && l.err.empty())
-                l.err = "Can't show page " + std::to_string(k.page + 1) + "\n" + p->err;
+                l.err = "Impossibile mostrare pagina " + std::to_string(k.page + 1) + "\n" + p->err;
             if (p && p->err.empty()) l.places.push_back({&p->image, -kBottomW / 2, kCanvasH / 2 - above - h, kBottomW, h});
             above += h;
         }
@@ -226,7 +236,7 @@ Reader::Layout Reader::layout(const Shot& s) const {
         if (!p) return Layout();
         if (!l.main) l.main = p;
         if (!p->err.empty()) {
-            if (l.err.empty()) l.err = "Can't show page " + std::to_string(k.page + 1) + "\n" + p->err;
+            if (l.err.empty()) l.err = "Impossibile mostrare pagina " + std::to_string(k.page + 1) + "\n" + p->err;
             continue;
         }
         int w, h;
@@ -247,12 +257,20 @@ Reader::Layout Reader::layout(const Shot& s) const {
 }
 
 const std::vector<Stop>& Reader::stops(const Shot& s) {
-    if (stopsPage_ == s.page) return stops_;
+    const PanelOptions opt = app.panelOptions();
+    const int pk = opt.fullKey();
+    if (stopsPage_ == s.page && stopsKey_ == pk && stopsZoom_ == s.zoom) return stops_;
+    detected_.clear();
     stops_.clear();
     const PageImage* p = pages_->get(keys(s)[0]);
     if (p && p->err.empty()) {
-        stops_ = makeStops(p->panels, p->image.w, p->image.h, app.settings.leftToRight);
+        detected_ = p->panelKey == opt.detectKey() ? p->panels
+                                                   : findPanels(p->image, app.settings.leftToRight, opt);
+        stops_ = makeStops(detected_, p->image.w, p->image.h, app.settings.leftToRight, opt,
+                           opt.zoomStops ? zoomOf(s) : 1.f);
         stopsPage_ = s.page;
+        stopsKey_ = pk;
+        stopsZoom_ = s.zoom;
     }
     return stops_;
 }
@@ -283,9 +301,13 @@ void Reader::request() {
         for (int i : {last + 1, last + 2, now_.page - 1})
             if (i >= 0 && i < pages_->count()) all.push_back(stripKey(i));
     } else {
-        for (int dir : {1, -1})
+        // High-res panels on small-memory consoles only preload the next page to keep RAM safe for decoding.
+        const bool tight = now_.view == kPanels && plat::console().smallMemory && app.settings.panelRes > 0;
+        for (int dir : {1, -1}) {
+            if (tight && dir < 0) continue;
             if (next(now_, dir, s))
                 for (auto& k : keys(s)) all.push_back(k);
+        }
     }
     if (waiting_ || !layout(now_).exact) {  // keep something to show meanwhile
         keep = keys(old_);
@@ -348,6 +370,7 @@ void Reader::clampMove(Shot& s) const {
 
 void Reader::go(Shot to, int dir) {
     if (!waiting_) old_ = now_;
+    if (to.page != now_.page || to.view != now_.view) panelMag_ = 1;
     now_ = to;
     dir_ = dir;
     slide_ = 0;
@@ -391,6 +414,7 @@ int Reader::turn(int dir, bool wholePage) {
         if (k >= 0 && k < (int)stops(now_).size()) {
             now_.stop = k;
             now_.u = now_.v = 0;
+            panelMag_ = 1;
             aimCamera(false);
             app.sound.play(Sfx::Move);
             return kBoth;
@@ -419,7 +443,7 @@ void Reader::setView(int view) {
     app.settings.view = view;
     app.settings.save();
     go(to, 0);
-    app.toast(view == kBook ? "Book: turn the 3DS clockwise" : view == kScroll ? "Scroll: slide down to read" : kViewNames[view],
+    app.toast(view == kBook ? "Libro: ruota il 3DS in senso orario" : view == kScroll ? "Scorrimento: scorri verso il basso" : kViewNames[view],
               App::kQuiet);
 }
 
@@ -432,6 +456,19 @@ void Reader::cycleZoom() {
     const bool untouched = start.u == now_.u && start.v == now_.v;
     now_.zoom = (now_.zoom + 1) % kZoomCount[now_.view];
     if (now_.view == kPanels) {
+        const float cx = toX_, cy = toY_;
+        stopsPage_ = -1;
+        const std::vector<Stop>& all = stops(now_);
+        int best = 0;
+        float bestD = 1e30f;
+        for (size_t i = 0; i < all.size(); i++) {
+            float dx = all[i].area.x + all[i].area.w / 2.f - cx;
+            float dy = all[i].area.y + all[i].area.h / 2.f - cy;
+            float d = dx * dx + dy * dy;
+            if (d < bestD) { bestD = d; best = (int)i; }
+        }
+        now_.stop = best;
+        now_.u = now_.v = 0;
         aimCamera(false);
         return;
     }
@@ -462,7 +499,7 @@ void Reader::shiftPairs() {
 }
 
 void Reader::goToPage() {
-    std::string text, hint = "Page 1 to " + std::to_string(pages_->count());
+    std::string text, hint = "Pagina da 1 a " + std::to_string(pages_->count());
     if (!plat::askText(hint.c_str(), "", text, true)) return;
     Shot to = now_;
     to.page = std::min(std::max(atoi(text.c_str()) - 1, 0), pages_->count() - 1);
@@ -473,13 +510,13 @@ void Reader::goToPage() {
 
 void Reader::menu() {
     std::vector<Sheet::Row> rows;
-    rows.push_back({"View", [this] { setView((now_.view + 1) % kViews); }, [this] { return std::string(kViewNames[now_.view]); }});
-    rows.push_back({"Go to page", [this] { goToPage(); }, nullptr});
-    if (now_.view == kBook) rows.push_back({"Move page pairs by one", [this] { shiftPairs(); }, nullptr});
-    rows.push_back({"Page details", [this] { info_ = !info_; }, [this] { return std::string(info_ ? "On" : "Off"); }});
-    rows.push_back({"Settings", [this] { app.push(makeSettings(app)); }, nullptr});
-    rows.push_back({"Back to library", [this] { leave(); }, nullptr});
-    app.push(new Sheet(app, "Page " + std::to_string(now_.page + 1) + " of " + std::to_string(pages_->count()), "", rows));
+    rows.push_back({"Vista", [this] { setView((now_.view + 1) % kViews); }, [this] { return std::string(kViewNames[now_.view]); }});
+    rows.push_back({"Vai a pagina", [this] { goToPage(); }, nullptr});
+    if (now_.view == kBook) rows.push_back({"Sfasa coppie di una pagina", [this] { shiftPairs(); }, nullptr});
+    rows.push_back({"Dettagli pagina", [this] { info_ = !info_; }, [this] { return std::string(info_ ? "On" : "Off"); }});
+    rows.push_back({"Impostazioni", [this] { app.push(makeSettings(app)); }, nullptr});
+    rows.push_back({"Torna alla libreria", [this] { leave(); }, nullptr});
+    app.push(new Sheet(app, "Pagina " + std::to_string(now_.page + 1) + " di " + std::to_string(pages_->count()), "", rows));
 }
 
 // Panel view: points the camera at the current stop, plus any manual movement.
@@ -488,7 +525,7 @@ void Reader::aimCamera(bool jump) {
     const PageImage* p = pages_->get(keys(now_)[0]);
     if (all.empty() || !p) return;
     const Stop& s = all[std::min(std::max(now_.stop, 0), (int)all.size() - 1)];
-    toScale_ = s.scale * zoomOf(now_);
+    toScale_ = (app.settings.panelZoomStops ? s.scale : s.scale * zoomOf(now_)) * panelMag_;
     float x = s.area.x + s.area.w / 2.f, y = s.area.y + s.area.h / 2.f;
     toX_ = std::min(std::max(x + now_.u, 0.f), (float)p->image.w);
     toY_ = std::min(std::max(y + now_.v, 0.f), (float)p->image.h);
@@ -513,6 +550,7 @@ bool Reader::tapPanel(int x, int y) {
         if (x < b.x || y < b.y || x >= b.x + b.w || y >= b.y + b.h) continue;
         now_.stop = (int)i;
         now_.u = now_.v = 0;
+        panelMag_ = 1;
         aimCamera(false);
         app.sound.play(Sfx::Move);
         return true;
@@ -530,6 +568,7 @@ void Reader::centre() {
         const Box& b = all[std::min(std::max(now_.stop, 0), (int)all.size() - 1)].area;
         const float middle = p->image.w / 2.f;
         now_.u = fabsf(toX_ - middle) < 1 ? 0 : middle - (b.x + b.w / 2.f);
+        panelMag_ = 1;
         aimCamera(false);
     } else {
         now_.u = 0;
@@ -637,8 +676,9 @@ int Reader::holdLens(const Input& in) {
 int Reader::move(const Input& in) {
     const uint32_t held = in.held & ~in.stick;
     float mx = in.sx * fabsf(in.sx) * 9, my = in.sy * fabsf(in.sy) * 9;  // towards right and up
-    if (now_.view == kBook) mx += (held & kRight ? 6 : 0) - (held & kLeft ? 6 : 0);
-    else my += ((held & kUp ? 1 : 0) - (held & kDown ? 1 : 0)) * (now_.view == kScroll ? 14 : 6);
+    float fu = 0, fv = 0;  // direct page-pixel drag when moving the frame 1:1 in panel view
+    if (now_.view == kBook || now_.view == kPanels) mx += (held & kRight ? 6 : 0) - (held & kLeft ? 6 : 0);
+    if (now_.view != kBook) my += ((held & kUp ? 1 : 0) - (held & kDown ? 1 : 0)) * (now_.view == kScroll ? 14 : 6);
     if (in.touch) {
         if (!touching_) {
             touching_ = true;
@@ -657,10 +697,16 @@ int Reader::move(const Input& in) {
         if (!lens_ && abs(in.tx - startX_) + abs(in.ty - startY_) > 6) dragged_ = true;
         const int dirty = holdLens(in);
         if (lens_) return dirty;
-        if (dragged_) {  // the page follows the stylus
-            speed_ = speed_ * 0.5f + (in.ty - lastY_) * 0.5f;
-            mx -= in.tx - lastX_;
-            my += in.ty - lastY_;
+        if (dragged_) {
+            const PageImage* p = now_.view == kPanels && app.settings.panelFrame ? pages_->get(keys(now_)[0]) : nullptr;
+            if (p && p->small.w > 0 && p->small.h > 0 && p->err.empty()) {
+                fu += (in.tx - lastX_) * (float)p->image.w / p->small.w;
+                fv += (in.ty - lastY_) * (float)p->image.h / p->small.h;
+            } else {  // the page follows the stylus
+                speed_ = speed_ * 0.5f + (in.ty - lastY_) * 0.5f;
+                mx -= in.tx - lastX_;
+                my += in.ty - lastY_;
+            }
             lastX_ = in.tx;
             lastY_ = in.ty;
         }
@@ -677,13 +723,21 @@ int Reader::move(const Input& in) {
         }
         if (!dragged_ && now_.view == kPanels && tapPanel(startX_, startY_)) return kBoth;
     }
-    if (mx == 0 && my == 0) return kNothing;
+    bool magChanged = false;
+    if (now_.view == kPanels && (held & (kL | kR))) {
+        const float before = panelMag_;
+        const float maxMag = app.settings.panelRes == 2 ? 20.0f : app.settings.panelRes == 1 ? 8.0f : 5.0f;
+        if (held & kR) panelMag_ = std::min(maxMag, panelMag_ * 1.04f);
+        if (held & kL) panelMag_ = std::max(0.5f, panelMag_ / 1.04f);
+        magChanged = panelMag_ != before;
+    }
+    if (mx == 0 && my == 0 && fu == 0 && fv == 0 && !magChanged) return kNothing;
     if (now_.view == kPanels) {
         float x = toX_, y = toY_;
-        now_.u += mx / toScale_;
-        now_.v -= my / toScale_;
+        now_.u += mx / toScale_ + fu;
+        now_.v += -my / toScale_ + fv;
         aimCamera(false);
-        return x != toX_ || y != toY_ ? kBoth : kNothing;
+        return magChanged || x != toX_ || y != toY_ ? kBoth : kNothing;
     }
     Shot was = now_;
     now_.u -= mx;
@@ -751,13 +805,33 @@ int Reader::idle() {
     if (!pages_) return kNothing;
     int dirty = kNothing;
     const bool ltr = app.settings.leftToRight;
-    if (ltr != seenLtr_ || app.wideTop() != seenWide_ || app.performance() != seenFast_) {  // changed in the settings menu
+    if (ltr != seenLtr_ || app.wideTop() != seenWide_ || app.performance() != seenFast_ ||
+        app.settings.panelRes != seenPanelRes_) {  // changed in the settings menu
         seenLtr_ = ltr;
         seenWide_ = app.wideTop();
         seenFast_ = app.performance();
+        seenPanelRes_ = app.settings.panelRes;
         stopsPage_ = -1;
         go(now_, 0);
         dirty = kBoth;
+    }
+    const PanelOptions opt = app.panelOptions();
+    const int pk = opt.fullKey();
+    if (pk != seenPanelKey_) {
+        seenPanelKey_ = pk;
+        pages_->setPanelOptions(opt);
+        stopsPage_ = -1;
+        if (now_.view == kPanels && !waiting_) {
+            const int n = (int)stops(now_).size();
+            now_.stop = std::min(std::max(now_.stop, 0), std::max(0, n - 1));
+            now_.u = now_.v = 0;
+            aimCamera(true);
+        }
+        dirty = kBoth;
+    }
+    if (app.settings.panelOverlay != seenOverlay_) {
+        seenOverlay_ = app.settings.panelOverlay;
+        if (now_.view == kPanels) dirty |= kBottom;
     }
     if (pages_->poll()) {
         if (now_.view == kBook && spreads_.empty() && pages_->widePages()) {
@@ -782,7 +856,7 @@ int Reader::idle() {
                 to.view = kScroll;
                 to.zoom = to.stop = 0;
                 go(to, 0);
-                app.toast("Long strip: opened in Scroll view", App::kQuiet);
+                app.toast("Striscia lunga: aperta in Scorrimento", App::kQuiet);
                 dirty = kBoth;
             }
         }
@@ -821,7 +895,43 @@ int Reader::update(const Input& in) {
     // down is the reader's left.
     const uint32_t down = in.down & ~in.stick;
     const bool book = now_.view == kBook;
+    const bool panels = now_.view == kPanels;
     const uint32_t left = book ? kDown : kLeft, right = book ? kUp : kRight;
+    if (panels) {
+        if (down & kB) {
+            leave();
+            return kBoth;
+        }
+        if (down & kStart) {
+            app.sound.play(Sfx::Open);
+            menu();
+            return kBoth;
+        }
+        if (down & kA) return dirty | turn(1, false);
+        if (down & kX) return dirty | turn(-1, false);
+        if (down & kSelect) {
+            app.sound.play(Sfx::Toggle);
+            app.settings.panelRes = (app.settings.panelRes + 1) % 3;
+            app.settings.save();
+            const bool perf = app.performance();
+            const int r = app.settings.panelRes;
+            const char* msg = r == 0 ? (perf ? "Risoluzione: Standard (640 px)" : "Risoluzione: Standard (800 px)")
+                            : r == 1 ? (perf ? "Risoluzione: Alta (960 px)" : "Risoluzione: Alta (1200 px)")
+                                     : (perf ? "Risoluzione: Ultra (1200 px)" : "Risoluzione: Ultra (1600 px)");
+            app.toast(msg, App::kQuiet);
+            seenPanelRes_ = r;
+            stopsPage_ = -1;
+            go(now_, 0);
+            return kBoth;
+        }
+        if (waiting_) return dirty;
+        if (down & kY) {
+            app.sound.play(Sfx::Toggle);
+            cycleZoom();
+            return kBoth;
+        }
+        return dirty | move(in);
+    }
     if (down & kB) {
         leave();
         return kBoth;
@@ -868,7 +978,7 @@ void Reader::drawProblem(Canvas& c, const std::string& err) {
     size_t cut = err.find('\n');
     c.text(titleFont, 16, 60, err.substr(0, cut), kWhite);
     c.text(bodyFont, 16, 96, fitText(bodyFont, err.substr(cut + 1), 288), kGray);
-    c.text(bodyFont, 16, 118, "Turn the page to skip it", kGray);
+    c.text(bodyFont, 16, 118, "Cambia pagina per saltarla", kGray);
 }
 
 void Reader::drawPanels(Canvas& top, Canvas& c) {
@@ -879,7 +989,9 @@ void Reader::drawPanels(Canvas& top, Canvas& c) {
         drawProblem(c, l.err);
         return;
     }
-    if (top.active()) drawCamera(top.pixels(), wide(), l.main->image, camX_, camY_, camScale_);
+    if (top.active())
+        drawCamera(top.pixels(), wide(), l.main->image, camX_, camY_, camScale_,
+                   app.settings.panelRes == 2 && camScale_ >= 1.2f);
     if (!c.active()) return;
     const int n = (int)stops(now_).size();
     const int w = l.main->small.w, h = l.main->small.h;
@@ -893,21 +1005,35 @@ void Reader::drawPanels(Canvas& top, Canvas& c) {
     c.blend({x0, y1, w, y0 + h - y1}, kInk, 130);
     c.blend({x0, y, x - x0, y1 - y}, kInk, 130);
     c.blend({x1, y, x0 + w - x1, y1 - y}, kInk, 130);
+    if (app.settings.panelOverlay) {
+        const Color g = app.theme().misprint;
+        for (const Box& b : detected_) {
+            const int bx = std::max(x0, x0 + (int)(b.x * k));
+            const int by = std::max(y0, y0 + (int)(b.y * k));
+            const int bx1 = std::min(x0 + w, x0 + (int)((b.x + b.w) * k));
+            const int by1 = std::min(y0 + h, y0 + (int)((b.y + b.h) * k));
+            if (bx1 <= bx || by1 <= by) continue;
+            c.fill({bx, by, bx1 - bx, 1}, g);
+            c.fill({bx, by1 - 1, bx1 - bx, 1}, g);
+            c.fill({bx, by, 1, by1 - by}, g);
+            c.fill({bx1 - 1, by, 1, by1 - by}, g);
+        }
+    }
     const Color a = app.theme().accent;
     c.fill({x, y, x1 - x, 2}, a);
     c.fill({x, y1 - 2, x1 - x, 2}, a);
     c.fill({x, y, 2, y1 - y}, a);
     c.fill({x1 - 2, y, 2, y1 - y}, a);
     if (x0 < 60) return;
-    c.text(bodyFont, 8, 10, "Page", kGray);
+    c.text(bodyFont, 8, 10, "Pagina", kGray);
     c.text(titleFont, 8, 28, std::to_string(now_.page + 1), kWhite);
-    c.text(bodyFont, x0 + w + 10, 10, "Panel", kGray);
+    c.text(bodyFont, x0 + w + 10, 10, "Pannello", kGray);
     c.text(titleFont, x0 + w + 10, 28, std::to_string(now_.stop + 1) + "/" + std::to_string(std::max(1, n)), kWhite);
     const Rect r = centreButton(x0 + w);
     c.fill(r, app.theme().accent);
     c.fill({r.x + 2, r.y + 2, r.w - 4, r.h - 4}, kInk);
     for (int i = 0; i < 2; i++) {
-        const char* line = i ? "SELECT" : "Centre";
+        const char* line = i ? "TAP" : "Centra";
         c.text(bodyFont, r.x + (r.w - textWidth(bodyFont, line)) / 2, r.y + 3 + i * 18, line, i ? kGray : kWhite);
     }
 }
@@ -916,9 +1042,9 @@ void Reader::draw(Canvas& top, Canvas& c) {
     if (!pages_) {
         top.fill({0, 0, 400, 240}, kBlack);
         c.fill({0, 0, 320, 240}, kBlack);
-        c.text(titleFont, 16, 60, "Can't open this book", kWhite);
+        c.text(titleFont, 16, 60, "Impossibile aprire il libro", kWhite);
         c.text(bodyFont, 16, 96, fitText(bodyFont, err_, 288), kGray);
-        c.text(bodyFont, 16, 118, "Press any button to go back", kGray);
+        c.text(bodyFont, 16, 118, "Premi un tasto per tornare indietro", kGray);
         return;
     }
     const Shot& s = waiting_ ? old_ : now_;
@@ -962,21 +1088,21 @@ void Reader::draw(Canvas& top, Canvas& c) {
     if (!app.toastText().empty()) {
         pill(c, app.toastText());
     } else if (lens_ && !lensReady_) {
-        pill(c, "Enlarging");
+        pill(c, "Ingrandimento…");
     } else if (now_.view == kScroll && !waiting_ && number_) {
-        pill(c, "Page " + std::to_string(now_.page + 1) + " of " + std::to_string(pages_->count()));
+        pill(c, "Pagina " + std::to_string(now_.page + 1) + " di " + std::to_string(pages_->count()));
     } else if (now_.view == kScroll && !waiting_ && slow_ && !layout(now_).exact) {
-        pill(c, "Loading");
+        pill(c, "Caricamento…");
     } else if (waiting_ && slow_) {
         bool sorting = now_.view == kBook && spreads_.empty();
-        pill(c, sorting ? "Pairing the pages" : "Loading page " + std::to_string(now_.page + 1));
+        pill(c, sorting ? "Abbinamento pagine…" : "Carico pagina " + std::to_string(now_.page + 1));
     } else if (const PageImage* p = info_ && !waiting_ ? layout(now_).main : nullptr) {
         c.blend({0, 196, 320, 44}, kInk, 225);
         char t[96];
-        snprintf(t, sizeof t, "Page %d of %d    %s %dx%d    %d KB", now_.page + 1, pages_->count(),
+        snprintf(t, sizeof t, "Pag. %d di %d    %s %dx%d    %d KB", now_.page + 1, pages_->count(),
                  p->info.kind, p->info.srcW, p->info.srcH, p->kb);
         c.text(bodyFont, 10, 198, t, kWhite);
-        snprintf(t, sizeof t, "Read %d ms    Decode %d ms    800px %s", p->readMs, p->decodeMs,
+        snprintf(t, sizeof t, "Lett. %d ms    Dec. %d ms    800px %s", p->readMs, p->decodeMs,
                  app.wideTop() ? "on" : "off");
         c.text(bodyFont, 10, 217, t, kGray);
     }

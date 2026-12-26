@@ -7,6 +7,7 @@
 #include <dirent.h>
 #include <iterator>
 #include <sys/stat.h>
+#include <unistd.h>
 
 uint64_t bookKey(const std::string& path, uint64_t size) {
     uint64_t h = 1469598103934665603ull;
@@ -50,11 +51,11 @@ bool moveTo(const std::string& from, const std::string& to, std::string& err) {
     if (from == to) return true;
     bool onlyCase = from.size() == to.size() && hasExtension(from, to.c_str());
     if (!onlyCase && exists(to)) {
-        err = "That name is already taken";
+        err = "Nome già in uso";
         return false;
     }
     if (rename(from.c_str(), to.c_str()) != 0) {
-        err = "Couldn't move " + baseName(from);
+        err = "Impossibile spostare " + baseName(from);
         return false;
     }
     return true;
@@ -114,16 +115,16 @@ bool createFolder(const std::string& parent, const std::string& name, std::strin
                   std::string& err) {
     std::string clean = cleanName(name);
     if (clean.empty()) {
-        err = "That name can't be used";
+        err = "Nome non valido";
         return false;
     }
     out = parent + "/" + clean;
     if (exists(out)) {
-        err = "That name is already taken";
+        err = "Nome già in uso";
         return false;
     }
     if (mkdir(out.c_str(), 0777) != 0) {
-        err = "Couldn't create the folder";
+        err = "Impossibile creare la cartella";
         return false;
     }
     return true;
@@ -137,9 +138,49 @@ bool moveInto(const std::string& path, const std::string& dir, std::string& out,
 bool renameItem(const Item& item, const std::string& name, std::string& out, std::string& err) {
     std::string clean = cleanName(name);
     if (clean.empty()) {
-        err = "That name can't be used";
+        err = "Nome non valido";
         return false;
     }
     out = parentOf(item.path) + "/" + clean + (item.folder ? "" : ".cbz");
     return moveTo(item.path, out, err);
+}
+
+static bool removeTree(const std::string& path, std::string& err) {
+    DIR* d = opendir(path.c_str());
+    if (!d) {
+        err = "Impossibile aprire " + baseName(path);
+        return false;
+    }
+    std::vector<std::string> names;
+    while (dirent* e = readdir(d)) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+        names.push_back(e->d_name);
+    }
+    closedir(d);
+    for (const auto& name : names) {
+        std::string child = path + "/" + name;
+        struct stat st;
+        if (stat(child.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+            if (!removeTree(child, err)) return false;
+        } else {
+            if (remove(child.c_str()) != 0) {
+                err = "Impossibile eliminare " + name;
+                return false;
+            }
+        }
+    }
+    if (rmdir(path.c_str()) != 0) {
+        err = "Impossibile eliminare " + baseName(path);
+        return false;
+    }
+    return true;
+}
+
+bool deleteItem(const Item& item, std::string& err) {
+    if (item.folder) return removeTree(item.path, err);
+    if (remove(item.path.c_str()) != 0) {
+        err = "Impossibile eliminare " + baseName(item.path);
+        return false;
+    }
+    return true;
 }

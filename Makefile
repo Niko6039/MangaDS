@@ -33,7 +33,7 @@ include $(DEVKITARM)/3ds_rules
 #---------------------------------------------------------------------------------
 TARGET		:=	MangaDS
 APP_TITLE	:=	MangaDS
-APP_DESCRIPTION	:=	Manga reader
+APP_DESCRIPTION	:=	Lettore manga
 APP_AUTHOR	:=	MangaDS
 ICON		:=	assets/icon.png
 BUILD		:=	build
@@ -61,7 +61,7 @@ CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++17
 ASFLAGS	:=	-g $(ARCH)
 LDFLAGS	=	-specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 
-LIBS	:= -ljpeg -lpng -lwebpdecoder -lz -lctru -lm
+LIBS	:= -ljpeg -lpng -lwebpdecoder -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz -lctru -lm
 
 #---------------------------------------------------------------------------------
 # list of directories containing libraries, this must be the top level containing

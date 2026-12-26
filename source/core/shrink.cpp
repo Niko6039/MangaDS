@@ -21,8 +21,8 @@ int shrunkWidth(const std::string& c) {
 }
 
 const ShrinkLevel kLevels[kShrinkLevels] = {
-    {"No quality loss", 0, 0, 0}, {"Sharp", 800, 82, 195},    {"Good", 640, 78, 140},
-    {"Balanced", 640, 55, 101},     {"Small", 480, 65, 73},    {"Tiny", 400, 50, 45},
+    {"Senza perdita di qualità", 0, 0, 0}, {"Nitido", 800, 82, 195},   {"Buono", 640, 78, 140},
+    {"Bilanciato", 640, 55, 101},          {"Piccolo", 480, 65, 73},   {"Minimo", 400, 50, 45},
 };
 
 // True when making this book smaller again would only cost quality.
@@ -133,17 +133,17 @@ private:
 
 bool writeSmaller(Cbz& in, const std::string& part, const ShrinkOptions& opt, ShrinkProgress& pr,
                   std::string& err) {
-    const char* const writeError = "Couldn't write to the SD card";
+    const char* const writeError = "Impossibile scrivere sulla SD";
     ZipWriter out(part);
     std::vector<uint8_t> data, small;
     if (in.readInfo(data)) out.add("ComicInfo.xml", data);
     for (size_t i = 0; i < in.pageCount(); i++) {
         if (pr.cancel) {
-            err = "Stopped";
+            err = "Fermato";
             return false;
         }
         if (!in.readPage(i, data, err)) {
-            err = "Page " + std::to_string(i + 1) + " is damaged";
+            err = "La pagina " + std::to_string(i + 1) + " è danneggiata";
             return false;
         }
         Bitmap bmp;
@@ -200,10 +200,10 @@ ShrinkResult shrinkCbz(const std::string& path, const ShrinkOptions& opt, uint64
 
     Cbz in;
     if (!in.open(path, r.note)) return r;
-    if (alreadyDone(in.comment(), opt)) return skip("Already small");
-    if (freeBytes < r.before + (4u << 20)) return skip("Not enough free space");
+    if (alreadyDone(in.comment(), opt)) return skip("Già ridotto");
+    if (freeBytes < r.before + (4u << 20)) return skip("Spazio libero insufficiente");
     std::string target = opt.replace ? path : copyName(path, opt);
-    if (!opt.replace && exists(target)) return skip("This copy already exists");
+    if (!opt.replace && exists(target)) return skip("Questa copia esiste già");
 
     std::string part = path + kPart, old = path + kOld;
     size_t pages = in.pageCount();
@@ -216,18 +216,18 @@ ShrinkResult shrinkCbz(const std::string& path, const ShrinkOptions& opt, uint64
     if (!writeSmaller(in, part, opt, pr, err)) return giveUp(err.c_str());
     in.close();
     uint64_t after = fileSize(part);
-    if (after >= r.before / 100 * (opt.quality ? 97 : 99)) return giveUp("No space to save");
-    if (!checkCopy(part, pages)) return giveUp("The new file failed its check");
+    if (after >= r.before / 100 * (opt.quality ? 97 : 99)) return giveUp("Nessuno spazio risparmiato");
+    if (!checkCopy(part, pages)) return giveUp("Controllo del nuovo file non riuscito");
 
     if (opt.replace) {
-        if (rename(path.c_str(), old.c_str()) != 0) return giveUp("Couldn't replace the original");
+        if (rename(path.c_str(), old.c_str()) != 0) return giveUp("Impossibile sostituire l'originale");
         if (rename(part.c_str(), path.c_str()) != 0) {
             rename(old.c_str(), path.c_str());
-            return giveUp("Couldn't replace the original");
+            return giveUp("Impossibile sostituire l'originale");
         }
         remove(old.c_str());
     } else if (rename(part.c_str(), target.c_str()) != 0) {
-        return giveUp("Couldn't save the small copy");
+        return giveUp("Impossibile salvare la copia ridotta");
     }
     r.after = after;
     r.newPath = target;

@@ -32,3 +32,4 @@ bool createFolder(const std::string& parent, const std::string& name, std::strin
                   std::string& err);
 bool moveInto(const std::string& path, const std::string& dir, std::string& out, std::string& err);
 bool renameItem(const Item& item, const std::string& name, std::string& out, std::string& err);
+bool deleteItem(const Item& item, std::string& err);

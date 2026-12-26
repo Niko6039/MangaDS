@@ -61,6 +61,11 @@ const std::vector<bool>* Pages::widePages() {
     return (int)wide_.size() == count() ? &wide_ : nullptr;
 }
 
+void Pages::setPanelOptions(const PanelOptions& opt) {
+    plat::Guard g;
+    panelOpts_ = opt;
+}
+
 void Pages::measure() {
     {
         plat::Guard g;
@@ -84,11 +89,13 @@ bool Pages::busy() const {
 
 bool Pages::work() {
     PageKey k = {};
+    PanelOptions panelOpts;
     bool scan = false;
     int at = 0;
     {
         plat::Guard g;
         if (closed_) return false;
+        panelOpts = panelOpts_;
         at = (int)wide_.size();
         scan = measuring_ && at < count();
         if (!scan) {
@@ -120,11 +127,12 @@ bool Pages::work() {
     p->kb = (int)(data.size() / 1024);
     t = plat::nowMs();
     if (ok) ok = decodeImage(data, k.target, p->image, p->info, p->err);
-    if (!ok && p->err.empty()) p->err = "Cannot show this page";
+    if (!ok && p->err.empty()) p->err = "Impossibile mostrare la pagina";
     if (ok && k.panels == 'b') {
         p->bubbles.load(p->image);
     } else if (ok && k.panels) {
-        p->panels = findPanels(p->image, k.panels == 'l');
+        p->panels = findPanels(p->image, k.panels == 'l', panelOpts);
+        p->panelKey = panelOpts.detectKey();
         int w, h;
         targetSize({Target::Fit, kBottomW, kScreenH}, p->info.srcW, p->info.srcH, w, h);
         shrinkTo(p->image, w, h, p->small);

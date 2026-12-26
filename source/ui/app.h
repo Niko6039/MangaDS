@@ -70,6 +70,10 @@ public:
     // Performance mode, for older consoles: less work while reading.
     bool performance() const { return settings.mode == 2 || (settings.mode == 0 && !plat::console().isNew); }
     bool wideTop() const { return settings.wide && !performance() && plat::console().wide; }
+    PanelOptions panelOptions() const {
+        return {settings.panelSens, settings.panelPaper, settings.panelGap, settings.panelZoom,
+                settings.panelBleed, settings.panelZoomStops};
+    }
 
     Settings settings;
     Progress progress;
@@ -113,12 +117,15 @@ private:
     float slide_ = 0;
 };
 
-Screen* makeLibrary(App& app);
+Screen* makeHome(App& app);
+Screen* makeStore(App& app, bool nhentaiOnly = false);
+Screen* makeLibrary(App& app, bool nhentaiOnly = false);
 Screen* makeReader(App& app, const std::string& path, uint64_t key);
 Screen* makeShrink(App& app, const std::vector<std::string>& books, const ShrinkOptions& opt,
                    std::function<void()> done);
 Screen* makeSettings(App& app);
+Screen* makePanelSettings(App& app);
 
 std::string sizeText(uint64_t bytes);
-std::string countText(int n, const char* one);  // "1 book", "3 books"
+std::string countText(int n, const char* one, const char* many);  // "1 libro", "3 libri"
 void drawDots(Canvas& c, int x, int y, int count, int done, int total, Color on, Color off);

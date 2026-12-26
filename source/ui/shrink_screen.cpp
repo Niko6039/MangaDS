@@ -49,7 +49,7 @@ public:
         }
         int pages = app.worker.progress.pages, n = (int)books_.size();
         bool checking = pages && page_ >= pages;
-        top.text(titleFont, 24, 40, stopping_ ? "Stopping" : "Making smaller", t.text);
+        top.text(titleFont, 24, 40, stopping_ ? "Arresto in corso" : "Riduzione in corso", t.text);
         int y = 78;
         for (auto& line : wrapText(bodyFont, name(books_[book_]), 350, 2)) {
             top.text(bodyFont, 24, y, line, t.dim);
@@ -59,16 +59,16 @@ public:
         int dots = pages ? (int)((int64_t)page_ * 210 / pages) : 0;
         for (int i = 0; i < 210; i++)
             top.dot(29 + i % 35 * 10, 140 + i / 35 * 10, i < dots ? 8 : 3, i < dots ? t.accent : t.dim);
-        top.text(bodyFont, 24, 206, !pages ? "Opening" : checking ? "Checking the new file"
-                 : "Page " + std::to_string(page_) + " of " + std::to_string(pages), t.text);
-        c.text(bodyFont, 16, 20, "Book " + std::to_string(book_ + 1) + " of " + std::to_string(n), t.text);
+        top.text(bodyFont, 24, 206, !pages ? "Apertura…" : checking ? "Controllo del nuovo file…"
+                 : "Pagina " + std::to_string(page_) + " di " + std::to_string(pages), t.text);
+        c.text(bodyFont, 16, 20, "Libro " + std::to_string(book_ + 1) + " di " + std::to_string(n), t.text);
         y = 44;
-        for (auto& line : wrapText(bodyFont, "Keep the 3DS open and charged. Stopping leaves the current book as it was.", 288, 3)) {
+        for (auto& line : wrapText(bodyFont, "Tieni il 3DS aperto e carico. Fermando, il libro corrente resta intatto.", 288, 3)) {
             c.text(bodyFont, 16, y, line, t.dim);
             y += 19;
         }
         c.text(bodyFont, 16, 206, "B", t.accent);
-        c.text(bodyFont, 30, 206, "Stop", t.text);
+        c.text(bodyFont, 30, 206, "Ferma", t.text);
     }
 
 private:
@@ -99,12 +99,12 @@ private:
 
     void drawSummary(Canvas& top, Canvas& c) {
         const Theme& t = app.theme();
-        top.text(titleFont, 24, 40, made_ ? countText(made_, "book") + " made smaller" : "Nothing changed", t.text);
+        top.text(titleFont, 24, 40, made_ ? countText(made_, "libro ridotto", "libri ridotti") : "Nessuna modifica", t.text);
         if (made_) {
-            std::string line = sizeText(before_) + " is now " + sizeText(after_);
+            std::string line = sizeText(before_) + " ora è " + sizeText(after_);
             top.text(titleFont, 24, 90, line, t.accent);
-            top.text(bodyFont, 24, 126, opt_.replace ? "Saved " + sizeText(before_ - after_) + " on the SD card"
-                                                     : "The originals are still on the SD card", t.dim);
+            top.text(bodyFont, 24, 126, opt_.replace ? "Liberati " + sizeText(before_ - after_) + " sulla SD"
+                                                     : "Gli originali sono ancora sulla SD", t.dim);
         }
         int y = 14, left = 0;
         for (const ShrinkResult& r : app.worker.results) {
@@ -117,9 +117,9 @@ private:
             c.text(bodyFont, 16, y + 17, fitText(bodyFont, r.note, 288), t.accent);
             y += 40;
         }
-        if (left) c.text(bodyFont, 16, y, "and " + std::to_string(left) + " more", t.dim);
+        if (left) c.text(bodyFont, 16, y, "e altri " + std::to_string(left), t.dim);
         c.text(bodyFont, 16, 206, "A", t.accent);
-        c.text(bodyFont, 30, 206, "Back to the library", t.text);
+        c.text(bodyFont, 30, 206, "Torna alla libreria", t.text);
     }
 
     std::vector<std::string> books_;

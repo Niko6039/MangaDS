@@ -19,6 +19,7 @@ struct PageImage {
     Bitmap image;
     ImageInfo info;
     std::vector<Box> panels;
+    int panelKey = -1;
     Bitmap small;  // panel view: the whole page for the bottom screen
     mutable Bubbles bubbles;  // the lens; main thread only once the page is ready
     int readMs = 0, decodeMs = 0, kb = 0;
@@ -35,6 +36,7 @@ public:
     const PageImage* get(const PageKey& key);
     const PageImage* similar(const PageKey& key);  // same page in another size
     bool poll();                                   // true if something new arrived
+    void setPanelOptions(const PanelOptions& opt);
     void measure();                                // finds double-page pictures
     const std::vector<bool>* widePages();          // null until measure() is done
 
@@ -48,6 +50,7 @@ private:
     Cbz book_;  // background thread only, apart from pageCount()
     uint64_t id_ = 0;
     // Guarded by plat::lock().
+    PanelOptions panelOpts_;
     std::map<PageKey, std::unique_ptr<PageImage>> ready_;
     std::vector<PageKey> wanted_;
     std::vector<bool> wide_;

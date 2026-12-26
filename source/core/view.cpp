@@ -27,7 +27,7 @@ void drawPlace(uint8_t* fb, bool top, bool wide, const Place& p) {
     }
 }
 
-void drawCamera(uint8_t* fb, bool wide, const Bitmap& b, float cx, float cy, float scale) {
+void drawCamera(uint8_t* fb, bool wide, const Bitmap& b, float cx, float cy, float scale, bool crisp) {
     const int columns = wide ? kTopW * 2 : kTopW;
     if (b.rgb.empty() || b.order == Order::Rgb || scale <= 0) {
         memset(fb, 0, (size_t)columns * kScreenH * 3);
@@ -52,6 +52,28 @@ void drawCamera(uint8_t* fb, bool wide, const Bitmap& b, float cx, float cy, flo
         int vv = (int)std::min(std::max<int64_t>(v, 0), vEnd), at = vv >> 16;
         rows[i] = {at * 3, at + 1 < length ? 3 : 0, vv >> 8 & 255};
         i1 = i + 1;
+    }
+    if (crisp) {
+        for (int l = 0; l < columns; l++, x += stepX, fb += kScreenH * 3) {
+            if (x < -32768 || x > xEnd + 32768 || i0 >= i1) {
+                memset(fb, 0, kScreenH * 3);
+                continue;
+            }
+            memset(fb, 0, i0 * 3);
+            memset(fb + i1 * 3, 0, (kScreenH - i1) * 3);
+            const int64_t xx = std::min(std::max<int64_t>(x, 0), xEnd);
+            const int col = std::min((int)((xx + 32768) >> 16), lines - 1);
+            const uint8_t* a = &b.rgb[(size_t)col * length * 3];
+            uint8_t* d = fb + i0 * 3;
+            for (int i = i0; i < i1; i++, d += 3) {
+                const int ny = std::min(rows[i].offset / 3 + (rows[i].f >= 128 ? 1 : 0), length - 1);
+                const uint8_t* p = a + ny * 3;
+                d[0] = p[0];
+                d[1] = p[1];
+                d[2] = p[2];
+            }
+        }
+        return;
     }
     for (int l = 0; l < columns; l++, x += stepX, fb += kScreenH * 3) {
         if (x < -32768 || x > xEnd + 32768 || i0 >= i1) {
