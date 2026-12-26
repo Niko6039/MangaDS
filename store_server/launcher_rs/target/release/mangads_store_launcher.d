@@ -1,1 +1,0 @@
-C:\Agy\MangaDS\store_server\launcher_rs\target\release\mangads_store_launcher.exe: C:\Agy\MangaDS\store_server\launcher_rs\build.rs C:\Agy\MangaDS\store_server\launcher_rs\icon.ico C:\Agy\MangaDS\store_server\launcher_rs\icon.rc C:\Agy\MangaDS\store_server\launcher_rs\src\main.rs
