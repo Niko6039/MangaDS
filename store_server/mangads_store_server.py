@@ -173,6 +173,28 @@ def normalize_pinned_url(raw: str) -> Optional[Tuple[str, str]]:
     return None
 
 
+DEFAULT_ENABLED_SITES: Dict[str, bool] = {
+    "DynastyScans": True,
+    "MangaPill": True,
+    "WeebCentral": True,
+    "MangaKatana": True,
+    "NamiComi": True,
+    "FMTeam": True,
+    "SushiScan": True,
+    "ScanVF": True,
+    "LelScans": True,
+}
+
+
+def _merge_enabled_sites(raw: Any) -> Dict[str, bool]:
+    merged = dict(DEFAULT_ENABLED_SITES)
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if k in merged:
+                merged[k] = bool(v)
+    return merged
+
+
 def load_config() -> Dict[str, Any]:
     defaults: Dict[str, Any] = {
         "port": 8787,
@@ -184,6 +206,7 @@ def load_config() -> Dict[str, Any]:
         "enable_mangadex": True,
         "enable_mangaworld": True,
         "enable_nhentai": True,
+        "enabled_sites": dict(DEFAULT_ENABLED_SITES),
         "mangadex_langs": ["it"],
         "use_doh": True,
         "max_page_width": 1200,
@@ -194,6 +217,7 @@ def load_config() -> Dict[str, Any]:
         try:
             loaded = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
             defaults.update(loaded)
+            defaults["enabled_sites"] = _merge_enabled_sites(loaded.get("enabled_sites"))
         except Exception as exc:
             print(f"[AVVISO] Errore lettura {CONFIG_PATH}: {exc}")
     else:
@@ -732,6 +756,7 @@ class StoreBackend:
         self.md_hosted_cache: Dict[str, int] = self._load_md_hosted_cache()
         self.md_page_cursor: Dict[Tuple[str, int], int] = {}
         self.prep_sem = threading.Semaphore(2)  # prepara max 2 volumi in parallelo (attivo + successivo)
+        self._config_mtime: int = CONFIG_PATH.stat().st_mtime_ns if CONFIG_PATH.is_file() else 0
 
         self.rescan_local()
 
@@ -784,6 +809,7 @@ class StoreBackend:
         return max(0, tot)
 
     def expected_password(self) -> str:
+        self._maybe_reload_config()
         return str(self.cfg.get("store_password") or "")
 
     def check_password(self, candidate: str) -> bool:
@@ -794,9 +820,20 @@ class StoreBackend:
             return False
         return hmac.compare_digest(expected.encode("utf-8"), str(candidate).encode("utf-8"))
 
+    def _maybe_reload_config(self) -> None:
+        if not CONFIG_PATH.is_file():
+            return
+        try:
+            st = CONFIG_PATH.stat().st_mtime_ns
+        except OSError:
+            return
+        if st != self._config_mtime:
+            self._reload_runtime_config()
+
     def _reload_runtime_config(self) -> None:
         if CONFIG_PATH.is_file():
             try:
+                self._config_mtime = CONFIG_PATH.stat().st_mtime_ns
                 loaded = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
                     if "store_password" in loaded:
@@ -807,9 +844,20 @@ class StoreBackend:
                         self.cfg["mangadex_langs"] = loaded["mangadex_langs"]
                     if isinstance(loaded.get("local_dirs"), list):
                         self.cfg["local_dirs"] = loaded["local_dirs"]
+                    for flag in ("enable_mangadex", "enable_mangaworld", "enable_nhentai"):
+                        if flag in loaded:
+                            self.cfg[flag] = bool(loaded[flag])
+                    if "enabled_sites" in loaded:
+                        self.cfg["enabled_sites"] = _merge_enabled_sites(loaded.get("enabled_sites"))
+                    if self.cfg.get("enable_mangaworld", True) and self.mw_scraper is None and HAS_MANGAWORLD:
+                        self.mw_scraper = MangaWorldScraper(timeout=25)
             except Exception:
                 pass
         self.pinned_urls = self._load_pinned()
+
+    def _enabled_localized_sites(self) -> set:
+        sites = _merge_enabled_sites(self.cfg.get("enabled_sites"))
+        return {k for k, v in sites.items() if v}
 
     def _load_pinned(self) -> List[str]:
         if not PINNED_PATH.is_file():
@@ -2019,7 +2067,12 @@ class StoreBackend:
     def search_localized(self, lang: str, query: str, page: int = 1) -> Tuple[List[MangaEntry], bool]:
         if not (HAS_MULTI_SOURCES and multi_sources is not None and self.session):
             return [], False
-        raw_items, has_next = multi_sources.search_localized_catalog(self.session, lang, query, page=page)
+        enabled_sites = self._enabled_localized_sites()
+        if not enabled_sites:
+            return [], False
+        raw_items, has_next = multi_sources.search_localized_catalog(
+            self.session, lang, query, page=page, enabled_sources=enabled_sites
+        )
         entries: List[MangaEntry] = []
         with self.lock:
             for ri in raw_items:
@@ -2033,6 +2086,7 @@ class StoreBackend:
 
     # ---- Catalog / item / cover / prepare ----
     def catalog(self, src: str, query: str, page: int = 1, lang: Optional[str] = None) -> Tuple[List[MangaEntry], bool]:
+        self._maybe_reload_config()
         src = (src or "all").lower()
         q = (query or "").strip()
         ql = q.lower()

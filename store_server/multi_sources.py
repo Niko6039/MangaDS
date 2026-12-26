@@ -22,8 +22,22 @@ import html as html_lib
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote, urljoin, urlparse
+
+EN_SOURCES: Tuple[str, ...] = ("MangaPill", "WeebCentral", "MangaKatana", "DynastyScans", "NamiComi")
+FR_SOURCES: Tuple[str, ...] = ("FMTeam", "SushiScan", "ScanVF", "LelScans", "NamiComi")
+ALL_LOCALIZED_SOURCES: Tuple[str, ...] = (
+    "DynastyScans",
+    "MangaPill",
+    "WeebCentral",
+    "MangaKatana",
+    "NamiComi",
+    "FMTeam",
+    "SushiScan",
+    "ScanVF",
+    "LelScans",
+)
 
 _UA_HEADERS = {
     "User-Agent": (
@@ -497,31 +511,39 @@ def _search_lelscans(session: Any, query: str, page: int) -> List[RemoteItem]:
     return out
 
 
-def search_localized_catalog(session: Any, lang: str, query: str, page: int = 1) -> Tuple[List[RemoteItem], bool]:
-    """Cerca nei siti localizzati (EN o FR) in sostituzione di MangaWorld."""
+def search_localized_catalog(
+    session: Any,
+    lang: str,
+    query: str,
+    page: int = 1,
+    enabled_sources: Optional[Set[str]] = None,
+) -> Tuple[List[RemoteItem], bool]:
+    """Cerca nei siti localizzati (EN o FR) in sostituzione di MangaWorld, filtrando quelli abilitati."""
     lang = (lang or "en").lower()
     results: List[RemoteItem] = []
     if lang == "fr":
-        fns = [
-            lambda: _search_fmteam(session, query, page),
-            lambda: _search_sushiscan(session, query, page),
-            lambda: _search_scanvf(session, query, page),
-            lambda: _search_lelscans(session, query, page),
-            lambda: _search_namicomi(session, "fr", query, page),
+        providers: List[Tuple[str, Callable[[], List[RemoteItem]]]] = [
+            ("FMTeam", lambda: _search_fmteam(session, query, page)),
+            ("SushiScan", lambda: _search_sushiscan(session, query, page)),
+            ("ScanVF", lambda: _search_scanvf(session, query, page)),
+            ("LelScans", lambda: _search_lelscans(session, query, page)),
+            ("NamiComi", lambda: _search_namicomi(session, "fr", query, page)),
         ]
     else:
-        fns = [
-            lambda: _search_mangapill(session, query, page),
-            lambda: _search_weebcentral(session, query, page),
-            lambda: _search_mangakatana(session, query, page),
-            lambda: _search_dynasty(session, query, page),
-            lambda: _search_namicomi(session, "en", query, page),
+        providers = [
+            ("MangaPill", lambda: _search_mangapill(session, query, page)),
+            ("WeebCentral", lambda: _search_weebcentral(session, query, page)),
+            ("MangaKatana", lambda: _search_mangakatana(session, query, page)),
+            ("DynastyScans", lambda: _search_dynasty(session, query, page)),
+            ("NamiComi", lambda: _search_namicomi(session, "en", query, page)),
         ]
-    for fn in fns:
+    for src_name, fn in providers:
+        if enabled_sources is not None and src_name not in enabled_sources:
+            continue
         try:
             results.extend(fn())
         except Exception as exc:
-            print(f"[MULTI search {lang}] errore: {exc}")
+            print(f"[MULTI search {lang} {src_name}] errore: {exc}")
     return results, bool(results)
 
 

@@ -18,8 +18,10 @@ from urllib.parse import urlparse, urlunparse
 from PyQt6.QtCore import QObject, QThread, pyqtSignal
 from PyQt6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -69,15 +71,45 @@ DEFAULT_PRESETS: Dict[str, Dict[str, str]] = {
     },
 }
 
+DEFAULT_ENABLED_SITES: Dict[str, bool] = {
+    "DynastyScans": True,
+    "MangaPill": True,
+    "WeebCentral": True,
+    "MangaKatana": True,
+    "NamiComi": True,
+    "FMTeam": True,
+    "SushiScan": True,
+    "ScanVF": True,
+    "LelScans": True,
+}
+
+# Coppie (chiave_interna, etichetta_UI) per la griglia 3x4 dei server Store
+SERVER_CHECKBOX_SPECS: Tuple[Tuple[str, str], ...] = (
+    ("enable_mangadex", "MangaDex (IT/EN/FR)"),
+    ("enable_mangaworld", "MangaWorld (IT)"),
+    ("enable_nhentai", "nHentai (+18)"),
+    ("site:MangaPill", "MangaPill (EN)"),
+    ("site:WeebCentral", "WeebCentral (EN)"),
+    ("site:MangaKatana", "MangaKatana (EN)"),
+    ("site:DynastyScans", "DynastyScans (EN)"),
+    ("site:NamiComi", "NamiComi (EN/FR)"),
+    ("site:FMTeam", "FMTeam (FR)"),
+    ("site:SushiScan", "SushiScan (FR)"),
+    ("site:ScanVF", "Scan-VF (FR)"),
+    ("site:LelScans", "LelScans (FR)"),
+)
+
 PORTABLE_STORE_CONFIG_DEFAULTS: Dict[str, Any] = {
     "port": 8787,
     "discovery_port": 8788,
     "local_dirs": [],
     "cache_dir": "cache",
     "store_password": "",
+    "store_lang": "it",
     "enable_mangadex": True,
     "enable_mangaworld": True,
     "enable_nhentai": True,
+    "enabled_sites": dict(DEFAULT_ENABLED_SITES),
     "mangadex_langs": ["it"],
     "use_doh": True,
     "max_page_width": 1200,
@@ -108,6 +140,12 @@ QPushButton#secondaryBtn { background: #1f2530; border: 1px solid #343d4d; paddi
 QPushButton#secondaryBtn:hover { background: #2a3240; border-color: #4b5568; }
 QPushButton#verifyBtn { background: #0f766e; border: 1px solid #14b8a6; }
 QPushButton#verifyBtn:hover { background: #115e59; }
+QPushButton#miniBtn { background: #1f2530; border: 1px solid #343d4d; padding: 3px 10px; font-size: 12px; color: #cbd5e1; }
+QPushButton#miniBtn:hover { background: #2a3240; border-color: #4b5568; }
+QCheckBox { spacing: 7px; color: #e2e8f0; padding: 2px 4px; }
+QCheckBox::indicator { width: 15px; height: 15px; border-radius: 4px; border: 1px solid #3b4454; background: #101217; }
+QCheckBox::indicator:hover { border-color: #60a5fa; }
+QCheckBox::indicator:checked { background: #2563eb; border-color: #3b82f6; }
 """
 
 
@@ -375,20 +413,74 @@ def read_store_config_password(path: Path = STORE_CONFIG_PATH) -> str:
     return ""
 
 
-def sync_store_config_password(password: str, path: Path = STORE_CONFIG_PATH, lang: str = "it") -> None:
-    """Sincronizza store_password e lingua catalogo in store_server/store_config.json preservando config portabile."""
+def read_store_server_flags(path: Path = STORE_CONFIG_PATH) -> Dict[str, bool]:
+    flags: Dict[str, bool] = {key: True for key, _ in SERVER_CHECKBOX_SPECS}
+    if not path.is_file():
+        return flags
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            for key in ("enable_mangadex", "enable_mangaworld", "enable_nhentai"):
+                if key in data:
+                    flags[key] = bool(data[key])
+            sites = data.get("enabled_sites")
+            if isinstance(sites, dict):
+                for sname in DEFAULT_ENABLED_SITES:
+                    if sname in sites:
+                        flags[f"site:{sname}"] = bool(sites[sname])
+    except Exception:
+        pass
+    return flags
+
+
+def source_to_server_key(source_name: str) -> Optional[str]:
+    if source_name == "MangaDex":
+        return "enable_mangadex"
+    if source_name in ("MangaWorld", "MangaWorldAdult"):
+        return "enable_mangaworld"
+    if source_name == "nHentai":
+        return "enable_nhentai"
+    if source_name in DEFAULT_ENABLED_SITES:
+        return f"site:{source_name}"
+    return None
+
+
+def sync_store_config_password(
+    password: str,
+    path: Path = STORE_CONFIG_PATH,
+    lang: str = "it",
+    server_flags: Optional[Dict[str, bool]] = None,
+) -> None:
+    """Sincronizza password, lingua catalogo e checkbox server in store_server/store_config.json preservando config portabile."""
     cfg: Dict[str, Any] = dict(PORTABLE_STORE_CONFIG_DEFAULTS)
+    cfg["enabled_sites"] = dict(DEFAULT_ENABLED_SITES)
     if path.is_file():
         try:
             loaded = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
                 cfg.update(loaded)
+                if isinstance(loaded.get("enabled_sites"), dict):
+                    merged_sites = dict(DEFAULT_ENABLED_SITES)
+                    for k, v in loaded["enabled_sites"].items():
+                        if k in merged_sites:
+                            merged_sites[k] = bool(v)
+                    cfg["enabled_sites"] = merged_sites
         except Exception:
             pass
     cfg["store_password"] = password
     if lang in ("it", "en", "fr"):
         cfg["store_lang"] = lang
         cfg["mangadex_langs"] = [lang]
+    if isinstance(server_flags, dict):
+        for key in ("enable_mangadex", "enable_mangaworld", "enable_nhentai"):
+            if key in server_flags:
+                cfg[key] = bool(server_flags[key])
+        sites_cfg = dict(cfg.get("enabled_sites") or DEFAULT_ENABLED_SITES)
+        for sname in DEFAULT_ENABLED_SITES:
+            fkey = f"site:{sname}"
+            if fkey in server_flags:
+                sites_cfg[sname] = bool(server_flags[fkey])
+        cfg["enabled_sites"] = sites_cfg
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
@@ -446,9 +538,11 @@ class BuildGuiWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("MangaDS — Build & Store Configurator (.cia / .3dsx)")
-        self.resize(780, 720)
+        self.resize(820, 840)
         self._presets = self._load_presets()
         self._current_lang: str = "it"
+        self._loading_ui: bool = True
+        self._server_checks: Dict[str, QCheckBox] = {}
         self._thread: QThread | None = None
         self._worker: BuildWorker | None = None
 
@@ -535,6 +629,29 @@ class BuildGuiWindow(QMainWindow):
         r_pw.addWidget(self.pass_toggle_btn)
         sl.addLayout(r_pw)
 
+        srv_hdr = QHBoxLayout()
+        srv_hdr.addWidget(QLabel("Server abilitati nello Store (deseleziona quelli non usati / limitati):"), 1)
+        self.btn_srv_all = QPushButton("Tutti")
+        self.btn_srv_all.setObjectName("miniBtn")
+        self.btn_srv_all.clicked.connect(lambda: self._set_all_servers(True))
+        self.btn_srv_none = QPushButton("Nessuno")
+        self.btn_srv_none.setObjectName("miniBtn")
+        self.btn_srv_none.clicked.connect(lambda: self._set_all_servers(False))
+        srv_hdr.addWidget(self.btn_srv_all)
+        srv_hdr.addWidget(self.btn_srv_none)
+        sl.addLayout(srv_hdr)
+
+        srv_grid = QGridLayout()
+        srv_grid.setHorizontalSpacing(14)
+        srv_grid.setVerticalSpacing(4)
+        for idx, (key, label) in enumerate(SERVER_CHECKBOX_SPECS):
+            cb = QCheckBox(label)
+            cb.setChecked(True)
+            cb.toggled.connect(self._on_server_checkbox_toggled)
+            self._server_checks[key] = cb
+            srv_grid.addWidget(cb, idx // 3, idx % 3)
+        sl.addLayout(srv_grid)
+
         sl.addWidget(QLabel("Link manga da verificare / fissare nello Store (uno per riga):"))
         self.links_edit = QPlainTextEdit()
         self.links_edit.setPlaceholderText(
@@ -575,7 +692,33 @@ class BuildGuiWindow(QMainWindow):
         # Carica valori iniziali
         self._load_store_fields()
         self._load_lang_fields("it")
+        self._loading_ui = False
         self.lang_combo.currentIndexChanged.connect(self._on_lang_changed)
+
+    def _collect_server_flags(self) -> Dict[str, bool]:
+        return {k: cb.isChecked() for k, cb in self._server_checks.items()}
+
+    def _set_all_servers(self, checked: bool) -> None:
+        self._loading_ui = True
+        try:
+            for cb in self._server_checks.values():
+                cb.setChecked(checked)
+        finally:
+            self._loading_ui = False
+        self._save_current_preset(sync_store_cfg=True)
+        enabled_cnt = sum(1 for cb in self._server_checks.values() if cb.isChecked())
+        self.log_box.appendPlainText(
+            f"[STORE] Server abilitati aggiornati: {enabled_cnt}/{len(self._server_checks)} attivi."
+        )
+
+    def _on_server_checkbox_toggled(self, _checked: bool) -> None:
+        if self._loading_ui:
+            return
+        self._save_current_preset(sync_store_cfg=True)
+        enabled_cnt = sum(1 for cb in self._server_checks.values() if cb.isChecked())
+        self.log_box.appendPlainText(
+            f"[STORE] Server abilitati salvati in store_config.json ({enabled_cnt}/{len(self._server_checks)} attivi)."
+        )
 
     def _load_presets(self) -> Dict[str, Dict[str, str]]:
         merged = {k: dict(v) for k, v in DEFAULT_PRESETS.items()}
@@ -598,6 +741,15 @@ class BuildGuiWindow(QMainWindow):
         cfg_pw = read_store_config_password(STORE_CONFIG_PATH)
         meta_pw = str(store.get("password") or "")
         self.store_pass_edit.setText(cfg_pw if cfg_pw else meta_pw)
+        cfg_flags = read_store_server_flags(STORE_CONFIG_PATH)
+        meta_servers = store.get("servers") if isinstance(store.get("servers"), dict) else {}
+        self._loading_ui = True
+        try:
+            for key, cb in self._server_checks.items():
+                val = cfg_flags.get(key, bool(meta_servers.get(key, True)))
+                cb.setChecked(bool(val))
+        finally:
+            self._loading_ui = False
         pinned = load_pinned_urls(PINNED_URLS_PATH)
         if pinned:
             self.links_edit.setPlainText("\n".join(pinned))
@@ -619,14 +771,21 @@ class BuildGuiWindow(QMainWindow):
     def _save_current_preset(self, sync_store_cfg: bool = True) -> None:
         self._stash_current_lang_edits()
         pw = self.store_pass_edit.text()
+        server_flags = self._collect_server_flags()
         self._presets["_store"] = {
             "url": self.store_url_edit.text().strip(),
             "password": pw,
+            "servers": server_flags,
         }
         META_PATH.parent.mkdir(parents=True, exist_ok=True)
         META_PATH.write_text(json.dumps(self._presets, indent=2, ensure_ascii=False), encoding="utf-8")
         if sync_store_cfg:
-            sync_store_config_password(pw, STORE_CONFIG_PATH, lang=self._current_lang)
+            sync_store_config_password(
+                pw,
+                STORE_CONFIG_PATH,
+                lang=self._current_lang,
+                server_flags=server_flags,
+            )
 
     def _on_lang_changed(self) -> None:
         self._stash_current_lang_edits()
@@ -687,12 +846,17 @@ class BuildGuiWindow(QMainWindow):
             raw_esc = html_lib.escape(res.raw)
             msg_esc = html_lib.escape(res.message)
             src_esc = html_lib.escape(res.source)
+            srv_key = source_to_server_key(res.source) if res.supported and res.is_manga else None
+            srv_off = bool(srv_key and srv_key in self._server_checks and not self._server_checks[srv_key].isChecked())
+            disabled_note = (
+                " <span style='color:#fbbf24;'>(spunta server disattivata)</span>" if srv_off else ""
+            )
             html_rows.append(
                 f"<div style='margin:2px 0;'>"
                 f"<span style='color:{st_color};font-weight:700;'>[{st_label}]</span> "
                 f"<span style='background:{bg};color:#fff;padding:1px 6px;border-radius:4px;font-weight:600;'>{src_esc}</span> "
                 f"<span style='color:#e2e8f0;'>{raw_esc}</span> "
-                f"<span style='color:#94a3b8;'>— {msg_esc}</span>"
+                f"<span style='color:#94a3b8;'>— {msg_esc}</span>{disabled_note}"
                 f"</div>"
             )
 
