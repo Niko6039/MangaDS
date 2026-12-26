@@ -1,9 +1,52 @@
-# Builds MangaDS.3dsx and MangaDS.cia with the devkitPro toolchain in Docker.
+# Builds MangaDS.3dsx and MangaDS.cia using local MSYS2 devkitARM if available, otherwise Docker.
 param([string]$Lang = $env:MANGADS_LANG)
 $root = Split-Path $PSScriptRoot
 $lang = if ($Lang) { $Lang.Trim().ToLowerInvariant() } else { "it" }
 if ($lang -notin @("it", "en", "fr")) { $lang = "it" }
-docker build -q -t mangads-build $PSScriptRoot
-if ($LASTEXITCODE) { exit 1 }
-docker run --rm -v "${root}:/work" -w /work mangads-build bash -c "make -j4 MANGADS_LANG=$lang && bash tools/make_cia.sh"
-exit $LASTEXITCODE
+
+$msysBash = "C:\msys64\usr\bin\bash.exe"
+$devkitGxx = "C:\msys64\opt\devkitpro\devkitARM\bin\arm-none-eabi-g++.exe"
+
+if ((Test-Path $msysBash) -and (Test-Path $devkitGxx)) {
+    $drive = $root.Substring(0, 1).ToLowerInvariant()
+    $rest = $root.Substring(2).Replace('\', '/')
+    $msysRoot = "/$drive$rest"
+    $script = @"
+set -e
+export DEVKITPRO="/opt/devkitpro"
+export DEVKITARM="/opt/devkitpro/devkitARM"
+export PATH="/opt/devkitpro/devkitARM/bin:/opt/devkitpro/tools/bin:/usr/local/bin:/usr/bin:/bin"
+cd "$msysRoot"
+mkdir -p build release
+PREV_LANG=`$(cat build/.build_lang 2>/dev/null || true)
+if [ "`$PREV_LANG" != "$lang" ]; then
+    rm -f build/*.o build/*.d release/MangaDS.elf release/MangaDS.3dsx release/MangaDS.cia
+fi
+printf "%s" "$lang" > build/.build_lang
+make -j4 MANGADS_LANG="$lang"
+/usr/bin/bash tools/make_cia.sh
+"@
+    $tmpSh = Join-Path ([IO.Path]::GetTempPath()) ("mangads_build_" + [Guid]::NewGuid().ToString("N") + ".sh")
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [IO.File]::WriteAllText($tmpSh, $script.Replace("`r`n", "`n"), $utf8NoBom)
+    Write-Output "[BUILD] Compilazione locale via MSYS2 devkitARM (MANGADS_LANG=$lang)..."
+    try {
+        & $msysBash $tmpSh
+        exit $LASTEXITCODE
+    } finally {
+        Remove-Item -Force -ErrorAction SilentlyContinue $tmpSh
+    }
+}
+
+if (Get-Command docker -ErrorAction SilentlyContinue) {
+    Write-Output "[BUILD] Compilazione via Docker devkitARM (MANGADS_LANG=$lang)..."
+    docker build -q -t mangads-build $PSScriptRoot
+    if (-not $? -or $LASTEXITCODE -ne 0) { exit 1 }
+    $dockerCmd = "mkdir -p build release && PREV_LANG=`$(cat build/.build_lang 2>/dev/null || true) && if [ `"`$PREV_LANG`" != `"$lang`" ]; then rm -f build/*.o build/*.d release/MangaDS.elf release/MangaDS.3dsx release/MangaDS.cia; fi && printf `"%s`" `"$lang`" > build/.build_lang && make -j4 MANGADS_LANG=$lang && bash tools/make_cia.sh"
+    docker run --rm -v "${root}:/work" -w /work mangads-build bash -c $dockerCmd
+    if (-not $? -or $LASTEXITCODE -ne 0) { exit 1 }
+    exit 0
+}
+
+Write-Error "[BUILD] Nessun toolchain trovato: installa MSYS2 devkitARM (C:\msys64\opt\devkitpro\devkitARM) oppure Docker Desktop."
+exit 1

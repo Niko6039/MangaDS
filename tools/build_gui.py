@@ -3,11 +3,15 @@
 
 from __future__ import annotations
 
+import ctypes
+import hashlib
 import html as html_lib
 import ipaddress
 import json
 import os
 import re
+import shutil
+import string
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -38,6 +42,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 MAKEFILE_PATH = ROOT_DIR / "Makefile"
 BUILD_PS1 = ROOT_DIR / "tools" / "build.ps1"
 META_PATH = ROOT_DIR / "tools" / "build_meta.json"
+RELEASE_DIR = ROOT_DIR / "release"
 STORE_DIR = ROOT_DIR / "store_server"
 STORE_CONFIG_PATH = STORE_DIR / "store_config.json"
 PINNED_URLS_PATH = STORE_DIR / "pinned_urls.json"
@@ -486,11 +491,161 @@ def sync_store_config_password(
 
 
 def update_makefile_metadata(title: str, description: str, author: str) -> None:
-    text = MAKEFILE_PATH.read_text(encoding="utf-8")
+    text = MAKEFILE_PATH.read_text(encoding="utf-8").replace("\r\n", "\n")
     text = re.sub(r"^APP_TITLE\s*:=.*$", f"APP_TITLE\t:=\t{title}", text, flags=re.M)
     text = re.sub(r"^APP_DESCRIPTION\s*:=.*$", f"APP_DESCRIPTION\t:=\t{description}", text, flags=re.M)
     text = re.sub(r"^APP_AUTHOR\s*:=.*$", f"APP_AUTHOR\t:=\t{author}", text, flags=re.M)
-    MAKEFILE_PATH.write_text(text, encoding="utf-8")
+    MAKEFILE_PATH.write_text(text, encoding="utf-8", newline="\n")
+
+
+@dataclass
+class SdTargetInfo:
+    root: Path
+    label: str
+    score: int
+    removable: bool
+
+
+def _windows_volume_label(drive_root: str) -> str:
+    try:
+        buf = ctypes.create_unicode_buffer(261)
+        ok = ctypes.windll.kernel32.GetVolumeInformationW(
+            ctypes.c_wchar_p(drive_root),
+            buf,
+            len(buf),
+            None,
+            None,
+            None,
+            None,
+            0,
+        )
+        return buf.value.strip() if ok else ""
+    except Exception:
+        return ""
+
+
+def _score_3ds_sd_root(root: Path, removable: bool) -> int:
+    score = 0
+    if (root / "Nintendo 3DS").is_dir():
+        score += 10
+    if (root / "3ds").is_dir():
+        score += 5
+    if (root / "luma").is_dir():
+        score += 5
+    if (root / "boot.firm").is_file():
+        score += 5
+    if (root / "boot.3dsx").is_file():
+        score += 5
+    if (root / "cia").is_dir():
+        score += 3
+    if score > 0 and removable:
+        score += 2
+    return score
+
+
+def detect_3ds_sd_cards() -> List[SdTargetInfo]:
+    """Rileva automaticamente la microSD 3DS collegata controllando i marker standard (Nintendo 3DS, 3ds, luma, boot.firm, cia)."""
+    found: List[SdTargetInfo] = []
+    if os.name == "nt":
+        get_drive_type = ctypes.windll.kernel32.GetDriveTypeW
+        for letter in string.ascii_uppercase:
+            if letter == "C":
+                continue
+            drv = f"{letter}:\\"
+            dtype = int(get_drive_type(ctypes.c_wchar_p(drv)))
+            # 2 = DRIVE_REMOVABLE, 3 = DRIVE_FIXED (lettori USB/SD visti come fissi)
+            if dtype not in (2, 3):
+                continue
+            root = Path(drv)
+            try:
+                if not root.is_dir():
+                    continue
+            except OSError:
+                continue
+            removable = dtype == 2
+            score = _score_3ds_sd_root(root, removable)
+            if score >= 3:
+                lbl = _windows_volume_label(drv) or "SD 3DS"
+                found.append(SdTargetInfo(root=root, label=lbl, score=score, removable=removable))
+    else:
+        user = os.environ.get("USER") or ""
+        bases = [
+            Path("/Volumes"),
+            Path("/mnt"),
+            Path("/media"),
+            *( [Path("/media") / user, Path("/run/media") / user] if user else [] ),
+        ]
+        seen = set()
+        for base in bases:
+            if not base.is_dir():
+                continue
+            try:
+                for cand in base.iterdir():
+                    if not cand.is_dir():
+                        continue
+                    rc = cand.resolve()
+                    if rc in seen:
+                        continue
+                    seen.add(rc)
+                    score = _score_3ds_sd_root(cand, True)
+                    if score >= 3:
+                        found.append(SdTargetInfo(root=cand, label=cand.name, score=score, removable=True))
+            except OSError:
+                continue
+
+    found.sort(key=lambda x: (x.score, x.removable), reverse=True)
+    return found
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def deploy_build_to_sd(sd_root: Path, release_dir: Path = RELEASE_DIR) -> List[Dict[str, Any]]:
+    """Copia MangaDS.3dsx in <SD>/3ds/ e MangaDS.cia in <SD>/cia/ sostituendo eventuali file precedenti e verificando SHA256."""
+    pairs = [
+        (release_dir / "MangaDS.3dsx", sd_root / "3ds" / "MangaDS.3dsx"),
+        (release_dir / "MangaDS.cia", sd_root / "cia" / "MangaDS.cia"),
+    ]
+    for src, _ in pairs:
+        if not src.is_file():
+            raise FileNotFoundError(f"File build mancante: {src}")
+
+    results: List[Dict[str, Any]] = []
+    for src, dst in pairs:
+        replaced = dst.exists()
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_name(f".{dst.name}.tmp")
+        try:
+            shutil.copyfile(src, tmp)
+            os.replace(tmp, dst)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+        src_sha = _sha256_file(src)
+        dst_sha = _sha256_file(dst)
+        if src_sha != dst_sha:
+            raise RuntimeError(f"Verifica SHA256 fallita per {dst}")
+        results.append(
+            {
+                "src": str(src),
+                "dst": str(dst),
+                "replaced": replaced,
+                "size": dst.stat().st_size,
+                "sha256": dst_sha,
+            }
+        )
+    return results
 
 
 class BuildWorker(QObject):
@@ -679,21 +834,60 @@ class BuildGuiWindow(QMainWindow):
 
         main.addWidget(store_card)
 
-        # ---- Build Action + Output ----
-        self.build_btn = QPushButton("Salva metadati e Compila (.cia + .3dsx)")
+        # ---- SD 3DS Deploy + Build Action + Output ----
+        sd_row = QHBoxLayout()
+        self.sd_deploy_check = QCheckBox(
+            "Invia automaticamente su SD 3DS rilevata (3ds/MangaDS.3dsx + cia/MangaDS.cia, sostituisce i vecchi)"
+        )
+        self.sd_deploy_check.setChecked(True)
+        self.sd_deploy_check.toggled.connect(self._on_sd_deploy_toggled)
+        self.sd_status_label = QLabel("")
+        self.sd_refresh_btn = QPushButton("Aggiorna SD")
+        self.sd_refresh_btn.setObjectName("miniBtn")
+        self.sd_refresh_btn.clicked.connect(self._refresh_sd_status)
+        sd_row.addWidget(self.sd_deploy_check, 1)
+        sd_row.addWidget(self.sd_status_label)
+        sd_row.addWidget(self.sd_refresh_btn)
+        main.addLayout(sd_row)
+
+        self.build_btn = QPushButton("Salva metadati, Compila e Invia su SD (.cia + .3dsx)")
         self.build_btn.clicked.connect(self._on_build)
         main.addWidget(self.build_btn)
 
         self.log_box = QPlainTextEdit()
         self.log_box.setReadOnly(True)
-        self.log_box.setPlaceholderText("Output compilazione Docker (devkitARM)...")
+        self.log_box.setPlaceholderText("Output compilazione (devkitARM MSYS2 / Docker)...")
         main.addWidget(self.log_box, 1)
 
         # Carica valori iniziali
         self._load_store_fields()
         self._load_lang_fields("it")
         self._loading_ui = False
+        self._refresh_sd_status()
+        self._update_build_button_label()
         self.lang_combo.currentIndexChanged.connect(self._on_lang_changed)
+
+    def _update_build_button_label(self) -> None:
+        if self.sd_deploy_check.isChecked():
+            self.build_btn.setText("Salva metadati, Compila e Invia su SD (.cia + .3dsx)")
+        else:
+            self.build_btn.setText("Salva metadati e Compila (.cia + .3dsx)")
+
+    def _on_sd_deploy_toggled(self, _checked: bool) -> None:
+        self._update_build_button_label()
+        if not self._loading_ui:
+            self._save_current_preset(sync_store_cfg=False)
+
+    def _refresh_sd_status(self) -> Optional[SdTargetInfo]:
+        targets = detect_3ds_sd_cards()
+        if targets:
+            t = targets[0]
+            self.sd_status_label.setText(f"SD rilevata: {t.root} [{t.label}]")
+            self.sd_status_label.setStyleSheet("color: #4ade80; font-weight: 600;")
+            return t
+        self.sd_status_label.setText("Nessuna SD 3DS rilevata")
+        self.sd_status_label.setStyleSheet("color: #fbbf24; font-weight: 600;")
+        return None
 
     def _collect_server_flags(self) -> Dict[str, bool]:
         return {k: cb.isChecked() for k, cb in self._server_checks.items()}
@@ -745,6 +939,7 @@ class BuildGuiWindow(QMainWindow):
         meta_servers = store.get("servers") if isinstance(store.get("servers"), dict) else {}
         self._loading_ui = True
         try:
+            self.sd_deploy_check.setChecked(bool(store.get("auto_deploy_sd", True)))
             for key, cb in self._server_checks.items():
                 val = cfg_flags.get(key, bool(meta_servers.get(key, True)))
                 cb.setChecked(bool(val))
@@ -776,6 +971,7 @@ class BuildGuiWindow(QMainWindow):
             "url": self.store_url_edit.text().strip(),
             "password": pw,
             "servers": server_flags,
+            "auto_deploy_sd": self.sd_deploy_check.isChecked(),
         }
         META_PATH.parent.mkdir(parents=True, exist_ok=True)
         META_PATH.write_text(json.dumps(self._presets, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -924,10 +1120,35 @@ class BuildGuiWindow(QMainWindow):
     def _on_build_done(self, ok: bool, msg: str) -> None:
         self.build_btn.setEnabled(True)
         self.log_box.appendPlainText(f"[{'OK' if ok else 'ERRORE'}] {msg}")
-        if ok:
-            QMessageBox.information(self, "Build completata", msg)
-        else:
+        if not ok:
             QMessageBox.critical(self, "Errore build", msg)
+            return
+
+        final_msg = msg
+        if self.sd_deploy_check.isChecked():
+            target = self._refresh_sd_status()
+            if target is None:
+                warn = "[SD] Nessuna SD 3DS rilevata: file comunque pronti in release/."
+                self.log_box.appendPlainText(warn)
+                final_msg += "\n\nNessuna SD 3DS rilevata: file salvati solo in release/."
+            else:
+                try:
+                    deployed = deploy_build_to_sd(target.root, RELEASE_DIR)
+                    lines = [f"Copiati su SD {target.root} ({target.label}):"]
+                    for item in deployed:
+                        status_tag = "sostituito" if item["replaced"] else "nuovo"
+                        self.log_box.appendPlainText(
+                            f"[SD] {item['dst']} ({status_tag}, {item['size']} byte, SHA256 OK)"
+                        )
+                        lines.append(f"- {item['dst']} ({status_tag})")
+                    final_msg += "\n\n" + "\n".join(lines)
+                except Exception as exc:
+                    err = f"Errore copia su SD ({target.root}): {exc}"
+                    self.log_box.appendPlainText(f"[SD ERRORE] {err}")
+                    QMessageBox.warning(self, "Build OK, errore copia SD", f"{msg}\n\n{err}")
+                    return
+
+        QMessageBox.information(self, "Build completata", final_msg)
 
 
 def main() -> int:
