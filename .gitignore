@@ -9,3 +9,6 @@ __pycache__/
 *.ppm
 /samples/
 /shots/
+store_server/launcher_rs/target/
+store_server/cache/
+MangaDS_Store.lnk

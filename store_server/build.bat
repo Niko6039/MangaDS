@@ -20,4 +20,6 @@ if errorlevel 1 (
 )
 
 copy /Y "%APP_DIR%launcher_rs\target\release\mangads_store_launcher.exe" "%APP_DIR%MangaDS_Store.exe" >nul
-echo [OK] Creato: %APP_DIR%MangaDS_Store.exe
+for %%I in ("%APP_DIR%..") do set "ROOT_DIR=%%~fI"
+powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut('%ROOT_DIR%\MangaDS_Store.lnk'); $s.TargetPath = '%APP_DIR%MangaDS_Store.exe'; $s.WorkingDirectory = '%APP_DIR:~0,-1%'; $s.IconLocation = '%APP_DIR%MangaDS_Store.exe,0'; $s.Save()" >nul 2>&1
+echo [OK] Creato: %APP_DIR%MangaDS_Store.exe e collegamento %ROOT_DIR%\MangaDS_Store.lnk
