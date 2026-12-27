@@ -640,7 +640,7 @@ void Store::runJob(const JobReq& req) {
         if (!req.forceDiscover && !targetH.empty()) {
             ok = pingServer(targetH, targetP, err, needsAuth, pingSources, pingExtraSources, pingMs);
         }
-        if (!ok && req.manualHost.empty()) {
+        if (!ok && req.manualHost.empty() && (!isRemote || req.forceDiscover)) {
             std::string dh;
             int dp = kDefaultPort;
             int lanPingMs = req.fastProbe ? 1200 : 2500;
@@ -653,6 +653,11 @@ void Store::runJob(const JobReq& req) {
                 err = i18n::kStorePcNotFound;
             }
         }
+        logStore(std::string("CONNECT target=") + (targetH.empty() ? "<discover>" : net::buildBaseUrl(targetH, targetP)) +
+                 " force=" + (req.forceDiscover ? "1" : "0") +
+                 " ok=" + (ok ? "1" : "0") +
+                 " auth=" + (needsAuth ? "1" : "0") +
+                 " err=" + err);
         if (ok) saveStoreCfg(targetH, targetP, mode, pw);
         S_LOCK();
         resConnDone_ = true;

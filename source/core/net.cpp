@@ -489,7 +489,8 @@ static int curlXferCb(void* userdata, curl_off_t dltotal, curl_off_t, curl_off_t
 
 static void applyTlsOpts(CURL* c) {
     // Same 3DS homebrew mbedTLS 2.28.8 setting as nh_direct: TLS 1.2 encryption without
-    // strict RTC/system-CA checks that fail on unconfigured 3DS clocks.
+    // strict RTC/system-CA checks that fail on unconfigured 3DS clocks. Force IPv4 since 3DS socInit is IPv4-only.
+    curl_easy_setopt(c, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L);
     curl_easy_setopt(c, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);

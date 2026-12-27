@@ -219,8 +219,16 @@ void loadStoreCfg(std::string& host, int& port, NhMode& nhMode, std::string& pas
     host.clear();
     port = kDefaultPort;
     nhMode = NhMode::Auto;
-    password = defaultStorePassword();
+    std::string curDefUrl = defaultStoreUrl();
+    std::string curDefPw = defaultStorePassword();
+    password = curDefPw;
+
     bool hasPwLine = false;
+    bool hasDefUrlLine = false;
+    bool hasDefPwLine = false;
+    std::string storedDefUrl;
+    std::string storedDefPw;
+
     FILE* f = fopen(storeConfigPath().c_str(), "r");
     if (f) {
         char line[256];
@@ -229,7 +237,19 @@ void loadStoreCfg(std::string& host, int& port, NhMode& nhMode, std::string& pas
             while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n')) line[--len] = '\0';
             char buf[200] = "";
             int v = 0;
-            if (strncmp(line, "pw ", 3) == 0) {
+            if (strncmp(line, "defurl ", 7) == 0) {
+                storedDefUrl = line + 7;
+                hasDefUrlLine = true;
+            } else if (strcmp(line, "defurl") == 0) {
+                storedDefUrl.clear();
+                hasDefUrlLine = true;
+            } else if (strncmp(line, "defpw ", 6) == 0) {
+                storedDefPw = line + 6;
+                hasDefPwLine = true;
+            } else if (strcmp(line, "defpw") == 0) {
+                storedDefPw.clear();
+                hasDefPwLine = true;
+            } else if (strncmp(line, "pw ", 3) == 0) {
                 password = line + 3;
                 hasPwLine = true;
             } else if (strcmp(line, "pw") == 0) {
@@ -237,7 +257,8 @@ void loadStoreCfg(std::string& host, int& port, NhMode& nhMode, std::string& pas
                 hasPwLine = true;
             } else if (sscanf(line, "nhmode %d", &v) == 1) {
                 if (v >= 0 && v <= 2) nhMode = (NhMode)v;
-            } else if (host.empty() && sscanf(line, "%199s %d", buf, &v) >= 1 && strcmp(buf, "nhmode") != 0) {
+            } else if (host.empty() && sscanf(line, "%199s %d", buf, &v) >= 1 &&
+                       strcmp(buf, "nhmode") != 0 && strcmp(buf, "defurl") != 0 && strcmp(buf, "defpw") != 0) {
                 std::string parsedH;
                 int parsedP = kDefaultPort;
                 if (net::parseEndpoint(buf, parsedH, parsedP, kDefaultPort)) {
@@ -249,11 +270,20 @@ void loadStoreCfg(std::string& host, int& port, NhMode& nhMode, std::string& pas
         }
         fclose(f);
     }
-    if (host.empty()) {
-        std::string defUrl = defaultStoreUrl();
-        if (!defUrl.empty()) net::parseEndpoint(defUrl, host, port, kDefaultPort);
+
+    if ((!hasDefUrlLine && !curDefUrl.empty()) || (hasDefUrlLine && storedDefUrl != curDefUrl)) {
+        host.clear();
+        port = kDefaultPort;
     }
-    if (!hasPwLine && password.empty()) password = defaultStorePassword();
+    if ((!hasDefPwLine && !curDefPw.empty()) || (hasDefPwLine && storedDefPw != curDefPw)) {
+        password = curDefPw;
+        hasPwLine = false;
+    }
+
+    if (host.empty() && !curDefUrl.empty()) {
+        net::parseEndpoint(curDefUrl, host, port, kDefaultPort);
+    }
+    if (!hasPwLine && password.empty()) password = curDefPw;
 
     PwTxtOverride ov = loadPwTxtOverride();
     if (ov.hasUrl) {
@@ -273,6 +303,8 @@ void saveStoreCfg(const std::string& host, int port, NhMode nhMode, const std::s
     if (!host.empty()) fprintf(f, "%s %d\n", host.c_str(), port);
     fprintf(f, "nhmode %d\n", (int)nhMode);
     fprintf(f, "pw %s\n", password.c_str());
+    fprintf(f, "defurl %s\n", defaultStoreUrl().c_str());
+    fprintf(f, "defpw %s\n", defaultStorePassword().c_str());
     fclose(f);
 }
 
