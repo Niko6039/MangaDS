@@ -582,7 +582,7 @@ static bool fetchSearchPageCached(const std::string& cacheKeyPrefix, const std::
     double now = plat::nowMs();
     LightLock_Lock(&g_lock);
     auto it = g_nhPageCache.find(key);
-    if (it != g_nhPageCache.end() && (now - it->second.cachedMs) < 120000.0) {
+    if (it != g_nhPageCache.end() && (now - it->second.cachedMs) < 300000.0) {
         outEntry = it->second;
         LightLock_Unlock(&g_lock);
         return true;
@@ -594,13 +594,16 @@ static bool fetchSearchPageCached(const std::string& cacheKeyPrefix, const std::
     std::vector<uint8_t> body;
     long httpCode = 0;
     bool ok = false;
-    for (int attempt = 0; attempt < 2; attempt++) {
-        if (attempt > 0) svcSleepThread(1500000000LL);
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (attempt > 0) svcSleepThread(1500000000LL * attempt);
         ok = curlGet(c, url, true, body, httpCode, err, 2u << 20, 15000, nullptr);
-        if (ok || httpCode != 429) break;
+        if (ok || (httpCode != 429 && httpCode != 503)) break;
     }
     curl_easy_cleanup(c);
-    if (!ok) return false;
+    if (!ok) {
+        if (httpCode == 429) err = i18n::kErrNhBusy429;
+        return false;
+    }
 
     JVal root;
     JParser parser((const char*)body.data(), (const char*)body.data() + body.size());
@@ -719,7 +722,7 @@ bool search(const std::string& query, int page, std::vector<Item>& outItems, boo
         std::vector<Item> collected;
         int curAp = st.nextApiPage;
         int fetches = 0;
-        while (curAp >= 1 && fetches < 2 && collected.size() < 18) {
+        while (curAp >= 1 && fetches < 2 && collected.size() < 12) {
             NhPageCacheEntry pg;
             if (curAp == 1) pg = firstEntry;
             else if (!fetchSearchPageCached(ckPrefix, makeUrl(curAp), curAp, pg, err)) return false;

@@ -378,6 +378,7 @@ private:
     std::string resErr_, resStatus_, resToast_;
     bool resToastBad_ = false;
     bool resUnauthorized_ = false;
+    bool resUpstreamBusy_ = false;
     bool resCatDone_ = false;
     bool resCatAppend_ = false;
     int resCatPage_ = 1;
@@ -705,15 +706,9 @@ void Store::runJob(const JobReq& req) {
             std::vector<nh::Item> nhItems;
             bool gotNext = false;
             std::string err;
-            int minFav = req.filters.minFav;
-            int maxFav = req.filters.maxFav;
-            if (minFav == 0 && req.filters.ratingLevel > 0) {
-                static const int kFavSteps[5] = {0, 0, 100, 500, 1000};
-                int lvl = std::max(0, std::min(4, req.filters.ratingLevel));
-                minFav = kFavSteps[lvl];
-            }
             bool ok = nh::search(req.query, std::max(1, req.page), nhItems, gotNext, err,
-                                 req.filters.lang, req.filters.terms, minFav, maxFav, sortToken);
+                                 req.filters.lang, req.filters.terms,
+                                 req.filters.minFav, req.filters.maxFav, sortToken);
             std::vector<StoreItem> parsed;
             if (ok) {
                 parsed.reserve(nhItems.size());
@@ -762,25 +757,20 @@ void Store::runJob(const JobReq& req) {
         if (!req.filters.terms.empty()) {
             rawPath += "&genres=" + net::urlEncode(req.filters.termsCsv());
         }
-        if (req.filters.minFav > 0 || req.filters.maxFav > 0 || req.filters.ratingLevel > 0 || req.filters.sortDir > 0) {
+        if (req.filters.minFav > 0 || req.filters.maxFav > 0 || req.filters.minScore10 > 0 ||
+            req.filters.maxScore10 > 0 || req.filters.sortDir > 0) {
             if (nhentaiOnly_ && srcId == "nhentai") {
                 if (req.filters.minFav > 0) rawPath += "&min_rating=" + std::to_string(req.filters.minFav);
                 if (req.filters.maxFav > 0) rawPath += "&max_rating=" + std::to_string(req.filters.maxFav);
                 if (req.filters.minFav > 0 || req.filters.maxFav > 0 || req.filters.sortDir > 0) {
                     rawPath += "&sort=" + sortToken;
                 }
-            } else if (nhentaiOnly_ && srcId == "mangaworldadult") {
-                static const int kMwaScores[6] = {0, 5, 6, 7, 8, 9};
-                int lvl = std::max(0, std::min(5, req.filters.ratingLevel));
-                if (lvl > 0) rawPath += "&min_rating=" + std::to_string(kMwaScores[lvl]);
+            } else {
+                if (req.filters.minScore10 > 0) rawPath += "&min_rating=" + formatScore10(req.filters.minScore10);
+                if (req.filters.maxScore10 > 0) rawPath += "&max_rating=" + formatScore10(req.filters.maxScore10);
                 if (effSort == 1) rawPath += "&sort=asc";
                 else if (effSort == 2) rawPath += "&sort=desc";
-                else if (req.filters.sortDir == 3) rawPath += "&sort=newest";
-            } else if (req.filters.ratingLevel > 0) {
-                static const int kRegScores[5] = {0, 6, 7, 8, 9};
-                int lvl = std::max(0, std::min(4, req.filters.ratingLevel));
-                rawPath += "&min_rating=" + std::to_string(kRegScores[lvl]);
-                rawPath += "&sort=rating";
+                else if (effSort == 3) rawPath += "&sort=newest";
             }
         }
         std::string path = withPw(rawPath, pw);
@@ -796,6 +786,7 @@ void Store::runJob(const JobReq& req) {
         int gotPage = req.page;
         bool gotNext = false;
         bool unauthorized = false;
+        bool upstreamBusy = false;
         if (ok && status == 200) {
             parseCatalog(body, parsed, gotPage, gotNext);
             auto hsIt = hdr.find(nhentaiOnly_ ? "x-store-extra-sources" : "x-store-sources");
@@ -805,7 +796,20 @@ void Store::runJob(const JobReq& req) {
             }
         } else if (ok) {
             unauthorized = (status == 401);
-            err = unauthorized ? std::string(i18n::kStorePasswordRequired) : i18n::storeServerHttpErr(status);
+            if (unauthorized) {
+                err = std::string(i18n::kStorePasswordRequired);
+            } else if (status == 429 || status == 503) {
+                std::vector<std::string> errLines;
+                parseLines(body, errLines);
+                std::string bodyErr;
+                if (!errLines.empty() && errLines[0].rfind("ERR ", 0) == 0) {
+                    bodyErr = strutil::trimAscii(errLines[0].substr(4));
+                }
+                err = bodyErr.empty() ? std::string(i18n::kStoreUpstreamBusy) : bodyErr;
+                upstreamBusy = true;
+            } else {
+                err = i18n::storeServerHttpErr(status);
+            }
             ok = false;
         }
         std::string firstLine;
@@ -823,6 +827,7 @@ void Store::runJob(const JobReq& req) {
         resCatPage_ = gotPage;
         resCatHasNext_ = gotNext;
         if (unauthorized) resUnauthorized_ = true;
+        if (upstreamBusy) resUpstreamBusy_ = true;
         if (ok) {
             resItems_ = std::move(parsed);
             if (hasHdrSources) {
@@ -1326,7 +1331,8 @@ void Store::loadSdCatalog() {
 
         int effSort = filters_.effectiveSort(nhentaiOnly_);
         const bool needXmlFilter = !filters_.terms.empty() || !filters_.lang.empty() ||
-                                   filters_.ratingLevel > 0 || filters_.minFav > 0 || filters_.maxFav > 0 ||
+                                   filters_.minScore10 > 0 || filters_.maxScore10 > 0 ||
+                                   filters_.minFav > 0 || filters_.maxFav > 0 ||
                                    (effSort == 1 || effSort == 2);
         if (needXmlFilter && !entry.coverPath.empty()) {
             Cbz book;
@@ -1372,13 +1378,10 @@ void Store::loadSdCatalog() {
                 if (filters_.minFav > 0 && fav < filters_.minFav) continue;
                 if (filters_.maxFav > 0 && fav > filters_.maxFav) continue;
             }
-        } else if (filters_.ratingLevel > 0 && !it.rating.empty()) {
+        } else if ((filters_.minScore10 > 0 || filters_.maxScore10 > 0) && !it.rating.empty()) {
             double val = strtod(it.rating.c_str(), nullptr);
-            static const double kMinSc[6] = {0.0, 5.0, 6.0, 7.0, 8.0, 9.0};
-            static const double kRegSc[5] = {0.0, 6.0, 7.0, 8.0, 9.0};
-            double minReq = nhentaiOnly_ ? kMinSc[std::max(0, std::min(5, filters_.ratingLevel))]
-                                         : kRegSc[std::max(0, std::min(4, filters_.ratingLevel))];
-            if (val < minReq) continue;
+            if (filters_.minScore10 > 0 && val + 1e-6 < filters_.minScore10 / 10.0) continue;
+            if (filters_.maxScore10 > 0 && val - 1e-6 > filters_.maxScore10 / 10.0) continue;
         }
         if (!filters_.lang.empty() && filters_.lang != "all" && filters_.lang != "auto") {
             std::string il = strutil::toLowerAscii(it.lang);
@@ -1550,7 +1553,9 @@ void Store::selectSourceIndex(int idx) {
     if (src_ >= tabOffset_ + vis) tabOffset_ = src_ - vis + 1;
     tabOffset_ = std::max(0, std::min(tabOffset_, std::max(0, total - vis)));
     std::string nextId = currentSrcId();
-    if (nhentaiOnly_ && ((prevId == "nhentai") != (nextId == "nhentai"))) {
+    if (nhentaiOnly_ &&
+        (((prevId == "nhentai") != (nextId == "nhentai")) ||
+         ((prevId == "mangaworldadult") != (nextId == "mangaworldadult")))) {
         filters_.reset();
     }
     inDetail_ = false;
@@ -1609,6 +1614,12 @@ void Store::startCatalog(bool append) {
         page_ = 1;
         hasNext_ = false;
         loadingMore_ = false;
+#ifdef __3DS__
+        S_LOCK();
+        pendingCover_.clear();
+        pendingCoverPrefetch_.clear();
+        S_UNLOCK();
+#endif
         statusText_ = query_.empty() ? std::string(i18n::kStoreLoadingCatalog) : (std::string(i18n::kStoreSearchingPrefix) + query_);
     }
     JobReq r;
@@ -2119,14 +2130,21 @@ void Store::openFilterMenu() {
                             }
                             openFilterMenu();
                         }, nullptr});
-    } else if (nhentaiOnly_ && sid == "mangaworldadult") {
+    } else {
         rows.push_back({i18n::kStoreFilterStarsLabel, [this] {
-                            filters_.ratingLevel = (filters_.ratingLevel + 1) % 6;
-                            if (filters_.ratingLevel > 0 && filters_.sortDir == 0) filters_.sortDir = 1;
+                            static const int kMinPresets[8] = {0, 50, 60, 70, 75, 80, 85, 90};
+                            int next = 0;
+                            for (int p : kMinPresets) {
+                                if (p > filters_.minScore10) { next = p; break; }
+                            }
+                            filters_.minScore10 = next;
+                            if (filters_.maxScore10 > 0 && filters_.minScore10 > filters_.maxScore10)
+                                filters_.maxScore10 = 0;
+                            if (filters_.minScore10 > 0 && filters_.sortDir == 0) filters_.sortDir = 1;
                             app.sound.play(Sfx::Toggle);
                         }, [this]() -> std::string {
-                            static const char* const labels[6] = {i18n::kStoreStarsAny, "* 5+", "* 6+", "* 7+", "* 8+", "* 9+"};
-                            return labels[std::max(0, std::min(5, filters_.ratingLevel))];
+                            return filters_.minScore10 > 0 ? ("* " + formatScore10(filters_.minScore10) + "+")
+                                                           : std::string(i18n::kStoreStarsAny);
                         }});
         rows.push_back({i18n::kStoreFilterOrderLabel, [this] {
                             filters_.sortDir = (filters_.sortDir + 1) % 4;
@@ -2135,34 +2153,75 @@ void Store::openFilterMenu() {
                             if (filters_.sortDir == 1) return i18n::kStoreOrderMinMax;
                             if (filters_.sortDir == 2) return i18n::kStoreOrderMaxMin;
                             if (filters_.sortDir == 3) return i18n::kStoreOrderRecent;
-                            if (filters_.ratingLevel > 0) return std::string(i18n::kStoreOrderAuto) + " (" + i18n::kStoreOrderMinMax + ")";
+                            if (filters_.minScore10 > 0 || filters_.maxScore10 > 0) {
+                                return std::string(i18n::kStoreOrderAuto) + " (" + i18n::kStoreOrderMinMax + ")";
+                            }
                             return i18n::kStoreOrderPopular;
                         }});
-        std::string gVal = filters_.terms.empty() ? i18n::kStoreLangAll : (std::to_string(filters_.terms.size()) + " sel.");
-        rows.push_back({std::string(i18n::kStoreFilterGenresLabel), [this] { openTermsGrid(); }, nullptr, nullptr, gVal});
-    } else {
-        rows.push_back({i18n::kStoreFilterStarsLabel, [this] {
-                            filters_.ratingLevel = (filters_.ratingLevel + 1) % 5;
+        rows.push_back({i18n::kStoreFilterMaxStarsLabel, [this] {
+                            static const int kMaxPresets[9] = {0, 60, 70, 75, 80, 85, 90, 95, 100};
+                            int next = 0;
+                            for (int p : kMaxPresets) {
+                                if (p > filters_.maxScore10 && p >= filters_.minScore10) { next = p; break; }
+                            }
+                            filters_.maxScore10 = next;
+                            if (filters_.maxScore10 > 0 && filters_.sortDir == 0) filters_.sortDir = 1;
                             app.sound.play(Sfx::Toggle);
                         }, [this]() -> std::string {
-                            static const char* const labels[5] = {i18n::kStoreStarsAny, "* 6+", "* 7+", "* 8+", "* 9+"};
-                            return labels[std::max(0, std::min(4, filters_.ratingLevel))];
+                            return filters_.maxScore10 > 0 ? ("* " + formatScore10(filters_.maxScore10))
+                                                           : std::string(i18n::kStoreFavUnlimited);
                         }});
-        rows.push_back({i18n::kStoreFilterLangLabel, [this] {
-                            static const char* const codes[5] = {"", "all", "it", "en", "fr"};
-                            int cur = 0;
-                            for (int i = 0; i < 5; i++) if (filters_.lang == codes[i]) cur = i;
-                            filters_.lang = codes[(cur + 1) % 5];
-                            app.sound.play(Sfx::Toggle);
-                        }, [this]() -> std::string {
-                            if (filters_.lang == "all") return i18n::kStoreLangAll;
-                            if (filters_.lang == "it") return "IT";
-                            if (filters_.lang == "en") return "EN";
-                            if (filters_.lang == "fr") return "FR";
-                            return i18n::kStoreLangAuto;
-                        }});
+        if (!nhentaiOnly_) {
+            rows.push_back({i18n::kStoreFilterLangLabel, [this] {
+                                static const char* const codes[5] = {"", "all", "it", "en", "fr"};
+                                int cur = 0;
+                                for (int i = 0; i < 5; i++) if (filters_.lang == codes[i]) cur = i;
+                                filters_.lang = codes[(cur + 1) % 5];
+                                app.sound.play(Sfx::Toggle);
+                            }, [this]() -> std::string {
+                                if (filters_.lang == "all") return i18n::kStoreLangAll;
+                                if (filters_.lang == "it") return "IT";
+                                if (filters_.lang == "en") return "EN";
+                                if (filters_.lang == "fr") return "FR";
+                                return i18n::kStoreLangAuto;
+                            }});
+        }
         std::string gVal = filters_.terms.empty() ? i18n::kStoreLangAll : (std::to_string(filters_.terms.size()) + " sel.");
         rows.push_back({std::string(i18n::kStoreFilterGenresLabel), [this] { openTermsGrid(); }, nullptr, nullptr, gVal});
+        rows.push_back({i18n::kStoreFilterCustomMin, [this] {
+                            std::string init = filters_.minScore10 > 0
+                                                   ? (filters_.minScore10 % 10 == 0
+                                                          ? std::to_string(filters_.minScore10 / 10)
+                                                          : std::to_string(filters_.minScore10))
+                                                   : "";
+                            std::string out;
+                            if (plat::askText(i18n::kStoreMinScorePrompt, init, out, true)) {
+                                filters_.minScore10 = parseScore10Input(out);
+                                if (filters_.maxScore10 > 0 && filters_.minScore10 > filters_.maxScore10)
+                                    filters_.maxScore10 = 0;
+                                if (filters_.minScore10 > 0 && filters_.sortDir == 0) filters_.sortDir = 1;
+                            }
+                        }, [this]() -> std::string {
+                            return filters_.minScore10 > 0 ? ("* " + formatScore10(filters_.minScore10) + "+")
+                                                           : std::string(i18n::kStoreStarsAny);
+                        }});
+        rows.push_back({i18n::kStoreFilterCustomMax, [this] {
+                            std::string init = filters_.maxScore10 > 0
+                                                   ? (filters_.maxScore10 % 10 == 0
+                                                          ? std::to_string(filters_.maxScore10 / 10)
+                                                          : std::to_string(filters_.maxScore10))
+                                                   : "";
+                            std::string out;
+                            if (plat::askText(i18n::kStoreMaxScorePrompt, init, out, true)) {
+                                filters_.maxScore10 = parseScore10Input(out);
+                                if (filters_.maxScore10 > 0 && filters_.minScore10 > filters_.maxScore10)
+                                    filters_.minScore10 = filters_.maxScore10;
+                                if (filters_.maxScore10 > 0 && filters_.sortDir == 0) filters_.sortDir = 1;
+                            }
+                        }, [this]() -> std::string {
+                            return filters_.maxScore10 > 0 ? ("* " + formatScore10(filters_.maxScore10))
+                                                           : std::string(i18n::kStoreFavUnlimited);
+                        }});
     }
     rows.push_back({i18n::kStoreFilterApply, [this] {
                         inDetail_ = false;
@@ -2437,7 +2496,7 @@ int Store::update(const Input& in) {
 
     // Drain async results from the network thread.
     if (hasResult_.exchange(false)) {
-        bool cDone, cOk, cNeedsAuth, catDone, catAppend, catHasNext, catSrcDone, itDone, sdCheckDone, sdAutoInl, covDone, dlDone, dlOk, tBad, unauth;
+        bool cDone, cOk, cNeedsAuth, catDone, catAppend, catHasNext, catSrcDone, itDone, sdCheckDone, sdAutoInl, covDone, dlDone, dlOk, tBad, unauth, upstreamBusy;
         std::string h, err, st, toast, covId, dlVid, sdOrigId;
         int p = kDefaultPort, catPage = 1;
         std::vector<StoreSourceTab> newSources;
@@ -2458,6 +2517,7 @@ int Store::update(const Input& in) {
         }
         toast = resToast_; resToast_.clear(); tBad = resToastBad_;
         unauth = resUnauthorized_; resUnauthorized_ = false;
+        upstreamBusy = resUpstreamBusy_; resUpstreamBusy_ = false;
         catDone = resCatDone_; resCatDone_ = false;
         catAppend = resCatAppend_; catPage = resCatPage_; catHasNext = resCatHasNext_;
         catSrcDone = resCatSourcesDone_; resCatSourcesDone_ = false;
@@ -2604,7 +2664,7 @@ int Store::update(const Input& in) {
                 errText_.clear();
                 syncCoverCache();
                 if (needFallbackReload) startCatalog(false);
-            } else if (nhentaiOnly_ && nhUsePc_ && nhMode_ == NhMode::Auto && !unauth) {
+            } else if (nhentaiOnly_ && nhUsePc_ && nhMode_ == NhMode::Auto && !unauth && !upstreamBusy) {
                 switchNhBackend(false, true, i18n::kStorePcDroppedDirect);
             } else if (!unauth && directBootActive_ && !directBootFallbackTried_ && !nhentaiOnly_ && !net::isRemoteHost(host_, port_)) {
                 directBootActive_ = false;

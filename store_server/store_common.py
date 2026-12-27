@@ -21,6 +21,10 @@ except Exception:
     HAS_MULTI_SOURCES = False
 
 BASE_DIR = Path(__file__).resolve().parent
+
+
+class UpstreamBusyError(RuntimeError):
+    """Segnala errore/throttling temporaneo della sorgente remota (429/5xx/rete)."""
 CONFIG_PATH = BASE_DIR / "store_config.json"
 PINNED_PATH = BASE_DIR / "pinned_urls.json"
 PW_TXT_CANDIDATES: Tuple[Path, ...] = (BASE_DIR.parent / "pw.txt", BASE_DIR / "pw.txt")

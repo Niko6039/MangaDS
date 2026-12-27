@@ -729,16 +729,24 @@ def _filter_remote_items(
     items: List[RemoteItem],
     genres: Optional[List[str]] = None,
     min_rating: float = 0.0,
+    max_rating: float = 0.0,
+    sort_by: str = "",
 ) -> List[RemoteItem]:
     req_g = [g.strip().lower() for g in (genres or []) if g.strip()]
+    min_r = max(0.0, float(min_rating or 0.0))
+    max_r = max(0.0, float(max_rating or 0.0))
+    if max_r > 0 and min_r > max_r:
+        min_r, max_r = max_r, min_r
     out: List[RemoteItem] = []
     for it in items:
-        if min_rating > 0:
+        if min_r > 0 or max_r > 0:
             try:
                 val = float((it.rating or "").strip() or "0")
             except ValueError:
                 val = 0.0
-            if val < min_rating:
+            if min_r > 0 and val < min_r:
+                continue
+            if max_r > 0 and (val <= 0 or val > max_r):
                 continue
         if req_g and it.genres:
             hay = it.genres.lower()
@@ -751,6 +759,19 @@ def _filter_remote_items(
             if not ok:
                 continue
         out.append(it)
+    sort_l = (sort_by or "").strip().lower()
+    want_asc = sort_l in ("asc", "min", "min_to_max", "rating_asc") or (not sort_l and (min_r > 0 or max_r > 0))
+    want_desc = sort_l in ("desc", "max", "max_to_min", "rating", "rating_desc")
+    if (want_asc or want_desc) and len(out) > 1:
+        def _rkey(x: RemoteItem) -> Tuple[int, float]:
+            try:
+                v = float((x.rating or "").strip() or "0")
+            except ValueError:
+                v = 0.0
+            if v <= 0:
+                return (1, 0.0)
+            return (0, v if want_asc else -v)
+        out.sort(key=_rkey)
     return out
 
 
@@ -762,6 +783,8 @@ def search_localized_catalog(
     enabled_sources: Optional[Set[str]] = None,
     genres: Optional[List[str]] = None,
     min_rating: float = 0.0,
+    max_rating: float = 0.0,
+    sort_by: str = "",
 ) -> Tuple[List[RemoteItem], bool]:
     """Cerca nei siti localizzati (EN o FR) filtrando quelli abilitati."""
     lang = (lang or "en").lower()
@@ -774,6 +797,8 @@ def search_localized_catalog(
         _run_providers_parallel(providers, f"MULTI search {lang}"),
         genres=genres,
         min_rating=min_rating,
+        max_rating=max_rating,
+        sort_by=sort_by,
     )
     return results, bool(results)
 
@@ -787,6 +812,8 @@ def search_all_enabled_sites(
     max_per_source: int = 6,
     genres: Optional[List[str]] = None,
     min_rating: float = 0.0,
+    max_rating: float = 0.0,
+    sort_by: str = "",
 ) -> Tuple[List[RemoteItem], bool]:
     """Cerca in parallelo su tutti i siti EN e FR abilitati (usato in 'Tutti' o quando abilitati)."""
     nc_lang = "fr" if prefer_lang == "fr" else "en"
@@ -810,6 +837,8 @@ def search_all_enabled_sites(
         _run_providers_parallel(providers, "MULTI all", max_per_source=max_per_source),
         genres=genres,
         min_rating=min_rating,
+        max_rating=max_rating,
+        sort_by=sort_by,
     )
     return results, bool(results)
 
@@ -822,6 +851,8 @@ def search_single_source(
     lang: str = "en",
     genres: Optional[List[str]] = None,
     min_rating: float = 0.0,
+    max_rating: float = 0.0,
+    sort_by: str = "",
 ) -> Tuple[List[RemoteItem], bool]:
     """Cerca su un singolo sito di multi_sources (es. tab dedicato su 3DS)."""
     key = (source_name or "").strip().lower()
@@ -840,7 +871,9 @@ def search_single_source(
     if not fn:
         return [], False
     try:
-        items = _filter_remote_items(fn() or [], genres=genres, min_rating=min_rating)
+        items = _filter_remote_items(
+            fn() or [], genres=genres, min_rating=min_rating, max_rating=max_rating, sort_by=sort_by
+        )
         return items, bool(items)
     except Exception as exc:
         print(f"[MULTI single {key}] errore: {exc}")

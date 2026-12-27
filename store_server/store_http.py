@@ -12,7 +12,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler
 from typing import Any, Dict, List, Optional, Tuple, Type, Union
 
-from store_common import MangaEntry, clean_field, get_lan_ip
+from store_common import MangaEntry, UpstreamBusyError, clean_field, get_lan_ip
 
 
 def format_item(e: MangaEntry) -> str:
@@ -259,16 +259,24 @@ class StoreHandler(BaseHTTPRequestHandler):
                 page = max(1, int((qs.get("page") or ["1"])[0]))
             except ValueError:
                 page = 1
-            entries, has_next = backend.catalog(
-                src,
-                q,
-                page=page,
-                lang=req_lang,
-                genres=genres_list,
-                min_rating=min_rating,
-                max_rating=max_rating,
-                sort_by=sort_by,
-            )
+            try:
+                entries, has_next = backend.catalog(
+                    src,
+                    q,
+                    page=page,
+                    lang=req_lang,
+                    genres=genres_list,
+                    min_rating=min_rating,
+                    max_rating=max_rating,
+                    sort_by=sort_by,
+                )
+            except UpstreamBusyError as exc:
+                self._send_text(
+                    f"ERR {clean_field(str(exc), 120)}\n",
+                    503,
+                    extra_headers=self._sources_headers(backend),
+                )
+                return
             lines = [f"OK {len(entries)} {page} {1 if has_next else 0}"]
             for e in entries:
                 lines.append(format_item(e))

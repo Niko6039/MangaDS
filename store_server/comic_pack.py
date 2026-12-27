@@ -420,6 +420,7 @@ def parse_comic_info(cbz_path: Path) -> Dict[str, Any]:
                 out["manga"] = tag("Manga")
                 out["format"] = tag("Format")
                 out["age_rating"] = tag("AgeRating")
+                out["rating"] = tag("CommunityRating") or tag("Rating")
     except Exception:
         pass
     return out

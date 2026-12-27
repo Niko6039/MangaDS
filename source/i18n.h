@@ -443,6 +443,8 @@ inline constexpr const char* const kStorePcOfflineDirect = I18N_TR("PC offline \
 inline constexpr const char* const kStorePcOffline = I18N_TR("PC offline", "PC offline", "PC hors ligne");
 inline constexpr const char* const kStoreDirectTag = I18N_TR("Diretto", "Direct", "Direct");
 inline constexpr const char* const kStorePcDroppedDirect = I18N_TR("PC caduto \xc2\xb7 Passo a Diretto 3DS", "PC lost \xc2\xb7 Switching to Direct 3DS", "PC perdu \xc2\xb7 Passage en Direct 3DS");
+inline constexpr const char* const kStoreUpstreamBusy = I18N_TR("Sorgente occupata (429), riprova tra poco.", "Source busy (429), try again soon.", "Source occup\xc3\xa9e (429), r\xc3\xa9essayez bient\xc3\xb4t.");
+inline constexpr const char* const kErrNhBusy429 = I18N_TR("nHentai occupato (HTTP 429), riprova tra poco.", "nHentai busy (HTTP 429), try again.", "nHentai occup\xc3\xa9 (HTTP 429), r\xc3\xa9essayez.");
 inline constexpr const char* const kStoreError = I18N_TR("Errore", "Error", "Erreur");
 inline constexpr const char* const kStoreLoadError = I18N_TR("Errore caricamento", "Load error", "Erreur chargement");
 inline constexpr const char* const kStoreHeadMore = I18N_TR("Altri manga", "More manga", "Plus de mangas");
@@ -478,6 +480,7 @@ inline constexpr const char* const kStoreFootFilters = I18N_TR("Filtri", "Filter
 inline constexpr const char* const kStoreFilterTitle = I18N_TR("Filtri catalogo", "Catalog filters", "Filtres catalogue");
 inline constexpr const char* const kStoreFilterNote = I18N_TR("Filtra per valutazione, ordine e selezione.", "Filter by rating, order and selection.", "Filtrer par note, ordre et sélection.");
 inline constexpr const char* const kStoreFilterStarsLabel = I18N_TR("Stelle min: ", "Min stars: ", "Étoiles min : ");
+inline constexpr const char* const kStoreFilterMaxStarsLabel = I18N_TR("Stelle max: ", "Max stars: ", "Étoiles max : ");
 inline constexpr const char* const kStoreFilterMinFavLabel = I18N_TR("Preferiti min: ", "Min favorites: ", "Favoris min : ");
 inline constexpr const char* const kStoreFilterMaxFavLabel = I18N_TR("Preferiti max: ", "Max favorites: ", "Favoris max : ");
 inline constexpr const char* const kStoreFilterOrderLabel = I18N_TR("Ordine: ", "Order: ", "Ordre : ");
@@ -491,6 +494,8 @@ inline constexpr const char* const kStoreFilterCustomMax = I18N_TR("Soglia max (
 inline constexpr const char* const kStoreFavUnlimited = I18N_TR("Nessuno", "None", "Aucun");
 inline constexpr const char* const kStoreMinFavPrompt = I18N_TR("Preferiti minimi (0 = tutti)", "Minimum favorites (0 = all)", "Favoris min (0 = tous)");
 inline constexpr const char* const kStoreMaxFavPrompt = I18N_TR("Preferiti massimi (0 = illimitato)", "Maximum favorites (0 = unlimited)", "Favoris max (0 = illimité)");
+inline constexpr const char* const kStoreMinScorePrompt = I18N_TR("Voto min (1-10 o 75=7.5, 0=tutti)", "Min rating (1-10 or 75=7.5, 0=any)", "Note min (1-10 ou 75=7.5, 0=toutes)");
+inline constexpr const char* const kStoreMaxScorePrompt = I18N_TR("Voto max (1-10 o 95=9.5, 0=no limite)", "Max rating (1-10 or 95=9.5, 0=unlimited)", "Note max (1-10 ou 95=9.5, 0=illimité)");
 inline constexpr const char* const kStoreFilterLangLabel = I18N_TR("Lingua: ", "Language: ", "Langue : ");
 inline constexpr const char* const kStoreFilterGenresLabel = I18N_TR("Generi (36)", "Genres (36)", "Genres (36)");
 inline constexpr const char* const kStoreFilterTagsLabel = I18N_TR("Tag", "Tags", "Tags");

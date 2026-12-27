@@ -34,6 +34,7 @@ from store_common import (
     PW_TXT_CANDIDATES,
     MangaEntry,
     PrepareJob,
+    UpstreamBusyError,
     VolumeEntry,
     apply_runtime_env_overrides,
     clean_sd_name,
@@ -139,7 +140,8 @@ class StoreBackend:
         self.md_tag_map: Dict[str, str] = {}
         self.md_hosted_path = self.cache_dir / "md_hosted_cache.json"
         self.md_hosted_cache: Dict[str, int] = self._load_md_hosted_cache()
-        self.md_page_cursor: Dict[Tuple[str, int], int] = {}
+        self.md_page_cursor: Dict[Tuple[str, int], Any] = {}
+        self.mw_page_cursor: Dict[Tuple[str, int], int] = {}
         self.cloud_mode = is_cloud_mode()
         self.prep_sem = threading.Semaphore(2)  # 2 slot con finestra RAM limitata (<512 MB anche in cloud)
         self._cover_warm_sem = threading.Semaphore(2)
@@ -153,16 +155,20 @@ class StoreBackend:
         self._cat_cache_ttl = 180.0
         self._nh_cache_lock = threading.Lock()
         self._nh_page_cache: Dict[Tuple[str, str, int], Tuple[float, dict]] = {}
+        self._nh_stale_cache: Dict[Tuple[str, str, int], dict] = {}
         self._nh_total_cache: Dict[Tuple[str, str], Tuple[float, int, int, int]] = {}
         self._nh_asc_state: Dict[str, Tuple[int, set]] = {}
         self._nh_last_req = 0.0
-        self._nh_cache_ttl = 120.0
+        self._nh_cooldown_until = 0.0
+        self._nh_cache_ttl = 300.0
 
         self.rescan_local()
 
     def invalidate_catalog_cache(self) -> None:
         with self._cat_cache_lock:
             self._cat_cache.clear()
+        self.md_page_cursor.clear()
+        self.mw_page_cursor.clear()
         with self._nh_cache_lock:
             self._nh_page_cache.clear()
             self._nh_total_cache.clear()
@@ -578,6 +584,7 @@ class StoreBackend:
             year=str(first_info.get("year") or ""),
             age_rating=str(first_info.get("age_rating") or ""),
             reading_direction=str(first_info.get("manga") or ""),
+            rating=str(first_info.get("rating") or ""),
         )
 
     # ---- MangaDex ----
@@ -694,7 +701,11 @@ class StoreBackend:
                 f"https://api.mangadex.org/manga/{mid}",
                 [("includes[]", "cover_art"), ("includes[]", "author"), ("includes[]", "artist")],
             )
-            return self._md_entry_from_obj(data["data"], prefer_lang=prefer_lang)
+            e = self._md_entry_from_obj(data["data"], prefer_lang=prefer_lang)
+            rscore = self._md_fetch_ratings([mid]).get(mid, 0.0)
+            if rscore > 0:
+                e.rating = f"{rscore:.2f}"
+            return e
         except Exception as exc:
             print(f"[MD fetch] errore: {exc}")
             return None
@@ -738,6 +749,135 @@ class StoreBackend:
             pass
         return out
 
+    def _md_probe_rating_window(
+        self,
+        base_params: List[Tuple[str, str]],
+        offset: int,
+        order_dir: str,
+    ) -> Tuple[List[float], int]:
+        try:
+            params = list(base_params) + [
+                ("limit", "5"),
+                ("offset", str(max(0, offset))),
+                ("order[rating]", order_dir),
+            ]
+            with self.md_lock:
+                wait = 0.22 - (time.monotonic() - self.md_last_req)
+                if wait > 0:
+                    time.sleep(wait)
+                resp = self.session.get("https://api.mangadex.org/manga", params=params, timeout=15)
+                self.md_last_req = time.monotonic()
+            resp.raise_for_status()
+            payload = resp.json()
+            total = int(payload.get("total") or 0)
+            ids = [str(x["id"]) for x in (payload.get("data") or []) if x.get("id")]
+            if not ids:
+                return [], total
+            rmap = self._md_fetch_ratings(ids)
+            vals = sorted(v for v in (rmap.get(m, 0.0) for m in ids) if v > 0)
+            return vals, total
+        except Exception:
+            return [], 0
+
+    def _md_choose_rating_scan(
+        self,
+        base_params: List[Tuple[str, str]],
+        min_r: float,
+        max_r: float,
+        want_asc: bool,
+        want_desc: bool,
+    ) -> Tuple[str, bool, int, int]:
+        """Individua ordine API, direzione scansione e offset iniziale tramite ricerca binaria."""
+        if want_asc:
+            vals0, total = self._md_probe_rating_window(base_params, 0, "asc")
+            if min_r <= 0 or total <= 25 or (vals0 and max(vals0) >= min_r):
+                return "asc", False, 0, total
+            hi_lim = min(max(0, total - 5), 9970)
+            vals_hi, _ = self._md_probe_rating_window(base_params, hi_lim, "asc")
+            if vals_hi and max(vals_hi) >= min_r:
+                lo, hi, best = 5, hi_lim, hi_lim
+                for _ in range(7):
+                    if lo > hi:
+                        break
+                    mid = ((lo + hi) // 2 // 5) * 5
+                    vm, _ = self._md_probe_rating_window(base_params, mid, "asc")
+                    if not vm:
+                        lo = mid + 5
+                        continue
+                    if max(vm) < min_r:
+                        lo = mid + 5
+                    else:
+                        best = mid
+                        if min(vm) >= min_r:
+                            hi = mid - 5
+                        else:
+                            break
+                return "asc", False, max(0, best - 10), total
+            # Oltre 10k risultati < min_r in asc: aggancia la coda >= min_r in order[rating]=desc e risali al contrario
+            lo, hi, best = 0, hi_lim, 0
+            for _ in range(7):
+                if lo > hi:
+                    break
+                mid = ((lo + hi) // 2 // 5) * 5
+                vm, _ = self._md_probe_rating_window(base_params, mid, "desc")
+                if not vm:
+                    hi = mid - 5
+                    continue
+                if max(vm) >= min_r:
+                    best = mid
+                    lo = mid + 5
+                else:
+                    hi = mid - 5
+            hi_excl = min(total, 10000, best + 25)
+            return "desc", True, hi_excl, total
+
+        if want_desc:
+            if max_r <= 0 or max_r >= 9.7:
+                return "desc", False, 0, 10000
+            vals0, total = self._md_probe_rating_window(base_params, 0, "desc")
+            if total <= 25 or (vals0 and min(vals0) <= max_r):
+                return "desc", False, 0, total
+            hi_lim = min(max(0, total - 5), 9970)
+            vals_hi, _ = self._md_probe_rating_window(base_params, hi_lim, "desc")
+            if vals_hi and min(vals_hi) <= max_r:
+                lo, hi, best = 5, hi_lim, hi_lim
+                for _ in range(7):
+                    if lo > hi:
+                        break
+                    mid = ((lo + hi) // 2 // 5) * 5
+                    vm, _ = self._md_probe_rating_window(base_params, mid, "desc")
+                    if not vm:
+                        lo = mid + 5
+                        continue
+                    if min(vm) > max_r:
+                        lo = mid + 5
+                    else:
+                        best = mid
+                        if max(vm) <= max_r:
+                            hi = mid - 5
+                        else:
+                            break
+                return "desc", False, max(0, best - 10), total
+            # Oltre 10k risultati > max_r in desc: aggancia il tetto <= max_r in order[rating]=asc e scendi al contrario
+            lo, hi, best = 0, hi_lim, 0
+            for _ in range(7):
+                if lo > hi:
+                    break
+                mid = ((lo + hi) // 2 // 5) * 5
+                vm, _ = self._md_probe_rating_window(base_params, mid, "asc")
+                if not vm:
+                    hi = mid - 5
+                    continue
+                if min(vm) <= max_r:
+                    best = mid
+                    lo = mid + 5
+                else:
+                    hi = mid - 5
+            hi_excl = min(total, 10000, best + 25)
+            return "asc", True, hi_excl, total
+
+        return "desc", False, 0, 10000
+
     def search_mangadex(
         self,
         query: str,
@@ -745,6 +885,7 @@ class StoreBackend:
         lang_override: Optional[str] = None,
         genres: Optional[List[str]] = None,
         min_rating: float = 0.0,
+        max_rating: float = 0.0,
         sort_by: str = "",
     ) -> Tuple[List[MangaEntry], bool]:
         if not (self.cfg.get("enable_mangadex", True) and self.session):
@@ -783,41 +924,86 @@ class StoreBackend:
                 if uid and uid not in tag_uuids:
                     tag_uuids.append(uid)
 
-        qkey = f"{query.strip().lower()}|{'/'.join(allowed_langs)}|{'/'.join(tag_uuids)}|{sort_by}|{min_rating}"
-        raw_offset = 0 if page == 1 else self.md_page_cursor.get((qkey, page - 1), (page - 1) * 25)
+        min_r = max(0.0, float(min_rating or 0.0))
+        max_r = max(0.0, float(max_rating or 0.0))
+        if max_r > 0 and min_r > max_r:
+            min_r, max_r = max_r, min_r
+        sort_l = (sort_by or "").strip().lower()
+        want_asc = sort_l in ("asc", "min", "min_to_max", "rating_asc")
+        want_desc = sort_l in ("desc", "max", "max_to_min", "rating", "rating_desc")
+        want_newest = sort_l in ("newest", "date", "recent")
+        if not (want_asc or want_desc or want_newest) and (min_r > 0 or max_r > 0):
+            want_asc = True
+
+        base_params: List[Tuple[str, str]] = [
+            ("includes[]", "cover_art"),
+            ("includes[]", "author"),
+            ("includes[]", "artist"),
+            ("contentRating[]", "safe"),
+            ("contentRating[]", "suggestive"),
+            ("hasAvailableChapters", "true"),
+        ]
+        for lg in allowed_langs:
+            base_params.append(("availableTranslatedLanguage[]", lg))
+        for tid in tag_uuids:
+            base_params.append(("includedTags[]", tid))
+        if query.strip():
+            base_params.append(("title", query.strip()))
+
+        qkey = (
+            f"{query.strip().lower()}|{'/'.join(allowed_langs)}|{'/'.join(tag_uuids)}|"
+            f"{sort_l}|{round(min_r, 2)}|{round(max_r, 2)}"
+        )
+        cur_state = None if page == 1 else self.md_page_cursor.get((qkey, page - 1))
+        if cur_state is None:
+            if want_asc or want_desc:
+                api_order, rev_scan, raw_cursor, est_total = self._md_choose_rating_scan(
+                    base_params, min_r, max_r, want_asc, want_desc
+                )
+            else:
+                api_order, rev_scan, raw_cursor, est_total = ("", False, (page - 1) * 25, 10000)
+        else:
+            api_order, rev_scan, raw_cursor, est_total = cur_state
+
         raw_batch_size = 25
         target_valid = 12
-        max_batches = 2 if page == 1 else 3
+        max_batches = 3 if (min_r > 0 or max_r > 0 or rev_scan) else 2
         t_start = time.monotonic()
 
         entries: List[MangaEntry] = []
-        total = raw_offset
+        total = est_total
         cache_dirty = False
+        past_bound = False
+        md_http_err: Optional[str] = None
 
         for _ in range(max_batches):
+            if rev_scan:
+                if raw_cursor <= 0:
+                    break
+                req_off = max(0, raw_cursor - raw_batch_size)
+                req_lim = raw_cursor - req_off
+                if req_lim <= 0:
+                    break
+                raw_cursor = req_off
+            else:
+                if raw_cursor >= 10000:
+                    break
+                req_off = raw_cursor
+                req_lim = min(raw_batch_size, 10000 - req_off)
+
             params: List[Tuple[str, str]] = [
-                ("limit", str(raw_batch_size)),
-                ("offset", str(raw_offset)),
-                ("includes[]", "cover_art"),
-                ("includes[]", "author"),
-                ("includes[]", "artist"),
-                ("contentRating[]", "safe"),
-                ("contentRating[]", "suggestive"),
-                ("hasAvailableChapters", "true"),
-            ]
-            for lg in allowed_langs:
-                params.append(("availableTranslatedLanguage[]", lg))
-            for tid in tag_uuids:
-                params.append(("includedTags[]", tid))
-            if query.strip():
-                params.append(("title", query.strip()))
-                params.append(("order[relevance]", "desc"))
-            elif sort_by == "rating":
-                params.append(("order[rating]", "desc"))
-            elif sort_by == "newest":
+                ("limit", str(req_lim)),
+                ("offset", str(req_off)),
+            ] + list(base_params)
+            if want_asc or want_desc:
+                params.append(("order[rating]", api_order))
+            elif want_newest:
                 params.append(("order[latestUploadedChapter]", "desc"))
+            elif query.strip():
+                params.append(("order[relevance]", "desc"))
             else:
                 params.append(("order[followedCount]", "desc"))
+
             try:
                 with self.md_lock:
                     wait = 0.22 - (time.monotonic() - self.md_last_req)
@@ -828,14 +1014,18 @@ class StoreBackend:
                 resp.raise_for_status()
                 payload = resp.json()
             except Exception as exc:
+                md_http_err = f"MangaDex occupato ({type(exc).__name__})"
                 print(f"[MD search] errore: {exc}")
                 break
 
-            batch = payload.get("data") or []
-            total = int(payload.get("total") or 0)
+            batch = list(payload.get("data") or [])
+            total = int(payload.get("total") or total or 0)
             if not batch:
                 break
-            raw_offset += len(batch)
+            if not rev_scan:
+                raw_cursor += len(batch)
+            else:
+                batch.reverse()
 
             cands: List[dict] = []
             for obj in batch:
@@ -862,8 +1052,9 @@ class StoreBackend:
                     else:
                         checked[mid] = val
 
-            valid_mids = [str(o["id"]) for o in cands if checked.get(str(o["id"]), 0) > 0]
-            ratings_map = self._md_fetch_ratings(valid_mids)
+            all_ids = [str(o["id"]) for o in cands if o.get("id")]
+            ratings_map = self._md_fetch_ratings(all_ids)
+            batch_scores = [ratings_map.get(mid, 0.0) for mid in all_ids if ratings_map.get(mid, 0.0) > 0]
 
             with self.lock:
                 for o in cands:
@@ -872,7 +1063,9 @@ class StoreBackend:
                     if cnt <= 0:
                         continue
                     rscore = ratings_map.get(mid, 0.0)
-                    if min_rating > 0 and rscore < min_rating:
+                    if min_r > 0 and rscore < min_r:
+                        continue
+                    if max_r > 0 and (rscore <= 0 or rscore > max_r):
                         continue
                     avail = [str(x).lower() for x in ((o.get("attributes") or {}).get("availableTranslatedLanguages") or [])]
                     chosen_lg = next((lg for lg in allowed_langs if lg in avail), allowed_langs[0] if allowed_langs else "")
@@ -883,13 +1076,36 @@ class StoreBackend:
                     self.items[e.id] = e
                     entries.append(e)
 
-            if len(entries) >= target_valid or raw_offset >= total or (time.monotonic() - t_start) >= 4.0:
+            if batch_scores:
+                if want_asc and max_r > 0 and min(batch_scores) > max_r:
+                    past_bound = True
+                    break
+                if want_desc and min_r > 0 and max(batch_scores) < min_r:
+                    past_bound = True
+                    break
+
+            if not rev_scan and raw_cursor >= min(total, 10000):
                 break
+            if len(entries) >= target_valid or (time.monotonic() - t_start) >= 5.0:
+                break
+
+        if want_asc and len(entries) > 1:
+            entries.sort(key=lambda x: (0 if x.rating else 1, float(x.rating or 0.0)))
+        elif want_desc and len(entries) > 1:
+            entries.sort(key=lambda x: (0 if x.rating else 1, -float(x.rating or 0.0)))
+
+        if not entries and md_http_err:
+            raise UpstreamBusyError(md_http_err)
 
         if cache_dirty:
             self._save_md_hosted_cache()
-        self.md_page_cursor[(qkey, page)] = raw_offset
-        has_next = raw_offset < total
+        self.md_page_cursor[(qkey, page)] = (api_order, rev_scan, raw_cursor, total)
+        if past_bound:
+            has_next = False
+        elif rev_scan:
+            has_next = raw_cursor > 0
+        else:
+            has_next = raw_cursor < min(total, 10000)
         return entries, has_next
 
     def _md_fetch_volume_covers(self, mid: str) -> Dict[str, str]:
@@ -1105,13 +1321,26 @@ class StoreBackend:
             return [], False
         page = max(1, page)
         url = f"{base_url}/archive"
+        min_r = max(0.0, float(min_rating or 0.0))
+        max_r = max(0.0, float(max_rating or 0.0))
+        if max_r > 0 and min_r > max_r:
+            min_r, max_r = max_r, min_r
         sort_l = (sort_by or "").strip().lower()
         want_asc = sort_l in ("asc", "min", "rating_asc", "min_to_max")
         want_desc = sort_l in ("desc", "max", "rating", "rating_desc", "max_to_min")
         want_newest = sort_l in ("newest", "date", "recent")
-        need_multi_scan = (min_rating > 0 or max_rating > 0 or want_asc or want_desc)
-        src_span = 3 if need_multi_scan else 1
-        start_src_page = (page - 1) * src_span + 1
+        if not (want_asc or want_desc or want_newest) and (min_r > 0 or max_r > 0):
+            want_asc = True
+        need_multi_scan = (min_r > 0 or max_r > 0 or want_asc or want_desc)
+        max_scan_pages = (5 if (min_r > 0 or max_r > 0) else 3) if need_multi_scan else 1
+        qkey = (
+            f"{source_name}|{(query or '').strip().lower()}|{'/'.join(genres or [])}|"
+            f"{round(min_r, 2)}|{round(max_r, 2)}|{sort_l}"
+        )
+        cur_p = (
+            page if not need_multi_scan
+            else (1 if page == 1 else self.mw_page_cursor.get((qkey, page - 1), (page - 1) * 3 + 1))
+        )
 
         entries: List[MangaEntry] = []
         seen = set()
@@ -1123,9 +1352,9 @@ class StoreBackend:
         )
         is_adult = source_name == "MangaWorldAdult"
         more_src_pages = False
+        mw_http_err: Optional[str] = None
 
-        for offset_i in range(src_span):
-            cur_p = start_src_page + offset_i
+        for step_i in range(max_scan_pages):
             params: List[Tuple[str, str]] = []
             if query.strip():
                 params.append(("keyword", query.strip()))
@@ -1147,6 +1376,7 @@ class StoreBackend:
                 resp.raise_for_status()
                 text = resp.text
             except Exception as exc:
+                mw_http_err = f"{source_name} non raggiungibile"
                 print(f"[{source_name} search] errore: {exc}")
                 break
 
@@ -1167,9 +1397,9 @@ class StoreBackend:
                     rval = float(rating_str) if rating_str else 0.0
                 except ValueError:
                     rval = 0.0
-                if min_rating > 0 and (not rating_str or rval < min_rating):
+                if min_r > 0 and (not rating_str or rval < min_r):
                     continue
-                if max_rating > 0 and (not rating_str or rval > max_rating):
+                if max_r > 0 and (not rating_str or rval > max_r):
                     continue
                 cm = re.search(r'<img[^>]+src="([^"]+)"', blk, re.I)
                 cover_url = html_lib.unescape(cm.group(1)) if cm else ""
@@ -1200,18 +1430,22 @@ class StoreBackend:
                 f"page={cur_p + 1}" in text or 'rel="next"' in text or raw_found >= 20
             )
             more_src_pages = page_has_next
+            cur_p += 1
             if not page_has_next:
                 break
+            if need_multi_scan and len(entries) >= 16 and step_i >= 1:
+                break
+
+        if not entries and mw_http_err:
+            raise UpstreamBusyError(mw_http_err)
+
+        if need_multi_scan:
+            self.mw_page_cursor[(qkey, page)] = cur_p
 
         if want_asc and len(entries) > 1:
-            entries.sort(
-                key=lambda x: (0, float(x.rating)) if x.rating else (1, 0.0)
-            )
+            entries.sort(key=lambda x: (0 if x.rating else 1, float(x.rating or 0.0)))
         elif want_desc and len(entries) > 1:
-            entries.sort(
-                key=lambda x: float(x.rating or "0") if x.rating else -1.0,
-                reverse=True,
-            )
+            entries.sort(key=lambda x: (0 if x.rating else 1, -float(x.rating or 0.0)))
 
         has_next = bool(entries) and more_src_pages
         with self.lock:
@@ -1409,19 +1643,27 @@ class StoreBackend:
     def _nh_fetch_detail(self, code: str) -> Optional[dict]:
         if not self.session:
             return None
-        try:
-            resp = self.session.get(
-                f"{_NHENTAI_API_BASE}/galleries/{code}",
-                headers=self._nh_headers(),
-                timeout=18,
-            )
-            if not resp.ok:
-                print(f"[NH detail] #{code} HTTP {resp.status_code}")
+        for attempt in range(2):
+            try:
+                resp = self.session.get(
+                    f"{_NHENTAI_API_BASE}/galleries/{code}",
+                    headers=self._nh_headers(),
+                    timeout=18,
+                )
+                if resp.status_code == 429:
+                    with self._nh_cache_lock:
+                        self._nh_cooldown_until = max(self._nh_cooldown_until, time.monotonic() + 2.5)
+                    if attempt == 0:
+                        time.sleep(2.0)
+                        continue
+                if not resp.ok:
+                    print(f"[NH detail] #{code} HTTP {resp.status_code}")
+                    return None
+                return resp.json()
+            except Exception as exc:
+                print(f"[NH detail] #{code} errore: {exc}")
                 return None
-            return resp.json()
-        except Exception as exc:
-            print(f"[NH detail] #{code} errore: {exc}")
-            return None
+        return None
 
     def _nh_entry_from_summary(self, obj: dict) -> MangaEntry:
         code = str(obj.get("id") or "").strip()
@@ -1521,6 +1763,8 @@ class StoreBackend:
             f" \u00b7 Lingue: {', '.join(langs)}" if langs else ""
         )
         entry.info = f"#{entry.remote_id} \u00b7 {pages_count}p"
+        if favs > 0:
+            entry.rating = str(favs)
         entry.writer = ", ".join(artists[:4])
         entry.artist = ", ".join(artists[:4])
         entry.publisher = ", ".join(groups[:3])
@@ -1575,14 +1819,14 @@ class StoreBackend:
                 return hit[1]
 
         payload = None
-        for attempt in range(3):
+        last_err = ""
+        backoffs = (1.5, 2.5, 4.0)
+        for attempt in range(4):
             with self._nh_cache_lock:
                 t_now = time.monotonic()
-                wait_s = max(0.0, self._nh_last_req + 0.45 - t_now)
-                if wait_s > 0:
-                    self._nh_last_req = t_now + wait_s
-                else:
-                    self._nh_last_req = t_now
+                target_t = max(self._nh_last_req + 0.85, self._nh_cooldown_until)
+                wait_s = max(0.0, target_t - t_now)
+                self._nh_last_req = t_now + wait_s
             if wait_s > 0:
                 time.sleep(wait_s)
             try:
@@ -1600,19 +1844,31 @@ class StoreBackend:
                         headers=self._nh_headers(),
                         timeout=18,
                     )
-                if resp.status_code == 429 and attempt < 2:
+                if resp.status_code in (429, 502, 503, 504):
+                    last_err = f"nHentai HTTP {resp.status_code} (troppe richieste, riprova)"
                     ra = resp.headers.get("Retry-After", "").strip()
-                    delay = min(max(float(ra) if ra.isdigit() else 1.8 * (attempt + 1), 1.0), 4.0)
-                    time.sleep(delay)
-                    continue
+                    delay = backoffs[min(attempt, len(backoffs) - 1)]
+                    if ra.isdigit():
+                        delay = min(max(float(ra), 1.0), 8.0)
+                    with self._nh_cache_lock:
+                        self._nh_cooldown_until = max(self._nh_cooldown_until, time.monotonic() + delay)
+                    if attempt < 3:
+                        time.sleep(delay)
+                        continue
+                    break
                 if not resp.ok:
+                    last_err = f"nHentai HTTP {resp.status_code}"
                     print(f"[NH search] HTTP {resp.status_code} sort={api_sort} page={api_page}")
-                    return None
+                    break
                 payload = resp.json()
                 break
             except Exception as exc:
+                last_err = "nHentai temporaneamente non raggiungibile"
                 print(f"[NH search] errore: {exc}")
-                return None
+                if attempt < 1:
+                    time.sleep(1.0)
+                    continue
+                break
 
         if isinstance(payload, dict):
             now_done = time.monotonic()
@@ -1620,13 +1876,23 @@ class StoreBackend:
             per_page = max(1, int(payload.get("per_page") or 25))
             total = int(payload.get("total") or 0)
             with self._nh_cache_lock:
-                if len(self._nh_page_cache) >= 40:
+                if len(self._nh_page_cache) >= 120:
                     oldest = min(self._nh_page_cache.items(), key=lambda kv: kv[1][0])[0]
                     self._nh_page_cache.pop(oldest, None)
                 self._nh_page_cache[ck] = (now_done, payload)
+                if len(self._nh_stale_cache) >= 200:
+                    self._nh_stale_cache.pop(next(iter(self._nh_stale_cache)), None)
+                self._nh_stale_cache[ck] = payload
                 if num_pages > 0 or total > 0:
                     self._nh_total_cache[(query_str, api_sort)] = (now_done, num_pages, total, per_page)
-        return payload
+            return payload
+
+        with self._nh_cache_lock:
+            stale = self._nh_stale_cache.get(ck)
+        if stale is not None:
+            print(f"[NH search] uso cache precedente per {api_sort} p={api_page} ({last_err})")
+            return stale
+        raise UpstreamBusyError(last_err or "nHentai occupato, riprova tra poco")
 
     def search_nhentai(
         self,
@@ -1731,11 +1997,16 @@ class StoreBackend:
 
             collected: List[dict] = []
             cur_ap = next_api_p
-            target_cnt = 18
+            target_cnt = 12
             max_fetches = 2
             fetches = 0
             while cur_ap >= 1 and fetches < max_fetches and len(collected) < target_cnt:
-                pl = self._nh_fetch_search_page(q_use, cur_ap, "popular")
+                try:
+                    pl = self._nh_fetch_search_page(q_use, cur_ap, "popular")
+                except UpstreamBusyError:
+                    if collected:
+                        break
+                    raise
                 fetches += 1
                 cur_ap -= 1
                 if not pl:
@@ -1959,6 +2230,8 @@ class StoreBackend:
         page: int = 1,
         genres: Optional[List[str]] = None,
         min_rating: float = 0.0,
+        max_rating: float = 0.0,
+        sort_by: str = "",
     ) -> Tuple[List[MangaEntry], bool]:
         if not (HAS_MULTI_SOURCES and multi_sources is not None and self.session):
             return [], False
@@ -1967,7 +2240,7 @@ class StoreBackend:
             return [], False
         raw_items, has_next = multi_sources.search_localized_catalog(
             self.session, lang, query, page=page, enabled_sources=enabled_sites,
-            genres=genres, min_rating=min_rating,
+            genres=genres, min_rating=min_rating, max_rating=max_rating, sort_by=sort_by,
         )
         return self._cache_remote_entries(raw_items), has_next
 
@@ -1978,6 +2251,8 @@ class StoreBackend:
         prefer_lang: str = "it",
         genres: Optional[List[str]] = None,
         min_rating: float = 0.0,
+        max_rating: float = 0.0,
+        sort_by: str = "",
     ) -> Tuple[List[MangaEntry], bool]:
         if not (HAS_MULTI_SOURCES and multi_sources is not None and self.session):
             return [], False
@@ -1987,6 +2262,7 @@ class StoreBackend:
         raw_items, has_next = multi_sources.search_all_enabled_sites(
             self.session, query, page=page, enabled_sources=enabled_sites,
             prefer_lang=prefer_lang, genres=genres, min_rating=min_rating,
+            max_rating=max_rating, sort_by=sort_by,
         )
         return self._cache_remote_entries(raw_items), has_next
 
@@ -1998,6 +2274,8 @@ class StoreBackend:
         lang: str = "en",
         genres: Optional[List[str]] = None,
         min_rating: float = 0.0,
+        max_rating: float = 0.0,
+        sort_by: str = "",
     ) -> Tuple[List[MangaEntry], bool]:
         if not (HAS_MULTI_SOURCES and multi_sources is not None and self.session):
             return [], False
@@ -2006,7 +2284,7 @@ class StoreBackend:
             return [], False
         raw_items, has_next = multi_sources.search_single_source(
             self.session, site_key, query, page=page, lang=lang,
-            genres=genres, min_rating=min_rating,
+            genres=genres, min_rating=min_rating, max_rating=max_rating, sort_by=sort_by,
         )
         return self._cache_remote_entries(raw_items), has_next
 
@@ -2141,6 +2419,52 @@ class StoreBackend:
                 self._cat_cache[cache_key] = (now, list(entries), bool(has_next))
         return entries, has_next
 
+    def _filter_and_sort_local(
+        self,
+        ql: str,
+        raw_lang: str,
+        genres: Optional[List[str]],
+        min_rating: float,
+        max_rating: float,
+        sort_by: str,
+    ) -> List[MangaEntry]:
+        req_g = [g.strip().lower() for g in (genres or []) if g.strip()]
+        min_r = max(0.0, float(min_rating or 0.0))
+        max_r = max(0.0, float(max_rating or 0.0))
+        if max_r > 0 and min_r > max_r:
+            min_r, max_r = max_r, min_r
+        matched: List[MangaEntry] = []
+        with self.lock:
+            for eid in self.local_ids:
+                e = self.items.get(eid)
+                if not e:
+                    continue
+                if ql and ql not in e.title.lower() and ql not in e.genres.lower() and ql not in e.desc.lower():
+                    continue
+                if raw_lang in ("it", "en", "fr") and e.lang and e.lang.lower() != raw_lang:
+                    continue
+                if req_g and not all(g in e.genres.lower() for g in req_g):
+                    continue
+                if (min_r > 0 or max_r > 0) and e.rating:
+                    try:
+                        rv = float(str(e.rating).strip())
+                    except ValueError:
+                        rv = 0.0
+                    if rv > 0:
+                        if min_r > 0 and rv < min_r:
+                            continue
+                        if max_r > 0 and rv > max_r:
+                            continue
+                matched.append(e)
+        sl = (sort_by or "").strip().lower()
+        want_asc = sl in ("asc", "min", "min_to_max", "rating_asc") or (not sl and (min_r > 0 or max_r > 0))
+        want_desc = sl in ("desc", "max", "max_to_min", "rating", "rating_desc")
+        if want_asc:
+            matched.sort(key=lambda x: (0 if x.rating else 1, float(x.rating or 0.0)))
+        elif want_desc:
+            matched.sort(key=lambda x: (0 if x.rating else 1, -float(x.rating or 0.0)))
+        return matched
+
     def _catalog_uncached(
         self,
         src: str,
@@ -2158,49 +2482,35 @@ class StoreBackend:
         out: List[MangaEntry] = []
 
         if src == "local":
-            matched: List[MangaEntry] = []
-            req_g = [g.strip().lower() for g in (genres or []) if g.strip()]
-            with self.lock:
-                for eid in self.local_ids:
-                    e = self.items.get(eid)
-                    if not e:
-                        continue
-                    if ql and ql not in e.title.lower() and ql not in e.genres.lower() and ql not in e.desc.lower():
-                        continue
-                    if raw_lang in ("it", "en", "fr") and e.lang and e.lang.lower() != raw_lang:
-                        continue
-                    if req_g and not all(g in e.genres.lower() for g in req_g):
-                        continue
-                    matched.append(e)
+            matched = self._filter_and_sort_local(ql, raw_lang, genres, min_rating, max_rating, sort_by)
             per_page = 20
             start = (page - 1) * per_page
             return matched[start : start + per_page], (start + per_page < len(matched))
 
-        if src == "all" and page == 1 and not genres and min_rating <= 0:
-            with self.lock:
-                for eid in self.local_ids:
-                    e = self.items.get(eid)
-                    if not e:
-                        continue
-                    if ql and ql not in e.title.lower() and ql not in e.genres.lower() and ql not in e.desc.lower():
-                        continue
-                    out.append(e)
+        if src == "all" and page == 1:
+            out.extend(self._filter_and_sort_local(ql, raw_lang, genres, min_rating, max_rating, sort_by))
 
         if src in ("localized", "en", "fr"):
             loc_lang = src if src in ("en", "fr") else ("en" if active_lang == "all" else active_lang)
-            return self.search_localized(loc_lang, q, page=page, genres=genres, min_rating=min_rating)
+            return self.search_localized(
+                loc_lang, q, page=page, genres=genres,
+                min_rating=min_rating, max_rating=max_rating, sort_by=sort_by,
+            )
 
         if src == "mangaworld":
             if raw_lang in ("en", "fr"):
                 # Filtro lingua esplicito su EN/FR: MangaWorld è solo IT
                 return [], False
             if self.cfg.get("enable_mangaworld", True):
-                return self.search_mangaworld(q, page=page, genres=genres, min_rating=min_rating, sort_by=sort_by)
+                return self.search_mangaworld(
+                    q, page=page, genres=genres, min_rating=min_rating, max_rating=max_rating, sort_by=sort_by
+                )
             return [], False
 
         if src == "mangadex":
             return self.search_mangadex(
-                q, page=page, lang_override=active_lang, genres=genres, min_rating=min_rating, sort_by=sort_by
+                q, page=page, lang_override=active_lang, genres=genres,
+                min_rating=min_rating, max_rating=max_rating, sort_by=sort_by,
             )
 
         if src == "nhentai":
@@ -2231,6 +2541,7 @@ class StoreBackend:
             nh_max = int(max_rating) if max_rating >= 1 else 0
             nh_sort = sort_by or ("asc" if nh_fav > 0 else "")
             mw_min = float(min_rating) if (0 < min_rating <= 10) else 0.0
+            mw_max = float(max_rating) if (0 < max_rating <= 10) else 0.0
             it_genre_map = {
                 "arti marziali": "martial arts",
                 "avventura": "adventure",
@@ -2256,10 +2567,11 @@ class StoreBackend:
                     nh_tags.append(mapped)
             buckets_x: List[List[MangaEntry]] = []
             has_next_x = False
+            busy_exc_x: Optional[Exception] = None
             with ThreadPoolExecutor(max_workers=2) as ex:
-                fut_nh = ex.submit(self.search_nhentai, q, page, nh_tags, nh_lang, nh_fav, nh_sort)
+                fut_nh = ex.submit(self.search_nhentai, q, page, nh_tags, nh_lang, nh_fav, nh_max, nh_sort)
                 fut_mwa = (
-                    ex.submit(self.search_mangaworldadult, q, page, genres, mw_min, sort_by)
+                    ex.submit(self.search_mangaworldadult, q, page, genres, mw_min, mw_max, sort_by)
                     if nh_lang in ("", "all", "auto", "it", "italian")
                     else None
                 )
@@ -2272,7 +2584,10 @@ class StoreBackend:
                             buckets_x.append(part)
                         has_next_x = has_next_x or pnext
                     except Exception as exc:
+                        busy_exc_x = exc
                         print(f"[CATALOG extra] errore: {exc}")
+            if not buckets_x and isinstance(busy_exc_x, UpstreamBusyError):
+                raise busy_exc_x
             out_x: List[MangaEntry] = []
             idx_x = 0
             while True:
@@ -2291,7 +2606,7 @@ class StoreBackend:
             if src in known_sites:
                 site_items, site_next = self.search_single_multi(
                     src, q, page=page, lang=("fr" if active_lang == "fr" else "en"),
-                    genres=genres, min_rating=min_rating,
+                    genres=genres, min_rating=min_rating, max_rating=max_rating, sort_by=sort_by,
                 )
                 if raw_lang in ("it", "en", "fr"):
                     site_items = [x for x in site_items if not x.lang or x.lang.lower() == raw_lang]
@@ -2300,18 +2615,19 @@ class StoreBackend:
         # src == "all": esegue in parallelo tutti i server SFW abilitati (MangaWorld + MangaDex + siti EN/FR)
         buckets: List[List[MangaEntry]] = []
         has_next = False
+        busy_exc: Optional[Exception] = None
         tasks: List[Tuple[str, Any]] = []
         with ThreadPoolExecutor(max_workers=3) as ex:
             if self.cfg.get("enable_mangaworld", True) and raw_lang in ("it", "all", "auto", ""):
-                tasks.append(("mw", ex.submit(self.search_mangaworld, q, page, genres, min_rating, sort_by)))
+                tasks.append(("mw", ex.submit(self.search_mangaworld, q, page, genres, min_rating, max_rating, sort_by)))
             if self.cfg.get("enable_mangadex", True):
-                tasks.append(("md", ex.submit(self.search_mangadex, q, page, active_lang, genres, min_rating, sort_by)))
+                tasks.append(("md", ex.submit(self.search_mangadex, q, page, active_lang, genres, min_rating, max_rating, sort_by)))
             if self._enabled_localized_sites() and raw_lang in ("en", "fr", "all", "auto", ""):
                 pref = "fr" if raw_lang == "fr" else "en"
                 if raw_lang in ("en", "fr"):
-                    tasks.append(("ms", ex.submit(self.search_localized, raw_lang, q, page, genres, min_rating)))
+                    tasks.append(("ms", ex.submit(self.search_localized, raw_lang, q, page, genres, min_rating, max_rating, sort_by)))
                 else:
-                    tasks.append(("ms", ex.submit(self.search_all_enabled_localized, q, page, pref, genres, min_rating)))
+                    tasks.append(("ms", ex.submit(self.search_all_enabled_localized, q, page, pref, genres, min_rating, max_rating, sort_by)))
             for _tag, fut in tasks:
                 try:
                     items_part, part_next = fut.result()
@@ -2319,7 +2635,10 @@ class StoreBackend:
                         buckets.append(items_part)
                     has_next = has_next or part_next
                 except Exception as exc:
+                    busy_exc = exc
                     print(f"[CATALOG all {_tag}] errore: {exc}")
+        if not out and not buckets and isinstance(busy_exc, UpstreamBusyError):
+            raise busy_exc
 
         idx = 0
         while True:
@@ -2331,6 +2650,14 @@ class StoreBackend:
             if not added:
                 break
             idx += 1
+
+        sl = (sort_by or "").strip().lower()
+        want_asc = sl in ("asc", "min", "min_to_max", "rating_asc") or (not sl and (min_rating > 0 or max_rating > 0))
+        want_desc = sl in ("desc", "max", "max_to_min", "rating", "rating_desc")
+        if want_asc and len(out) > 1:
+            out.sort(key=lambda x: (0 if x.rating else 1, float(x.rating or 0.0)))
+        elif want_desc and len(out) > 1:
+            out.sort(key=lambda x: (0 if x.rating else 1, -float(x.rating or 0.0)))
         return out, has_next
 
     @staticmethod

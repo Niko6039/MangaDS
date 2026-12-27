@@ -550,6 +550,31 @@ std::string StoreFilters::termsCsv() const {
     return out;
 }
 
+std::string formatScore10(int score10) {
+    if (score10 <= 0) return "0";
+    if (score10 > 100) score10 = 100;
+    int whole = score10 / 10;
+    int rem = score10 % 10;
+    if (rem == 0) return std::to_string(whole);
+    return std::to_string(whole) + "." + std::to_string(rem);
+}
+
+int parseScore10Input(const std::string& raw) {
+    std::string s = strutil::trimAscii(raw);
+    if (s.empty()) return 0;
+    bool hasDot = false;
+    for (char& ch : s) {
+        if (ch == ',') ch = '.';
+        if (ch == '.') hasDot = true;
+    }
+    double v = strtod(s.c_str(), nullptr);
+    if (v <= 0.0) return 0;
+    int tenths = (!hasDot && v > 10.0) ? (int)(v + 0.5) : (int)(v * 10.0 + 0.5);
+    if (tenths < 0) tenths = 0;
+    if (tenths > 100) tenths = 100;
+    return tenths;
+}
+
 const std::vector<std::string>& standardGenres() {
     static const std::vector<std::string> kGenres = {
         "Adulti", "Arti Marziali", "Avventura", "Azione",
