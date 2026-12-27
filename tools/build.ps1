@@ -3,13 +3,15 @@ param(
     [string]$Lang = $env:MANGADS_LANG,
     [string]$StorePassword = $env:MANGADS_STORE_PASSWORD,
     [string]$StoreUrl = $env:MANGADS_STORE_URL,
-    [string]$ExtraPin = $env:MANGADS_EXTRA_PIN
+    [string]$ExtraPin = $env:MANGADS_EXTRA_PIN,
+    [string]$UsePwTxt = $env:MANGADS_USE_PW_TXT
 )
 $root = Split-Path $PSScriptRoot
 $lang = if ($Lang) { $Lang.Trim().ToLowerInvariant() } else { "it" }
 if ($lang -notin @("it", "en", "fr")) { $lang = "it" }
 
-# Fallback automatico da pw.txt (repo root o store_server/) se i parametri CLI sono vuoti
+# Fallback automatico da pw.txt (repo root o store_server/) solo se abilitato (MANGADS_USE_PW_TXT != "0")
+if ($UsePwTxt -ne "0") {
 foreach ($pwFile in @((Join-Path $root "pw.txt"), (Join-Path $root "store_server\pw.txt"))) {
     if (Test-Path $pwFile) {
         $rawLines = Get-Content -Path $pwFile -Encoding UTF8 -ErrorAction SilentlyContinue
@@ -36,6 +38,7 @@ foreach ($pwFile in @((Join-Path $root "pw.txt"), (Join-Path $root "store_server
         if (-not $StoreUrl -and $posUrl) { $StoreUrl = $posUrl }
         if ($posPw -or $posPin -or $posUrl) { break }
     }
+}
 }
 $pwHex = ""
 if ($StorePassword) {

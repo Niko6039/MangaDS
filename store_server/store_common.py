@@ -196,7 +196,9 @@ def apply_runtime_env_overrides(cfg: Dict[str, Any]) -> Dict[str, Any]:
         cfg["port"] = int(env_port)
     if not is_cloud_mode():
         pw_info = read_pw_txt()
-        if "password" in pw_info:
+        pw_url = (pw_info.get("url") or "").strip().lower()
+        is_remote_pw_txt = pw_url.startswith("https://") or ".onrender.com" in pw_url
+        if "password" in pw_info and not is_remote_pw_txt:
             cfg["store_password"] = pw_info["password"]
     if "MANGADS_STORE_PASSWORD" in os.environ:
         cfg["store_password"] = os.environ["MANGADS_STORE_PASSWORD"]

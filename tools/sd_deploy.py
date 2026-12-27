@@ -348,12 +348,20 @@ class BuildWorker(QObject):
     log = pyqtSignal(str)
     finished = pyqtSignal(bool, str)
 
-    def __init__(self, lang: str = "it", store_password: str = "", store_url: str = "", extra_pin: str = "277353") -> None:
+    def __init__(
+        self,
+        lang: str = "it",
+        store_password: str = "",
+        store_url: str = "",
+        extra_pin: str = "277353",
+        use_pw_txt: Optional[bool] = None,
+    ) -> None:
         super().__init__()
         self.lang = lang if lang in ("it", "en", "fr") else "it"
         self.store_password = store_password
         self.store_url = store_url.strip()
         self.extra_pin = extra_pin.strip()
+        self.use_pw_txt = use_pw_txt
 
     def run(self) -> None:
         try:
@@ -367,6 +375,10 @@ class BuildWorker(QObject):
             env = os.environ.copy()
             env["MANGADS_LANG"] = self.lang
             env["MANGADS_STORE_PASSWORD"] = self.store_password
+            if self.use_pw_txt is not None:
+                env["MANGADS_USE_PW_TXT"] = "1" if self.use_pw_txt else "0"
+            else:
+                env.pop("MANGADS_USE_PW_TXT", None)
             if self.store_url:
                 env["MANGADS_STORE_URL"] = self.store_url
             else:

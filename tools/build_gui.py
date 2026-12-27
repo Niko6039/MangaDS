@@ -226,6 +226,17 @@ class BuildGuiWindow(QMainWindow):
         sec2.setObjectName("sectionTitle")
         sl.addWidget(sec2)
 
+        pwtxt_row = QHBoxLayout()
+        self.use_pw_txt_check = QCheckBox("Usa file pw.txt (spuntata = cloud/pw.txt · deselezionata = server locale)")
+        self.use_pw_txt_check.setToolTip(
+            "Se spuntata carica URL, Password e PIN da pw.txt; se tolta compila per il server locale su Wi-Fi (store_config.json)."
+        )
+        self.use_pw_txt_check.toggled.connect(self._on_use_pw_txt_toggled)
+        self.pw_txt_status_label = QLabel("")
+        pwtxt_row.addWidget(self.use_pw_txt_check, 1)
+        pwtxt_row.addWidget(self.pw_txt_status_label)
+        sl.addLayout(pwtxt_row)
+
         self.store_url_edit = QLineEdit()
         self.store_url_edit.setPlaceholderText(
             "Opzionale: IP PC LAN o URL HTTPS Render (es. http://192.168.0.198:8787 o https://tuo-store.onrender.com)"
@@ -386,25 +397,77 @@ class BuildGuiWindow(QMainWindow):
                 pass
         return merged
 
+    def _refresh_pw_txt_badge(self) -> Dict[str, str]:
+        pw_info = read_pw_txt()
+        if pw_info:
+            keys = [k for k in ("url", "password", "extra_pin") if k in pw_info]
+            self.pw_txt_status_label.setText(f"pw.txt: OK ({', '.join(keys)})")
+            self.pw_txt_status_label.setStyleSheet("color: #4ade80; font-weight: 600;")
+        else:
+            self.pw_txt_status_label.setText("pw.txt: vuoto / assente")
+            self.pw_txt_status_label.setStyleSheet("color: #fbbf24; font-weight: 600;")
+        return pw_info
+
+    def _apply_mode_fields(self, use_pw_txt: bool) -> Dict[str, str]:
+        store = self._presets.get("_store", {})
+        pw_info = self._refresh_pw_txt_badge()
+        if use_pw_txt:
+            self.store_url_edit.setText(str(pw_info.get("url") or ""))
+            if "password" in pw_info:
+                self.store_pass_edit.setText(pw_info["password"])
+            if "extra_pin" in pw_info:
+                self.extra_pin_edit.setText(pw_info["extra_pin"])
+        else:
+            local_url = str(store.get("local_url") if "local_url" in store else ("" if pw_info else store.get("url") or ""))
+            self.store_url_edit.setText(local_url)
+            cfg_pw = read_store_config_password(STORE_CONFIG_PATH)
+            local_pw = str(store.get("local_password") or "")
+            self.store_pass_edit.setText(cfg_pw if cfg_pw else local_pw)
+            raw_pin = str(store.get("extra_pin") or "277353").strip()
+            self.extra_pin_edit.setText(raw_pin if len(raw_pin) == 6 and raw_pin.isdigit() else "277353")
+        return pw_info
+
+    def _on_use_pw_txt_toggled(self, checked: bool) -> None:
+        if self._loading_ui:
+            return
+        store = self._presets.setdefault("_store", {})
+        if checked:
+            # Stash current local fields before overwriting UI from pw.txt
+            store["local_url"] = self.store_url_edit.text().strip()
+            store["local_password"] = self.store_pass_edit.text()
+        else:
+            pass
+        self._loading_ui = True
+        try:
+            pw_info = self._apply_mode_fields(checked)
+        finally:
+            self._loading_ui = False
+        self._save_current_preset(sync_store_cfg=True)
+        if checked:
+            if pw_info:
+                loaded_keys = [k for k in ("password", "extra_pin", "url") if k in pw_info]
+                self.log_box.appendPlainText(f"[MODALITÀ CLOUD/PW.TXT] Caricati ({', '.join(loaded_keys)}) da {pw_info['source']}")
+            else:
+                self.log_box.appendPlainText("[MODALITÀ PW.TXT] pw.txt vuoto o assente.")
+        else:
+            self.log_box.appendPlainText("[MODALITÀ LOCALE] Impostata compilazione per server PC su Wi-Fi.")
+
     def _load_store_fields(self) -> None:
         store = self._presets.get("_store", {})
-        pw_info = read_pw_txt()
+        pw_info = self._refresh_pw_txt_badge()
         self._pw_txt_note = ""
-        url_val = str(pw_info.get("url") or store.get("url") or "")
-        self.store_url_edit.setText(url_val)
-        cfg_pw = read_store_config_password(STORE_CONFIG_PATH)
-        meta_pw = str(store.get("password") or "")
-        pw_val = pw_info["password"] if "password" in pw_info else (cfg_pw if cfg_pw else meta_pw)
-        self.store_pass_edit.setText(pw_val)
-        raw_pin = str(pw_info.get("extra_pin") or store.get("extra_pin") or "277353").strip()
-        self.extra_pin_edit.setText(raw_pin if len(raw_pin) == 6 and raw_pin.isdigit() else "277353")
-        if pw_info:
-            loaded_keys = [k for k in ("password", "extra_pin", "url") if k in pw_info]
-            self._pw_txt_note = f"[PW.TXT] Caricati ({', '.join(loaded_keys)}) da {pw_info['source']}"
+        use_pw_txt = bool(store["use_pw_txt"]) if "use_pw_txt" in store else bool(pw_info)
         cfg_flags = read_store_server_flags(STORE_CONFIG_PATH)
         meta_servers = store.get("servers") if isinstance(store.get("servers"), dict) else {}
         self._loading_ui = True
         try:
+            self.use_pw_txt_check.setChecked(use_pw_txt)
+            self._apply_mode_fields(use_pw_txt)
+            if use_pw_txt and pw_info:
+                loaded_keys = [k for k in ("password", "extra_pin", "url") if k in pw_info]
+                self._pw_txt_note = f"[PW.TXT] Caricati ({', '.join(loaded_keys)}) da {pw_info['source']}"
+            elif not use_pw_txt:
+                self._pw_txt_note = "[MODALITÀ LOCALE] Server locale attivo (pw.txt ignorato su tua scelta)."
             self.sd_deploy_check.setChecked(bool(store.get("auto_deploy_sd", True)))
             for key, cb in self._server_checks.items():
                 cb.setChecked(bool(cfg_flags.get(key, bool(meta_servers.get(key, True)))))
@@ -430,14 +493,26 @@ class BuildGuiWindow(QMainWindow):
 
     def _save_current_preset(self, sync_store_cfg: bool = True) -> None:
         self._stash_current_lang_edits()
+        use_pw_txt = self.use_pw_txt_check.isChecked()
+        url_val = self.store_url_edit.text().strip()
         pw = self.store_pass_edit.text()
         extra_pin = self.extra_pin_edit.text().strip()
         if not extra_pin:
             extra_pin = "277353"
         server_flags = self._collect_server_flags()
+        prev_store = self._presets.get("_store", {}) if isinstance(self._presets.get("_store"), dict) else {}
+        if use_pw_txt:
+            local_url = str(prev_store.get("local_url") or "")
+            local_pw = str(prev_store.get("local_password") or read_store_config_password(STORE_CONFIG_PATH))
+        else:
+            local_url = url_val
+            local_pw = pw
         self._presets["_store"] = {
-            "url": self.store_url_edit.text().strip(),
+            "use_pw_txt": use_pw_txt,
+            "url": url_val,
             "password": pw,
+            "local_url": local_url,
+            "local_password": local_pw,
             "extra_pin": extra_pin,
             "servers": server_flags,
             "auto_deploy_sd": self.sd_deploy_check.isChecked(),
@@ -445,7 +520,9 @@ class BuildGuiWindow(QMainWindow):
         META_PATH.parent.mkdir(parents=True, exist_ok=True)
         META_PATH.write_text(json.dumps(self._presets, indent=2, ensure_ascii=False), encoding="utf-8")
         if sync_store_cfg:
-            sync_store_config_password(pw, STORE_CONFIG_PATH, lang=self._current_lang, server_flags=server_flags)
+            # In modalita cloud/pw.txt preserva la password locale del PC server dentro store_config.json
+            sync_pw = local_pw if use_pw_txt else pw
+            sync_store_config_password(sync_pw, STORE_CONFIG_PATH, lang=self._current_lang, server_flags=server_flags)
 
     def _on_lang_changed(self) -> None:
         self._stash_current_lang_edits()
@@ -551,12 +628,14 @@ class BuildGuiWindow(QMainWindow):
         )
         self.build_btn.setEnabled(False)
 
+        use_pw_txt = self.use_pw_txt_check.isChecked()
         self._thread = QThread(self)
         self._worker = BuildWorker(
             lang=code,
             store_password=self.store_pass_edit.text(),
             store_url=self.store_url_edit.text().strip(),
             extra_pin=extra_pin,
+            use_pw_txt=use_pw_txt,
         )
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
