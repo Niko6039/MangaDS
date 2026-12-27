@@ -86,7 +86,7 @@ ifneq (,$(strip $(MANGADS_EXTRA_PIN_HEX)))
 PIN_DEF		:=	-DMANGADS_EXTRA_PIN_HEX=\"$(strip $(MANGADS_EXTRA_PIN_HEX))\"
 endif
 
-CFLAGS	:=	-g -Wall -Os -mword-relocations \
+CFLAGS	:=	-g -Wall -Wno-psabi -Os -mword-relocations \
 			-ffunction-sections -fdata-sections \
 			$(ARCH)
 

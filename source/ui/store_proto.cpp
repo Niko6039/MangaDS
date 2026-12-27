@@ -308,7 +308,7 @@ void saveStoreCfg(const std::string& host, int port, NhMode nhMode, const std::s
     fclose(f);
 }
 
-static std::string decodeHexEnv(const char* hex) {
+[[maybe_unused]] static std::string decodeHexEnv(const char* hex) {
     std::string out;
     auto hexVal = [](char c) -> int {
         if (c >= '0' && c <= '9') return c - '0';

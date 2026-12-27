@@ -115,24 +115,44 @@ std::vector<int16_t> Synth::effect(Sfx which) {
     struct Tone {
         float at, from, to, level, fade;  // seconds, Hz, Hz, 0-1, seconds
     };
-    std::vector<Tone> tones;
+    Tone tones[4] = {};
+    int toneCount = 0;
     float length = 0.1f, paper = 0;
+    auto push = [&](float at, float from, float to, float level, float fade) {
+        if (toneCount < 4) tones[toneCount++] = {at, from, to, level, fade};
+    };
     switch (which) {
-        case Sfx::Move: length = 0.04f; tones = {{0, 1050, 700, 0.30f, 0.008f}}; break;
-        case Sfx::Open: length = 0.26f; tones = {{0, 784, 784, 0.28f, 0.05f}, {0.055f, 1175, 1175, 0.30f, 0.07f}}; break;
-        case Sfx::Back: length = 0.22f; tones = {{0, 880, 880, 0.26f, 0.04f}, {0.05f, 587, 587, 0.28f, 0.06f}}; break;
-        case Sfx::Toggle: length = 0.09f; tones = {{0, 660, 990, 0.30f, 0.025f}}; break;
+        case Sfx::Move: length = 0.04f; push(0, 1050, 700, 0.30f, 0.008f); break;
+        case Sfx::Open:
+            length = 0.26f;
+            push(0, 784, 784, 0.28f, 0.05f);
+            push(0.055f, 1175, 1175, 0.30f, 0.07f);
+            break;
+        case Sfx::Back:
+            length = 0.22f;
+            push(0, 880, 880, 0.26f, 0.04f);
+            push(0.05f, 587, 587, 0.28f, 0.06f);
+            break;
+        case Sfx::Toggle: length = 0.09f; push(0, 660, 990, 0.30f, 0.025f); break;
         case Sfx::Page: length = 0.24f; paper = 0.55f; break;
-        case Sfx::Error: length = 0.28f; tones = {{0, 233, 220, 0.36f, 0.06f}, {0.11f, 185, 175, 0.38f, 0.07f}}; break;
+        case Sfx::Error:
+            length = 0.28f;
+            push(0, 233, 220, 0.36f, 0.06f);
+            push(0.11f, 185, 175, 0.38f, 0.07f);
+            break;
         case Sfx::Done:
             length = 0.6f;
-            tones = {{0, 784, 784, 0.2f, 0.1f}, {0.07f, 988, 988, 0.2f, 0.1f}, {0.14f, 1175, 1175, 0.2f, 0.1f}, {0.21f, 1568, 1568, 0.22f, 0.12f}};
+            push(0, 784, 784, 0.2f, 0.1f);
+            push(0.07f, 988, 988, 0.2f, 0.1f);
+            push(0.14f, 1175, 1175, 0.2f, 0.1f);
+            push(0.21f, 1568, 1568, 0.22f, 0.12f);
             break;
         case Sfx::Count: break;
     }
     const int n = (int)(length * kRate);
     std::vector<float> mix(n, 0.f);
-    for (auto& t : tones) {
+    for (int ti = 0; ti < toneCount; ti++) {
+        const auto& t = tones[ti];
         float phase = 0;
         for (int i = (int)(t.at * kRate); i < n; i++) {
             float s = (float)i / kRate - t.at, env = expf(-s / t.fade) * std::min(1.f, s * 700);
