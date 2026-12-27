@@ -1,9 +1,10 @@
 #include "nh_direct.h"
 #include "../i18n.h"
+#include "cbz.h"
 #include "library.h"
 #include "net.h"
+#include "strutil.h"
 #include <algorithm>
-#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -13,14 +14,15 @@
 #include "../platform.h"
 #include <3ds.h>
 #include <curl/curl.h>
-#include <zlib.h>
 #endif
 
 namespace nh {
 
 #ifndef __3DS__
 void cleanup() {}
-bool search(const std::string&, int, std::vector<Item>&, bool&, std::string& err) {
+void logLine(const std::string&) {}
+bool search(const std::string&, int, std::vector<Item>&, bool&, std::string& err,
+            const std::string&, const std::vector<std::string>&, int, bool) {
     err = i18n::kErrNhOnly3ds;
     return false;
 }
@@ -48,9 +50,7 @@ static const char* const kImgBase = "https://i.nhentai.net/";
 
 static LightLock g_lock;
 static bool g_lockInit = false;
-static bool g_curlInited = false;
 static CURL* g_coverCurl = nullptr;
-static std::map<std::string, std::string> g_dnsCache;
 static std::map<std::string, Detail> g_detailCache;
 
 static void nhLog(const std::string& line) {
@@ -75,18 +75,8 @@ static void ensureLock() {
 }
 
 static bool ensureCurl(std::string& err) {
-    if (!net::ensureInit(err)) return false;
     ensureLock();
-    LightLock_Lock(&g_lock);
-    if (!g_curlInited) {
-        if (curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK) {
-            g_curlInited = true;
-        }
-    }
-    bool ok = g_curlInited;
-    LightLock_Unlock(&g_lock);
-    if (!ok) err = i18n::kErrCurlInit;
-    return ok;
+    return net::ensureInit(err);
 }
 
 void cleanup() {
@@ -96,10 +86,6 @@ void cleanup() {
     if (g_coverCurl) {
         curl_easy_cleanup(g_coverCurl);
         g_coverCurl = nullptr;
-    }
-    if (g_curlInited) {
-        curl_global_cleanup();
-        g_curlInited = false;
     }
     LightLock_Unlock(&g_lock);
 }
@@ -292,109 +278,22 @@ static int progressCb(void* userdata, curl_off_t, curl_off_t, curl_off_t, curl_o
     return (cancel && cancel->load()) ? 1 : 0;
 }
 
-static std::string hostOf(const std::string& url) {
-    size_t s = url.find("://");
-    if (s == std::string::npos) return "";
-    s += 3;
-    size_t e = url.find('/', s);
-    std::string h = e == std::string::npos ? url.substr(s) : url.substr(s, e - s);
-    size_t col = h.find(':');
-    return col == std::string::npos ? h : h.substr(0, col);
-}
-
-static void applyCaBlob(CURL* c) {
-    // mbedTLS 2.28.8 on 3DS can fail rc=60 on both drifted RTC clocks and IP literals
-    // (1.1.1.1 / 8.8.8.8) when VERIFYHOST=2L. Keep TLS 1.2 encryption without peer/host checks
-    // (standard 3DS homebrew libcurl configuration).
-    curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L);
-    curl_easy_setopt(c, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
-}
-
-static std::string resolveDoh(const std::string& host, std::string& err) {
-    ensureLock();
-    LightLock_Lock(&g_lock);
-    auto it = g_dnsCache.find(host);
-    if (it != g_dnsCache.end()) {
-        std::string ip = it->second;
-        LightLock_Unlock(&g_lock);
-        return ip;
-    }
-    LightLock_Unlock(&g_lock);
-
-    static const char* const kResolvers[2] = {"1.1.1.1", "8.8.8.8"};
-    std::string lastDetail;
-    for (int ri = 0; ri < 2; ri++) {
-        CURL* c = curl_easy_init();
-        if (!c) continue;
-        std::vector<uint8_t> body;
-        WriteCtx ctx{&body, 32768, nullptr};
-        std::string url = std::string("https://") + kResolvers[ri] + "/dns-query?name=" +
-                          net::urlEncode(host) + "&type=A";
-        struct curl_slist* hdrs = curl_slist_append(nullptr, "Accept: application/dns-json");
-        curl_easy_setopt(c, CURLOPT_URL, url.c_str());
-        curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
-        curl_easy_setopt(c, CURLOPT_USERAGENT, kUa);
-        curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, writeCb);
-        curl_easy_setopt(c, CURLOPT_WRITEDATA, &ctx);
-        curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, 5000L);
-        curl_easy_setopt(c, CURLOPT_TIMEOUT_MS, 8000L);
-        curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
-        applyCaBlob(c);
-
-        CURLcode rc = curl_easy_perform(c);
-        long httpCode = 0;
-        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &httpCode);
-        curl_slist_free_all(hdrs);
-        curl_easy_cleanup(c);
-
-        if (rc != CURLE_OK || httpCode != 200 || body.empty()) {
-            lastDetail = std::string(kResolvers[ri]) + " rc=" + std::to_string((int)rc) +
-                         " (" + curl_easy_strerror(rc) + ") http=" + std::to_string((int)httpCode);
-            nhLog("DOH " + host + " " + lastDetail);
-            continue;
-        }
-        JVal root;
-        JParser parser((const char*)body.data(), (const char*)body.data() + body.size());
-        if (!parser.parse(root)) {
-            lastDetail = std::string(kResolvers[ri]) + i18n::kErrDohBadJsonSuffix;
-            nhLog("DOH " + host + " " + lastDetail);
-            continue;
-        }
-        const JVal* ans = root.get("Answer");
-        if (!ans || ans->type != JVal::Arr) {
-            lastDetail = std::string(kResolvers[ri]) + i18n::kErrDohNoASuffix;
-            nhLog("DOH " + host + " " + lastDetail);
-            continue;
-        }
-        for (const auto& a : ans->arr) {
-            const JVal* tp = a.get("type");
-            const JVal* dt = a.get("data");
-            if (tp && tp->asInt() == 1 && dt && dt->type == JVal::Str && !dt->s.empty()) {
-                LightLock_Lock(&g_lock);
-                g_dnsCache[host] = dt->s;
-                LightLock_Unlock(&g_lock);
-                nhLog("DOH OK " + host + " -> " + dt->s);
-                return dt->s;
-            }
-        }
-    }
-    err = lastDetail.empty() ? (std::string(i18n::kErrDohPrefix) + host) : ("DoH: " + lastDetail);
-    return "";
-}
-
 static bool curlGet(CURL* c, const std::string& url, bool jsonAccept,
                     std::vector<uint8_t>& outBody, long& outCode, std::string& err,
                     size_t maxBytes, int timeoutMs, std::atomic<bool>* cancel) {
     outBody.clear();
     outCode = 0;
-    std::string host = hostOf(url);
+    std::string host = net::extractHost(url);
     if (host.empty()) {
         err = i18n::kErrBadUrl;
         return false;
     }
-    std::string ip = resolveDoh(host, err);
-    if (ip.empty()) return false;
+    std::string ip;
+    if (!net::resolveDohIpv4(host, ip, err)) {
+        nhLog("DOH " + host + " " + err);
+        return false;
+    }
+    nhLog("DOH OK " + host + " -> " + ip);
 
     std::string resEntry = host + ":443:" + ip;
     struct curl_slist* resolve = curl_slist_append(nullptr, resEntry.c_str());
@@ -424,7 +323,7 @@ static bool curlGet(CURL* c, const std::string& url, bool jsonAccept,
         curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, progressCb);
         curl_easy_setopt(c, CURLOPT_XFERINFODATA, cancel);
     }
-    applyCaBlob(c);
+    net::applyStandardTlsOpts(c);
 
     CURLcode rc = curl_easy_perform(c);
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &outCode);
@@ -461,9 +360,7 @@ static bool curlGet(CURL* c, const std::string& url, bool jsonAccept,
 }
 
 static std::string detectLang(const std::string& title) {
-    std::string low;
-    low.reserve(title.size());
-    for (unsigned char c : title) low += (char)tolower(c);
+    std::string low = strutil::toLowerAscii(title);
     if (low.find("[italian]") != std::string::npos || low.find("[ita]") != std::string::npos) return "IT";
     if (low.find("[english]") != std::string::npos || low.find("[eng]") != std::string::npos) return "EN";
     if (low.find("[spanish]") != std::string::npos) return "ES";
@@ -481,9 +378,7 @@ static std::string extractCode(const std::string& q) {
         while (u < q.size() && q[u] >= '0' && q[u] <= '9') digits += q[u++];
         if (!digits.empty()) return digits;
     }
-    std::string t = q;
-    while (!t.empty() && t.front() == ' ') t.erase(t.begin());
-    while (!t.empty() && t.back() == ' ') t.pop_back();
+    std::string t = strutil::trimAscii(q);
     if (!t.empty() && t.front() == '#') t.erase(t.begin());
     if (t.rfind("nh:", 0) == 0) t = t.substr(3);
     if (!t.empty() && t.size() <= 8) {
@@ -651,13 +546,7 @@ bool search(const std::string& query, int page, std::vector<Item>& outItems, boo
         return true;
     }
 
-    std::string fullQ = query;
-    auto trimCopy = [](std::string s) {
-        while (!s.empty() && s.front() == ' ') s.erase(s.begin());
-        while (!s.empty() && s.back() == ' ') s.pop_back();
-        return s;
-    };
-    fullQ = trimCopy(fullQ);
+    std::string fullQ = strutil::trimAscii(query);
     if (!langFilter.empty() && langFilter != "all" && langFilter != "auto") {
         std::string lf = langFilter;
         if (lf == "en") lf = "english";
@@ -668,7 +557,7 @@ bool search(const std::string& query, int page, std::vector<Item>& outItems, boo
         fullQ += "language:" + lf;
     }
     for (const auto& tg : tagsFilter) {
-        std::string ts = trimCopy(tg);
+        std::string ts = strutil::trimAscii(tg);
         if (ts.empty()) continue;
         if (!fullQ.empty()) fullQ += ' ';
         if (ts.find(' ') != std::string::npos) fullQ += "tag:\"" + ts + "\"";
@@ -751,105 +640,12 @@ bool fetchCover(const std::string& url, std::vector<uint8_t>& outBytes, std::str
     return ok && !outBytes.empty();
 }
 
-// ---- Minimal uncompressed ZIP_STORED writer ----
-struct ZipEntry {
-    std::string name;
-    uint32_t crc = 0;
-    uint32_t size = 0;
-    uint32_t offset = 0;
-};
-
-static void w16(FILE* f, uint16_t v) {
-    uint8_t b[2] = {(uint8_t)(v & 0xFF), (uint8_t)(v >> 8)};
-    fwrite(b, 1, 2, f);
-}
-static void w32(FILE* f, uint32_t v) {
-    uint8_t b[4] = {(uint8_t)(v & 0xFF), (uint8_t)((v >> 8) & 0xFF),
-                    (uint8_t)((v >> 16) & 0xFF), (uint8_t)((v >> 24) & 0xFF)};
-    fwrite(b, 1, 4, f);
-}
-
-static bool writeZipEntry(FILE* f, std::vector<ZipEntry>& cd, const std::string& name,
-                          const uint8_t* data, size_t len) {
-    long pos = ftell(f);
-    if (pos < 0) return false;
-    ZipEntry e;
-    e.name = name;
-    e.offset = (uint32_t)pos;
-    e.size = (uint32_t)len;
-    e.crc = (uint32_t)crc32(0L, data, (uInt)len);
-
-    w32(f, 0x04034B50);  // local file header
-    w16(f, 20);          // version needed
-    w16(f, 0x0800);      // UTF-8 flag
-    w16(f, 0);           // method = STORE
-    w16(f, 0);           // mod time
-    w16(f, 0);           // mod date
-    w32(f, e.crc);
-    w32(f, e.size);
-    w32(f, e.size);
-    w16(f, (uint16_t)name.size());
-    w16(f, 0);           // extra len
-    fwrite(name.data(), 1, name.size(), f);
-    if (len > 0 && fwrite(data, 1, len, f) != len) return false;
-    cd.push_back(std::move(e));
-    return ferror(f) == 0;
-}
-
-static bool finishZip(FILE* f, const std::vector<ZipEntry>& cd) {
-    long cdStart = ftell(f);
-    if (cdStart < 0) return false;
-    for (const auto& e : cd) {
-        w32(f, 0x02014B50);  // central dir header
-        w16(f, 20);          // version made by
-        w16(f, 20);          // version needed
-        w16(f, 0x0800);      // UTF-8
-        w16(f, 0);           // STORE
-        w16(f, 0);
-        w16(f, 0);
-        w32(f, e.crc);
-        w32(f, e.size);
-        w32(f, e.size);
-        w16(f, (uint16_t)e.name.size());
-        w16(f, 0);
-        w16(f, 0);
-        w16(f, 0);
-        w16(f, 0);
-        w32(f, 0);
-        w32(f, e.offset);
-        fwrite(e.name.data(), 1, e.name.size(), f);
-    }
-    long cdEnd = ftell(f);
-    if (cdEnd < 0) return false;
-    w32(f, 0x06054B50);  // EOCD
-    w16(f, 0);
-    w16(f, 0);
-    w16(f, (uint16_t)cd.size());
-    w16(f, (uint16_t)cd.size());
-    w32(f, (uint32_t)(cdEnd - cdStart));
-    w32(f, (uint32_t)cdStart);
-    w16(f, 0);
-    return ferror(f) == 0;
-}
-
 static const char* sniffExt(const std::vector<uint8_t>& d) {
     if (d.size() >= 12 && memcmp(d.data(), "RIFF", 4) == 0 && memcmp(d.data() + 8, "WEBP", 4) == 0)
         return ".webp";
     if (d.size() >= 4 && d[0] == 0x89 && d[1] == 0x50 && d[2] == 0x4E && d[3] == 0x47)
         return ".png";
     return ".jpg";
-}
-
-static std::string xmlEsc(const std::string& s) {
-    std::string out;
-    out.reserve(s.size());
-    for (char c : s) {
-        if (c == '&') out += "&amp;";
-        else if (c == '<') out += "&lt;";
-        else if (c == '>') out += "&gt;";
-        else out += c;
-    }
-    return out;
 }
 
 bool downloadCbz(const std::string& code, const std::string& tmpPath, std::string& outFilename,
@@ -866,66 +662,79 @@ bool downloadCbz(const std::string& code, const std::string& tmpPath, std::strin
         outFilename = cleanName("#" + det.item.code + " - " + det.item.title.substr(0, 72)) + ".cbz";
     }
 
-    FILE* f = fopen(tmpPath.c_str(), "wb");
-    if (!f) { err = i18n::kErrSdWrite; return false; }
-    setvbuf(f, nullptr, _IOFBF, 65536);
-
-    CURL* c = curl_easy_init();
-    if (!c) { fclose(f); remove(tmpPath.c_str()); err = i18n::kErrCurlInitShort; return false; }
-
-    std::vector<ZipEntry> cd;
     bool ok = true;
-    int total = (int)det.pageUrls.size();
-    totalPages = total;
-    donePages = 0;
-
-    // Optional real cover as page 0000
-    std::string covUrl = det.fullCoverUrl.empty() ? det.item.coverUrl : det.fullCoverUrl;
-    bool hasCover = false;
-    if (!covUrl.empty() && !cancel.load()) {
-        std::vector<uint8_t> cov;
-        long httpCode = 0;
-        std::string cerr;
-        if (curlGet(c, covUrl, false, cov, httpCode, cerr, 1u << 20, 12000, &cancel) && !cov.empty()) {
-            std::string cname = std::string("0000_cover") + sniffExt(cov);
-            if (writeZipEntry(f, cd, cname, cov.data(), cov.size())) hasCover = true;
+    bool createdTmp = false;
+    {
+        ZipWriter zip(tmpPath);
+        if (!zip.ok()) {
+            err = i18n::kErrSdWrite;
+            return false;
         }
-    }
+        createdTmp = true;
 
-    std::vector<uint8_t> page;
-    for (int i = 0; i < total && ok; i++) {
-        if (cancel.load()) { ok = false; err = i18n::kStoreDlCancelled; break; }
-        long httpCode = 0;
-        if (!curlGet(c, det.pageUrls[i], false, page, httpCode, err, 8u << 20, 25000, &cancel)) {
+        CURL* c = curl_easy_init();
+        if (!c) {
+            err = i18n::kErrCurlInitShort;
             ok = false;
-            break;
-        }
-        char nameBuf[32];
-        snprintf(nameBuf, sizeof nameBuf, "%04d%s", i + 1, sniffExt(page));
-        if (!writeZipEntry(f, cd, nameBuf, page.data(), page.size())) {
-            ok = false;
-            err = i18n::kErrNetSdFull;
-            break;
-        }
-        donePages = i + 1;
-    }
+        } else {
+            int total = (int)det.pageUrls.size();
+            totalPages = total;
+            donePages = 0;
 
-    if (ok) {
-        std::string xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<ComicInfo>\n"
-                          "  <Series>nHentai</Series>\n"
-                          "  <Title>" + xmlEsc(det.item.title) + "</Title>\n"
-                          "  <Genre>" + xmlEsc(det.item.genres) + "</Genre>\n"
-                          "  <Summary>" + xmlEsc(det.item.desc) + "</Summary>\n"
-                          "  <LanguageISO>" + xmlEsc(det.item.lang) + "</LanguageISO>\n"
-                          "  <PageCount>" + std::to_string(total + (hasCover ? 1 : 0)) + "</PageCount>\n"
-                          "</ComicInfo>\n";
-        ok = writeZipEntry(f, cd, "ComicInfo.xml", (const uint8_t*)xml.data(), xml.size());
-    }
-    if (ok) ok = finishZip(f, cd);
+            // Optional real cover as page 0000
+            std::string covUrl = det.fullCoverUrl.empty() ? det.item.coverUrl : det.fullCoverUrl;
+            bool hasCover = false;
+            if (!covUrl.empty() && !cancel.load()) {
+                std::vector<uint8_t> cov;
+                long httpCode = 0;
+                std::string cerr;
+                if (curlGet(c, covUrl, false, cov, httpCode, cerr, 1u << 20, 12000, &cancel) && !cov.empty()) {
+                    std::string cname = std::string("0000_cover") + sniffExt(cov);
+                    if (zip.add(cname, cov)) hasCover = true;
+                }
+            }
 
-    curl_easy_cleanup(c);
-    if (fclose(f) != 0 && ok) { ok = false; err = i18n::kErrNetSdClose; }
-    if (!ok) remove(tmpPath.c_str());
+            std::vector<uint8_t> page;
+            for (int i = 0; i < total && ok; i++) {
+                if (cancel.load()) { ok = false; err = i18n::kStoreDlCancelled; break; }
+                long httpCode = 0;
+                if (!curlGet(c, det.pageUrls[i], false, page, httpCode, err, 8u << 20, 25000, &cancel)) {
+                    ok = false;
+                    break;
+                }
+                char nameBuf[32];
+                snprintf(nameBuf, sizeof nameBuf, "%04d%s", i + 1, sniffExt(page));
+                if (!zip.add(nameBuf, page)) {
+                    ok = false;
+                    err = i18n::kErrNetSdFull;
+                    break;
+                }
+                donePages = i + 1;
+            }
+
+            if (ok) {
+                std::string xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<ComicInfo>\n"
+                                  "  <Series>nHentai</Series>\n"
+                                  "  <Title>" + strutil::xmlEscape(det.item.title) + "</Title>\n"
+                                  "  <Genre>" + strutil::xmlEscape(det.item.genres) + "</Genre>\n"
+                                  "  <Summary>" + strutil::xmlEscape(det.item.desc) + "</Summary>\n"
+                                  "  <LanguageISO>" + strutil::xmlEscape(det.item.lang) + "</LanguageISO>\n"
+                                  "  <PageCount>" + std::to_string(total + (hasCover ? 1 : 0)) + "</PageCount>\n"
+                                  "</ComicInfo>\n";
+                if (!zip.add("ComicInfo.xml", (const uint8_t*)xml.data(), xml.size())) {
+                    ok = false;
+                    err = i18n::kErrNetSdFull;
+                }
+            }
+            if (ok && !zip.finish()) {
+                ok = false;
+                err = zip.closeFailed() ? i18n::kErrNetSdClose : i18n::kErrNetSdFull;
+            }
+
+            curl_easy_cleanup(c);
+        }
+    }
+    if (createdTmp && !ok) remove(tmpPath.c_str());
     return ok;
 }
 

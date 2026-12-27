@@ -2,6 +2,7 @@
 #include "core/cbz.h"
 #include "core/image.h"
 #include "core/library.h"
+#include "core/strutil.h"
 #include "platform.h"
 #include <algorithm>
 #include <cstdio>
@@ -41,46 +42,16 @@ static std::vector<uint16_t> to565(const Bitmap& b, int w, int h) {
     return out;
 }
 
-static std::string xmlUnescape(const std::string& s) {
-    std::string out;
-    out.reserve(s.size());
-    for (size_t i = 0; i < s.size(); i++) {
-        if (s[i] == '&') {
-            if (s.compare(i, 5, "&amp;") == 0) { out += '&'; i += 4; continue; }
-            if (s.compare(i, 4, "&lt;") == 0) { out += '<'; i += 3; continue; }
-            if (s.compare(i, 4, "&gt;") == 0) { out += '>'; i += 3; continue; }
-            if (s.compare(i, 6, "&quot;") == 0) { out += '"'; i += 5; continue; }
-            if (s.compare(i, 6, "&apos;") == 0) { out += '\''; i += 5; continue; }
-        }
-        out += s[i];
-    }
-    return out;
-}
-
-static std::string extractXmlTag(const std::string& xml, const char* tag) {
-    std::string open = std::string("<") + tag + ">";
-    std::string close = std::string("</") + tag + ">";
-    size_t a = xml.find(open);
-    if (a == std::string::npos) return "";
-    a += open.size();
-    size_t b = xml.find(close, a);
-    if (b == std::string::npos || b <= a) return "";
-    std::string val = xmlUnescape(xml.substr(a, b - a));
-    while (!val.empty() && (unsigned char)val.front() <= ' ') val.erase(val.begin());
-    while (!val.empty() && (unsigned char)val.back() <= ' ') val.pop_back();
-    return val;
-}
-
 static void parseComicInfoMeta(Cbz& book, std::string& author, std::string& genres) {
     std::vector<uint8_t> raw;
     if (!book.readInfo(raw) || raw.empty()) return;
     std::string xml(raw.begin(), raw.end());
-    author = extractXmlTag(xml, "Writer");
-    if (author.empty()) author = extractXmlTag(xml, "Penciller");
-    if (author.empty()) author = extractXmlTag(xml, "Artist");
-    if (author.empty()) author = extractXmlTag(xml, "Author");
-    genres = extractXmlTag(xml, "Genre");
-    if (genres.empty()) genres = extractXmlTag(xml, "Tags");
+    author = strutil::extractXmlTag(xml, "Writer", false, false, true);
+    if (author.empty()) author = strutil::extractXmlTag(xml, "Penciller", false, false, true);
+    if (author.empty()) author = strutil::extractXmlTag(xml, "Artist", false, false, true);
+    if (author.empty()) author = strutil::extractXmlTag(xml, "Author", false, false, true);
+    genres = strutil::extractXmlTag(xml, "Genre", false, false, true);
+    if (genres.empty()) genres = strutil::extractXmlTag(xml, "Tags", false, false, true);
 }
 
 static void copyFixedStr(char* dst, size_t cap, const std::string& src) {

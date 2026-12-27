@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -33,4 +34,30 @@ private:
     uint32_t fileSize_ = 0;
     std::vector<Entry> pages_, info_;
     std::string comment_;
+};
+
+// Writes an uncompressed (STORE) ZIP/CBZ archive with UTF-8 entry names and 64 KB stdio buffering.
+class ZipWriter {
+public:
+    explicit ZipWriter(const std::string& path);
+    ~ZipWriter();
+    ZipWriter(const ZipWriter&) = delete;
+    ZipWriter& operator=(const ZipWriter&) = delete;
+
+    bool ok() const { return ok_; }
+    bool closeFailed() const { return closeFailed_; }
+    bool add(const std::string& name, const uint8_t* data, size_t len);
+    bool add(const std::string& name, const std::vector<uint8_t>& data);
+    bool finish(const std::string& comment = "");
+
+private:
+    static void put(std::vector<uint8_t>& v, uint32_t x, int bytes);
+    void write(const void* p, size_t n);
+
+    FILE* f_ = nullptr;
+    bool ok_ = false;
+    bool closeFailed_ = false;
+    uint32_t pos_ = 0;
+    uint32_t count_ = 0;
+    std::vector<uint8_t> dir_;
 };

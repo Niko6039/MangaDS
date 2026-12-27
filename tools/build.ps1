@@ -10,36 +10,42 @@ $root = Split-Path $PSScriptRoot
 $lang = if ($Lang) { $Lang.Trim().ToLowerInvariant() } else { "it" }
 if ($lang -notin @("it", "en", "fr")) { $lang = "it" }
 
-# Fallback automatico da pw.txt (repo root o store_server/) solo se abilitato (MANGADS_USE_PW_TXT != "0")
+function Find-PythonRunner {
+    if ($env:LOCALAPPDATA) {
+        $py312 = Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"
+        if (Test-Path $py312) { return @{ Bin = $py312; Args = @() } }
+    }
+    if (Get-Command py -ErrorAction SilentlyContinue) {
+        return @{ Bin = "py"; Args = @("-3") }
+    }
+    if (Get-Command python -ErrorAction SilentlyContinue) {
+        return @{ Bin = "python"; Args = @() }
+    }
+    return $null
+}
+
+# Fallback automatico da pw.txt (repo root o store_server/) tramite store_common.read_pw_txt
 if ($UsePwTxt -ne "0") {
-foreach ($pwFile in @((Join-Path $root "pw.txt"), (Join-Path $root "store_server\pw.txt"))) {
-    if (Test-Path $pwFile) {
-        $rawLines = Get-Content -Path $pwFile -Encoding UTF8 -ErrorAction SilentlyContinue
-        $posPw = $null; $posPin = $null; $posUrl = $null
-        foreach ($rline in $rawLines) {
-            $ln = ([string]$rline).Trim().TrimStart([char]0xFEFF)
-            if (-not $ln -or $ln.StartsWith("#") -or $ln.StartsWith(";")) { continue }
-            if ($ln -match '^(?i)(pw|password|store_password|pin|extra_pin|url|server)\s*[=:]\s*(.+)$') {
-                $k = $Matches[1].ToLowerInvariant()
-                $v = $Matches[2].Trim()
-                if ($k -in @("pw", "password", "store_password") -and $v) { $posPw = $v }
-                elseif ($k -in @("pin", "extra_pin") -and $v -match '^\d{6}$') { $posPin = $v }
-                elseif ($k -in @("url", "server") -and $v -like "*://*") { $posUrl = $v }
-            } elseif ($ln -match '^(?i)https?://') {
-                if (-not $posUrl) { $posUrl = $ln }
-            } elseif ($null -eq $posPw) {
-                $posPw = $ln
-            } elseif ($ln -match '^\d{6}$' -and $null -eq $posPin) {
-                $posPin = $ln
+    $pyRunner = Find-PythonRunner
+    if ($pyRunner) {
+        $storeDir = Join-Path $root "store_server"
+        $pyCode = "import json, sys; sys.path.insert(0, sys.argv[1]); import store_common; print(json.dumps(store_common.read_pw_txt()))"
+        $pwJson = & $pyRunner.Bin @($pyRunner.Args) -c $pyCode $storeDir 2>$null
+        if ($LASTEXITCODE -eq 0 -and $pwJson) {
+            try {
+                $pwInfo = $pwJson | ConvertFrom-Json
+                if (-not $StorePassword -and $pwInfo.password) { $StorePassword = [string]$pwInfo.password }
+                if (-not $ExtraPin -and $pwInfo.extra_pin) { $ExtraPin = [string]$pwInfo.extra_pin }
+                if (-not $StoreUrl -and $pwInfo.url) { $StoreUrl = [string]$pwInfo.url }
+            } catch {
+                Write-Warning "[BUILD] Impossibile interpretare output JSON da store_common.read_pw_txt."
             }
         }
-        if (-not $StorePassword -and $posPw) { $StorePassword = $posPw }
-        if (-not $ExtraPin -and $posPin) { $ExtraPin = $posPin }
-        if (-not $StoreUrl -and $posUrl) { $StoreUrl = $posUrl }
-        if ($posPw -or $posPin -or $posUrl) { break }
+    } else {
+        Write-Warning "[BUILD] Python non trovato: lettura automatica di pw.txt saltata."
     }
 }
-}
+
 $pwHex = ""
 if ($StorePassword) {
     $bytes = [System.Text.Encoding]::UTF8.GetBytes($StorePassword)
@@ -57,6 +63,40 @@ if ($pinClean -match '^\d{6}$') {
     $pinHex = ([System.BitConverter]::ToString($pbytes)).Replace("-", "").ToLowerInvariant()
 }
 
+$commonBuildSh = @'
+set -e
+mkdir -p build release
+PREV_LANG=$(cat build/.build_lang 2>/dev/null || true)
+if [ "$PREV_LANG" != "$MANGADS_LANG" ]; then
+    rm -f build/*.o build/*.d release/MangaDS.elf release/MangaDS.3dsx release/MangaDS.cia
+fi
+printf "%s" "$MANGADS_LANG" > build/.build_lang
+PREV_PW=$(cat build/.build_pw 2>/dev/null || true)
+PREV_URL=$(cat build/.build_url 2>/dev/null || true)
+PREV_PIN=$(cat build/.build_pin 2>/dev/null || true)
+if [ "$PREV_PW" != "$MANGADS_STORE_PW_HEX" ] || [ "$PREV_URL" != "$MANGADS_STORE_URL_HEX" ] || [ "$PREV_PIN" != "$MANGADS_EXTRA_PIN_HEX" ]; then
+    rm -f build/store_proto.o build/store_proto.d build/store_screen.o build/store_screen.d build/home_screen.o build/home_screen.d release/MangaDS.elf release/MangaDS.3dsx release/MangaDS.cia
+fi
+printf "%s" "$MANGADS_STORE_PW_HEX" > build/.build_pw
+printf "%s" "$MANGADS_STORE_URL_HEX" > build/.build_url
+printf "%s" "$MANGADS_EXTRA_PIN_HEX" > build/.build_pin
+make -j4 MANGADS_LANG="$MANGADS_LANG" MANGADS_STORE_PW_HEX="$MANGADS_STORE_PW_HEX" MANGADS_STORE_URL_HEX="$MANGADS_STORE_URL_HEX" MANGADS_EXTRA_PIN_HEX="$MANGADS_EXTRA_PIN_HEX"
+bash tools/make_cia.sh
+'@
+
+function Invoke-BuildScriptFile {
+    param([string]$ScriptText, [scriptblock]$Runner)
+    $tmpSh = Join-Path ([IO.Path]::GetTempPath()) ("mangads_build_" + [Guid]::NewGuid().ToString("N") + ".sh")
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [IO.File]::WriteAllText($tmpSh, $ScriptText.Replace("`r`n", "`n"), $utf8NoBom)
+    try {
+        & $Runner $tmpSh
+        return $LASTEXITCODE
+    } finally {
+        Remove-Item -Force -ErrorAction SilentlyContinue $tmpSh
+    }
+}
+
 $msysBash = "C:\msys64\usr\bin\bash.exe"
 $devkitGxx = "C:\msys64\opt\devkitpro\devkitARM\bin\arm-none-eabi-g++.exe"
 
@@ -64,50 +104,41 @@ if ((Test-Path $msysBash) -and (Test-Path $devkitGxx)) {
     $drive = $root.Substring(0, 1).ToLowerInvariant()
     $rest = $root.Substring(2).Replace('\', '/')
     $msysRoot = "/$drive$rest"
-    $script = @"
-set -e
+    $msysHeader = @"
 export DEVKITPRO="/opt/devkitpro"
 export DEVKITARM="/opt/devkitpro/devkitARM"
 export PATH="/opt/devkitpro/devkitARM/bin:/opt/devkitpro/tools/bin:/usr/local/bin:/usr/bin:/bin"
+export MANGADS_LANG="$lang"
+export MANGADS_STORE_PW_HEX="$pwHex"
+export MANGADS_STORE_URL_HEX="$urlHex"
+export MANGADS_EXTRA_PIN_HEX="$pinHex"
 cd "$msysRoot"
-mkdir -p build release
-PREV_LANG=`$(cat build/.build_lang 2>/dev/null || true)
-if [ "`$PREV_LANG" != "$lang" ]; then
-    rm -f build/*.o build/*.d release/MangaDS.elf release/MangaDS.3dsx release/MangaDS.cia
-fi
-printf "%s" "$lang" > build/.build_lang
-PREV_PW=`$(cat build/.build_pw 2>/dev/null || true)
-PREV_URL=`$(cat build/.build_url 2>/dev/null || true)
-PREV_PIN=`$(cat build/.build_pin 2>/dev/null || true)
-if [ "`$PREV_PW" != "$pwHex" ] || [ "`$PREV_URL" != "$urlHex" ] || [ "`$PREV_PIN" != "$pinHex" ]; then
-    rm -f build/store_proto.o build/store_proto.d build/store_screen.o build/store_screen.d build/home_screen.o build/home_screen.d release/MangaDS.elf release/MangaDS.3dsx release/MangaDS.cia
-fi
-printf "%s" "$pwHex" > build/.build_pw
-printf "%s" "$urlHex" > build/.build_url
-printf "%s" "$pinHex" > build/.build_pin
-make -j4 MANGADS_LANG="$lang" MANGADS_STORE_PW_HEX="$pwHex" MANGADS_STORE_URL_HEX="$urlHex" MANGADS_EXTRA_PIN_HEX="$pinHex"
-/usr/bin/bash tools/make_cia.sh
 "@
-    $tmpSh = Join-Path ([IO.Path]::GetTempPath()) ("mangads_build_" + [Guid]::NewGuid().ToString("N") + ".sh")
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [IO.File]::WriteAllText($tmpSh, $script.Replace("`r`n", "`n"), $utf8NoBom)
     Write-Output "[BUILD] Compilazione locale via MSYS2 devkitARM (MANGADS_LANG=$lang)..."
-    try {
-        & $msysBash $tmpSh
-        exit $LASTEXITCODE
-    } finally {
-        Remove-Item -Force -ErrorAction SilentlyContinue $tmpSh
+    $rc = Invoke-BuildScriptFile ($msysHeader + "`n" + $commonBuildSh) {
+        param($shPath)
+        & $msysBash $shPath
     }
+    exit $rc
 }
 
 if (Get-Command docker -ErrorAction SilentlyContinue) {
     Write-Output "[BUILD] Compilazione via Docker devkitARM (MANGADS_LANG=$lang)..."
     docker build -q -t mangads-build $PSScriptRoot
     if (-not $? -or $LASTEXITCODE -ne 0) { exit 1 }
-    $dockerCmd = "mkdir -p build release && PREV_LANG=`$(cat build/.build_lang 2>/dev/null || true) && if [ `"`$PREV_LANG`" != `"$lang`" ]; then rm -f build/*.o build/*.d release/MangaDS.elf release/MangaDS.3dsx release/MangaDS.cia; fi && printf `"%s`" `"$lang`" > build/.build_lang && PREV_PW=`$(cat build/.build_pw 2>/dev/null || true) && PREV_URL=`$(cat build/.build_url 2>/dev/null || true) && PREV_PIN=`$(cat build/.build_pin 2>/dev/null || true) && if [ `"`$PREV_PW`" != `"$pwHex`" ] || [ `"`$PREV_URL`" != `"$urlHex`" ] || [ `"`$PREV_PIN`" != `"$pinHex`" ]; then rm -f build/store_proto.o build/store_proto.d build/store_screen.o build/store_screen.d build/home_screen.o build/home_screen.d release/MangaDS.elf release/MangaDS.3dsx release/MangaDS.cia; fi && printf `"%s`" `"$pwHex`" > build/.build_pw && printf `"%s`" `"$urlHex`" > build/.build_url && printf `"%s`" `"$pinHex`" > build/.build_pin && make -j4 MANGADS_LANG=$lang MANGADS_STORE_PW_HEX=$pwHex MANGADS_STORE_URL_HEX=$urlHex MANGADS_EXTRA_PIN_HEX=$pinHex && bash tools/make_cia.sh"
-    docker run --rm -v "${root}:/work" -w /work mangads-build bash -c $dockerCmd
-    if (-not $? -or $LASTEXITCODE -ne 0) { exit 1 }
-    exit 0
+    $rc = Invoke-BuildScriptFile $commonBuildSh {
+        param($shPath)
+        docker run --rm `
+            -e "MANGADS_LANG=$lang" `
+            -e "MANGADS_STORE_PW_HEX=$pwHex" `
+            -e "MANGADS_STORE_URL_HEX=$urlHex" `
+            -e "MANGADS_EXTRA_PIN_HEX=$pinHex" `
+            -v "${root}:/work" `
+            -v "${shPath}:/tmp/mangads_build.sh:ro" `
+            -w /work `
+            mangads-build bash /tmp/mangads_build.sh
+    }
+    exit $rc
 }
 
 Write-Error "[BUILD] Nessun toolchain trovato: installa MSYS2 devkitARM (C:\msys64\opt\devkitpro\devkitARM) oppure Docker Desktop."

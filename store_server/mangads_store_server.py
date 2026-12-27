@@ -29,7 +29,6 @@ from typing import Any, Dict, List, Optional, Tuple
 from store_common import (
     BASE_DIR,
     CONFIG_PATH,
-    DEFAULT_ENABLED_SITES,
     HAS_MULTI_SOURCES,
     PINNED_PATH,
     PW_TXT_CANDIDATES,
@@ -37,7 +36,6 @@ from store_common import (
     PrepareJob,
     VolumeEntry,
     apply_runtime_env_overrides,
-    clean_field,
     clean_sd_name,
     get_lan_ip,
     human_size,
@@ -54,20 +52,15 @@ from comic_pack import (
     COVER_NAMES,
     COVER_W,
     HAS_PIL,
-    IMG_EXTS,
     THUMB_H,
     THUMB_W,
     build_comic_info_xml,
-    detect_reading_profile,
     extract_first_image,
-    optimize_page_jpeg,
     parse_comic_info,
     prepare_page_images,
     resize_cover_jpeg,
 )
-from store_http import StoreHandler, format_item, make_store_handler, run_discovery
-
-_merge_enabled_sites = merge_enabled_sites
+from store_http import StoreHandler, make_store_handler, run_discovery
 
 try:
     import requests
@@ -77,60 +70,18 @@ except ImportError:
     HTTPAdapter = None  # type: ignore
     HAS_REQUESTS = False
 
-AGY_DIR = BASE_DIR.parent.parent
-for _p in (
-    BASE_DIR,
-    AGY_DIR / "Download manga" / "MangaDex_Translator",
-    AGY_DIR / "Download manga" / "MangaWorld_Downloader",
-    AGY_DIR / "MangaDex_Translator",
-    AGY_DIR / "MangaWorld_Downloader",
-):
-    if _p.is_dir() and str(_p) not in sys.path:
-        sys.path.insert(0, str(_p))
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
 
 try:
-    from doh_resolver import set_doh_enabled, resolve_a_doh  # type: ignore
+    from doh_resolver import set_doh_enabled  # type: ignore
     HAS_DOH = True
 except Exception:
     HAS_DOH = False
-    resolve_a_doh = None
 
 _NHENTAI_API_BASE = "https://nhentai.net/api/v2"
 _NHENTAI_IMG_CDN = "https://i.nhentai.net"
 _NHENTAI_THUMB_CDN = "https://t.nhentai.net"
-_NHENTAI_HOSTS = ("nhentai.net", "i.nhentai.net", "t.nhentai.net")
-_ORIG_GETADDRINFO = socket.getaddrinfo
-_NH_DOH_LOCK = threading.Lock()
-_NH_DOH_ACTIVE = False
-
-
-def _enable_nhentai_doh() -> None:
-    global _NH_DOH_ACTIVE
-    if _NH_DOH_ACTIVE or not resolve_a_doh:
-        return
-    with _NH_DOH_LOCK:
-        if _NH_DOH_ACTIVE:
-            return
-        prev_gai = socket.getaddrinfo
-
-        def patched(host, port, family=0, type=0, proto=0, flags=0):
-            hs = host.decode("idna", errors="ignore") if isinstance(host, bytes) else str(host or "")
-            hl = hs.strip().lower().rstrip(".")
-            if any(hl == d or hl.endswith("." + d) for d in _NHENTAI_HOSTS):
-                ips = resolve_a_doh(hl)
-                if ips:
-                    out = []
-                    for ip in ips:
-                        try:
-                            out.extend(_ORIG_GETADDRINFO(ip, port, socket.AF_INET, type, proto, flags))
-                        except socket.gaierror:
-                            continue
-                    if out:
-                        return out
-            return prev_gai(host, port, family, type, proto, flags)
-
-        socket.getaddrinfo = patched
-        _NH_DOH_ACTIVE = True
 
 try:
     from scraper import MangaWorldScraper  # type: ignore
@@ -165,7 +116,6 @@ class StoreBackend:
         if HAS_DOH and cfg.get("use_doh", True):
             try:
                 set_doh_enabled(True)
-                _enable_nhentai_doh()
             except Exception:
                 pass
 
@@ -329,9 +279,8 @@ class StoreBackend:
                             self.cfg[flag] = bool(loaded[flag])
                     if self._adult_override is not None:
                         self.cfg["enable_mangaworldadult"] = bool(self._adult_override)
-                    self.cfg["enable_nhentai"] = True
                     if "enabled_sites" in loaded:
-                        self.cfg["enabled_sites"] = _merge_enabled_sites(loaded.get("enabled_sites"))
+                        self.cfg["enabled_sites"] = merge_enabled_sites(loaded.get("enabled_sites"))
                     need_mw = self.cfg.get("enable_mangaworld", True) or self.cfg.get("enable_mangaworldadult", True)
                     if need_mw and self.mw_scraper is None and HAS_MANGAWORLD:
                         self.mw_scraper = MangaWorldScraper(timeout=25)
@@ -342,7 +291,7 @@ class StoreBackend:
         self.invalidate_catalog_cache()
 
     def _enabled_localized_sites(self) -> set:
-        sites = _merge_enabled_sites(self.cfg.get("enabled_sites"))
+        sites = merge_enabled_sites(self.cfg.get("enabled_sites"))
         return {k for k, v in sites.items() if v}
 
     def _load_pinned(self) -> List[str]:

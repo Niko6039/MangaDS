@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Resolver DNS-over-HTTPS (Cloudflare 1.1.1.1 / Google 8.8.8.8) per aggirare i blocchi DNS ISP su MangaDex."""
+"""Resolver DNS-over-HTTPS (Cloudflare 1.1.1.1 / Google 8.8.8.8) per aggirare i blocchi DNS ISP su MangaDex e nHentai."""
 
 from __future__ import annotations
 
@@ -16,9 +16,12 @@ DOH_ENDPOINTS = (
     "https://8.8.8.8/dns-query",
 )
 
-MANGADEX_DOMAINS = (
+DOH_BYPASS_DOMAINS = (
     "mangadex.org",
     "mangadex.network",
+    "nhentai.net",
+    "i.nhentai.net",
+    "t.nhentai.net",
 )
 
 _ORIG_GETADDRINFO = socket.getaddrinfo
@@ -43,7 +46,7 @@ def _should_use_doh(host: str) -> bool:
     h = host.strip().lower().rstrip(".")
     if _is_ip_literal(h):
         return False
-    return any(h == d or h.endswith("." + d) for d in MANGADEX_DOMAINS)
+    return any(h == d or h.endswith("." + d) for d in DOH_BYPASS_DOMAINS)
 
 
 def resolve_a_doh(host: str, timeout: float = 5.0) -> List[str]:
@@ -112,7 +115,7 @@ def _doh_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
 
 
 def set_doh_enabled(enabled: bool) -> None:
-    """Abilita o disabilita la patch selettiva DoH per i domini MangaDex."""
+    """Abilita o disabilita la patch selettiva DoH per i domini MangaDex e nHentai."""
     global _ENABLED
     with _LOCK:
         _ENABLED = bool(enabled)
@@ -120,7 +123,3 @@ def set_doh_enabled(enabled: bool) -> None:
             socket.getaddrinfo = _doh_getaddrinfo
         elif not _ENABLED and socket.getaddrinfo is _doh_getaddrinfo:
             socket.getaddrinfo = _ORIG_GETADDRINFO
-
-
-def is_doh_enabled() -> bool:
-    return _ENABLED

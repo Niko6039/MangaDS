@@ -47,12 +47,9 @@ from sd_deploy import (
     detect_3ds_sd_cards,
     load_pinned_urls,
     save_pinned_urls,
-    sha256_file as _sha256_file,
     update_makefile_metadata,
 )
 from store_common import (
-    DEFAULT_ENABLED_SITES,
-    PORTABLE_STORE_CONFIG_DEFAULTS,
     SERVER_CHECKBOX_SPECS,
     read_pw_txt,
     read_store_config_password,

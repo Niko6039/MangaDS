@@ -1,4 +1,5 @@
 #include "net.h"
+#include "strutil.h"
 #include "../i18n.h"
 #include "../platform.h"
 #include <algorithm>
@@ -41,47 +42,10 @@ std::string urlEncode(const std::string& s) {
     return out;
 }
 
-static int hexVal(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-std::string urlDecode(const std::string& s) {
-    std::string out;
-    out.reserve(s.size());
-    for (size_t i = 0; i < s.size(); i++) {
-        if (s[i] == '%' && i + 2 < s.size()) {
-            int hi = hexVal(s[i + 1]), lo = hexVal(s[i + 2]);
-            if (hi >= 0 && lo >= 0) {
-                out += (char)((hi << 4) | lo);
-                i += 2;
-                continue;
-            }
-        }
-        out += s[i] == '+' ? ' ' : s[i];
-    }
-    return out;
-}
-
-static std::string toLower(std::string s) {
-    for (char& c : s) c = (char)tolower((unsigned char)c);
-    return s;
-}
-
-static std::string trim(std::string s) {
-    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n'))
-        s.erase(s.begin());
-    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n'))
-        s.pop_back();
-    return s;
-}
-
 static std::string stripScheme(const std::string& host, bool* outWasHttps = nullptr, bool* outWasHttp = nullptr) {
     if (outWasHttps) *outWasHttps = false;
     if (outWasHttp) *outWasHttp = false;
-    std::string low = toLower(host);
+    std::string low = strutil::toLowerAscii(host);
     if (low.rfind("https://", 0) == 0) {
         if (outWasHttps) *outWasHttps = true;
         return host.substr(8);
@@ -93,16 +57,25 @@ static std::string stripScheme(const std::string& host, bool* outWasHttps = null
     return host;
 }
 
+std::string extractHost(const std::string& url) {
+    std::string h = stripScheme(strutil::trimAscii(url));
+    size_t stop = h.find_first_of("/?#");
+    if (stop != std::string::npos) h = h.substr(0, stop);
+    size_t col = h.rfind(':');
+    if (col != std::string::npos) h = h.substr(0, col);
+    return strutil::trimAscii(h);
+}
+
 bool isHttpsHost(const std::string& host, int port) {
-    std::string low = toLower(trim(host));
+    std::string low = strutil::toLowerAscii(strutil::trimAscii(host));
     return low.rfind("https://", 0) == 0 || port == 443;
 }
 
 bool isRemoteHost(const std::string& host, int port) {
-    std::string h = trim(host);
+    std::string h = strutil::trimAscii(host);
     if (h.empty()) return false;
     if (isHttpsHost(h, port)) return true;
-    std::string bare = toLower(stripScheme(h));
+    std::string bare = strutil::toLowerAscii(stripScheme(h));
     size_t slash = bare.find('/');
     if (slash != std::string::npos) bare = bare.substr(0, slash);
     size_t col = bare.rfind(':');
@@ -123,7 +96,7 @@ bool isRemoteHost(const std::string& host, int port) {
 
 std::string buildBaseUrl(const std::string& host, int port) {
     bool https = isHttpsHost(host, port);
-    std::string bare = stripScheme(trim(host));
+    std::string bare = stripScheme(strutil::trimAscii(host));
     size_t slash = bare.find('/');
     if (slash != std::string::npos) bare = bare.substr(0, slash);
     std::string url = std::string(https ? "https://" : "http://") + bare;
@@ -134,13 +107,13 @@ std::string buildBaseUrl(const std::string& host, int port) {
 }
 
 bool parseEndpoint(const std::string& raw, std::string& outHost, int& outPort, int defaultPort) {
-    std::string s = trim(raw);
+    std::string s = strutil::trimAscii(raw);
     if (s.empty()) return false;
     bool wasHttps = false, wasHttp = false;
     std::string auth = stripScheme(s, &wasHttps, &wasHttp);
     size_t slash = auth.find('/');
     if (slash != std::string::npos) auth = auth.substr(0, slash);
-    auth = trim(auth);
+    auth = strutil::trimAscii(auth);
     if (auth.empty()) return false;
 
     int parsedPort = -1;
@@ -149,12 +122,12 @@ bool parseEndpoint(const std::string& raw, std::string& outHost, int& outPort, i
         int p = atoi(auth.substr(col + 1).c_str());
         if (p > 0 && p < 65536) {
             parsedPort = p;
-            auth = trim(auth.substr(0, col));
+            auth = strutil::trimAscii(auth.substr(0, col));
         }
     }
     if (auth.empty()) return false;
 
-    std::string lowAuth = toLower(auth);
+    std::string lowAuth = strutil::toLowerAscii(auth);
     if (parsedPort <= 0) {
         if (wasHttps) parsedPort = 443;
         else if (wasHttp) parsedPort = 80;
@@ -176,6 +149,12 @@ bool ensureInit(std::string& err) {
     return false;
 }
 void shutdown() {}
+void applyStandardTlsOpts(void*) {}
+bool resolveDohIpv4(const std::string&, std::string& outIp, std::string& outErr) {
+    outIp.clear();
+    outErr = i18n::kErrNetUnavail;
+    return false;
+}
 bool discover(int, std::string&, int&, int) { return false; }
 bool httpGet(const std::string&, int, const std::string&, std::vector<uint8_t>&,
              std::map<std::string, std::string>&, int&, std::string& err, int, size_t) {
@@ -438,7 +417,8 @@ static bool parseHeaders(const std::string& head, int& status,
         } else {
             size_t col = line.find(':');
             if (col == std::string::npos) continue;
-            headers[toLower(trim(line.substr(0, col)))] = trim(line.substr(col + 1));
+            headers[strutil::toLowerAscii(strutil::trimAscii(line.substr(0, col)))] =
+                strutil::trimAscii(line.substr(col + 1));
         }
     }
     return status > 0;
@@ -479,8 +459,8 @@ static size_t curlHeaderCb(char* buffer, size_t size, size_t nitems, void* userd
     }
     size_t col = line.find(':');
     if (col != std::string::npos && ctx->headers) {
-        std::string k = toLower(trim(line.substr(0, col)));
-        std::string v = trim(line.substr(col + 1));
+        std::string k = strutil::toLowerAscii(strutil::trimAscii(line.substr(0, col)));
+        std::string v = strutil::trimAscii(line.substr(col + 1));
         (*ctx->headers)[k] = v;
         if (ctx->status == 200 && k == "content-length") {
             // Leave final handling to download context if needed.
@@ -549,15 +529,6 @@ static void releaseCurl(CURL* c, bool keepAlive) {
     if (keep) g_curlPool.push_back(c);
     LightLock_Unlock(&g_netLock);
     if (!keep) curl_easy_cleanup(c);
-}
-
-static std::string extractBareHost(const std::string& host) {
-    std::string h = stripScheme(trim(host));
-    size_t slash = h.find('/');
-    if (slash != std::string::npos) h = h.substr(0, slash);
-    size_t col = h.rfind(':');
-    if (col != std::string::npos) h = h.substr(0, col);
-    return trim(h);
 }
 
 static bool isValidIpv4Literal(const std::string& ip) {
@@ -682,38 +653,93 @@ static bool resolveUdpDns(const std::string& bareHost, const char* dnsIp, int ti
     return false;
 }
 
-static bool parseDohJsonIpv4(const std::string& json, std::string& outIp) {
+enum DohParseResult { DohOk, DohBadJson, DohNoA };
+
+static DohParseResult parseDohJsonIpv4(const std::string& json, std::string& outIp) {
     outIp.clear();
-    size_t ans = json.find("\"Answer\"");
-    if (ans == std::string::npos) return false;
-    size_t pos = ans;
-    while (pos < json.size()) {
-        size_t dataKey = json.find("\"data\"", pos);
-        if (dataKey == std::string::npos) break;
-        size_t col = json.find(':', dataKey + 6);
-        if (col == std::string::npos) break;
-        size_t q1 = json.find('"', col + 1);
-        if (q1 == std::string::npos) break;
-        size_t q2 = json.find('"', q1 + 1);
-        if (q2 == std::string::npos) break;
-        std::string cand = json.substr(q1 + 1, q2 - q1 - 1);
+    std::string trimmed = strutil::trimAscii(json);
+    if (trimmed.size() < 2 || trimmed.front() != '{' || trimmed.back() != '}') return DohBadJson;
+    size_t ans = trimmed.find("\"Answer\"");
+    if (ans == std::string::npos) return DohNoA;
+    size_t arrStart = trimmed.find('[', ans + 8);
+    if (arrStart == std::string::npos) return DohBadJson;
+    size_t arrEnd = trimmed.find(']', arrStart + 1);
+    if (arrEnd == std::string::npos) return DohBadJson;
+
+    size_t pos = arrStart + 1;
+    while (pos < arrEnd) {
+        size_t objStart = trimmed.find('{', pos);
+        if (objStart == std::string::npos || objStart >= arrEnd) break;
+        size_t objEnd = trimmed.find('}', objStart + 1);
+        if (objEnd == std::string::npos || objEnd > arrEnd) return DohBadJson;
+
+        std::string entry = trimmed.substr(objStart, objEnd - objStart + 1);
+        pos = objEnd + 1;
+
+        size_t typeKey = entry.find("\"type\"");
+        if (typeKey != std::string::npos) {
+            size_t tcol = entry.find(':', typeKey + 6);
+            if (tcol != std::string::npos && atoi(entry.c_str() + tcol + 1) != 1) continue;
+        }
+        size_t dataKey = entry.find("\"data\"");
+        if (dataKey == std::string::npos) continue;
+        size_t col = entry.find(':', dataKey + 6);
+        if (col == std::string::npos) continue;
+        size_t q1 = entry.find('"', col + 1);
+        if (q1 == std::string::npos) continue;
+        size_t q2 = entry.find('"', q1 + 1);
+        if (q2 == std::string::npos) continue;
+        std::string cand = entry.substr(q1 + 1, q2 - q1 - 1);
         if (isValidIpv4Literal(cand)) {
             outIp = cand;
-            return true;
+            return DohOk;
         }
-        pos = q2 + 1;
     }
-    return false;
+    return DohNoA;
 }
 
-static bool resolveDohIpv4(const std::string& bareHost, std::string& outIp) {
+void applyStandardTlsOpts(void* curlHandle) {
+    CURL* c = static_cast<CURL*>(curlHandle);
+    if (!c) return;
+    // mbedTLS 2.28.8 on 3DS can fail rc=60 on both drifted RTC clocks and IP literals
+    // (1.1.1.1 / 8.8.8.8) when VERIFYHOST=2L. Keep TLS 1.2 encryption without peer/host checks
+    // (standard 3DS homebrew libcurl configuration).
+    curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(c, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
+}
+
+bool resolveDohIpv4(const std::string& host, std::string& outIp, std::string& outErr) {
     outIp.clear();
+    outErr.clear();
+    if (!g_netLockInit && !ensureInit(outErr)) return false;
+    std::string bareHost = extractHost(host);
+    if (bareHost.empty()) {
+        outErr = i18n::kErrBadUrl;
+        return false;
+    }
+    if (isValidIpv4Literal(bareHost)) {
+        outIp = bareHost;
+        return true;
+    }
+
+    double now = plat::nowMs();
+    LightLock_Lock(&g_netLock);
+    auto it = g_dnsCache.find(bareHost);
+    if (it != g_dnsCache.end() && (now - it->second.cachedMs) < 600000.0) {
+        outIp = it->second.ip;
+        LightLock_Unlock(&g_netLock);
+        return true;
+    }
+    LightLock_Unlock(&g_netLock);
+
     static const char* const kResolvers[2] = {"1.1.1.1", "8.8.8.8"};
+    std::string lastDetail;
     for (int i = 0; i < 2; i++) {
         CURL* c = curl_easy_init();
         if (!c) continue;
         std::vector<uint8_t> body;
-        CurlBufCtx bctx{&body, 16384, false};
+        CurlBufCtx bctx{&body, 32768, false};
         std::string url = std::string("https://") + kResolvers[i] + "/dns-query?name=" +
                           urlEncode(bareHost) + "&type=A";
         struct curl_slist* hdrs = curl_slist_append(nullptr, "Accept: application/dns-json");
@@ -723,28 +749,40 @@ static bool resolveDohIpv4(const std::string& bareHost, std::string& outIp) {
         curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, curlWriteBufCb);
         curl_easy_setopt(c, CURLOPT_WRITEDATA, &bctx);
         curl_easy_setopt(c, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
-        curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L);
-        curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L);
-        curl_easy_setopt(c, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
-        curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, 4000L);
-        curl_easy_setopt(c, CURLOPT_TIMEOUT_MS, 5000L);
+        curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, 5000L);
+        curl_easy_setopt(c, CURLOPT_TIMEOUT_MS, 8000L);
         curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+        applyStandardTlsOpts(c);
         CURLcode rc = curl_easy_perform(c);
         long code = 0;
         curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
         curl_slist_free_all(hdrs);
         curl_easy_cleanup(c);
-        if (rc == CURLE_OK && code == 200 && !body.empty()) {
-            std::string json(body.begin(), body.end());
-            if (parseDohJsonIpv4(json, outIp)) return true;
+        if (rc != CURLE_OK || code != 200 || body.empty()) {
+            lastDetail = std::string(kResolvers[i]) + " rc=" + std::to_string((int)rc) +
+                         " (" + curl_easy_strerror(rc) + ") http=" + std::to_string((int)code);
+            continue;
         }
+        std::string json(body.begin(), body.end());
+        DohParseResult pr = parseDohJsonIpv4(json, outIp);
+        if (pr == DohOk) {
+            LightLock_Lock(&g_netLock);
+            g_dnsCache[bareHost] = {outIp, plat::nowMs()};
+            LightLock_Unlock(&g_netLock);
+            return true;
+        }
+        lastDetail = std::string(kResolvers[i]) +
+                     (pr == DohBadJson ? i18n::kErrDohBadJsonSuffix : i18n::kErrDohNoASuffix);
     }
+    outErr = lastDetail.empty()
+                 ? (std::string(i18n::kErrDohPrefix) + bareHost)
+                 : ("DoH: " + lastDetail);
     return false;
 }
 
 static std::string resolveRemoteHostIp(const std::string& host, int port) {
     if (!isRemoteHost(host, port)) return "";
-    std::string bare = extractBareHost(host);
+    std::string bare = extractHost(host);
     if (bare.empty() || isValidIpv4Literal(bare)) return "";
 
     double now = plat::nowMs();
@@ -758,20 +796,20 @@ static std::string resolveRemoteHostIp(const std::string& host, int port) {
     LightLock_Unlock(&g_netLock);
 
     std::string ip;
-    if (!resolveUdpDns(bare, "1.1.1.1", 700, ip) &&
-        !resolveUdpDns(bare, "8.8.8.8", 700, ip)) {
-        resolveDohIpv4(bare, ip);
-    }
-    if (!ip.empty()) {
+    if (resolveUdpDns(bare, "1.1.1.1", 700, ip) ||
+        resolveUdpDns(bare, "8.8.8.8", 700, ip)) {
         LightLock_Lock(&g_netLock);
         g_dnsCache[bare] = {ip, plat::nowMs()};
         LightLock_Unlock(&g_netLock);
+        return ip;
     }
+    std::string dohErr;
+    resolveDohIpv4(bare, ip, dohErr);
     return ip;
 }
 
 static void invalidateDnsCache(const std::string& host) {
-    std::string bare = extractBareHost(host);
+    std::string bare = extractHost(host);
     if (bare.empty()) return;
     LightLock_Lock(&g_netLock);
     g_dnsCache.erase(bare);
@@ -781,7 +819,7 @@ static void invalidateDnsCache(const std::string& host) {
 static struct curl_slist* buildResolveSlist(const std::string& host, int port) {
     std::string ip = resolveRemoteHostIp(host, port);
     if (ip.empty()) return nullptr;
-    std::string bare = extractBareHost(host);
+    std::string bare = extractHost(host);
     int effPort = port > 0 ? port : (isHttpsHost(host, port) ? 443 : 80);
     std::string entry = bare + ":" + std::to_string(effPort) + ":" + ip;
     return curl_slist_append(nullptr, entry.c_str());
@@ -795,9 +833,7 @@ static void applyTlsOpts(CURL* c, struct curl_slist* resolveList) {
     curl_easy_setopt(c, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
     curl_easy_setopt(c, CURLOPT_TCP_NODELAY, 1L);
     curl_easy_setopt(c, CURLOPT_MAXAGE_CONN, 45L);
-    curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L);
-    curl_easy_setopt(c, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
+    applyStandardTlsOpts(c);
 }
 
 static std::string classifyCurlTimeout(CURL* c, const std::string& host) {

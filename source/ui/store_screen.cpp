@@ -5,6 +5,7 @@
 #include "../core/library.h"
 #include "../core/net.h"
 #include "../core/nh_direct.h"
+#include "../core/strutil.h"
 #include "../i18n.h"
 #include "../worker.h"
 #include "app.h"
@@ -33,13 +34,6 @@ const int kListY = 50, kRowH = 32, kRows = 5;
 const int kFootY = 210;
 const size_t kMaxCoverCache = 10;
 const Color kInk = {18, 32, 42};
-
-std::string toLowerAscii(const std::string& s) {
-    std::string out;
-    out.reserve(s.size());
-    for (unsigned char c : s) out += (char)tolower(c);
-    return out;
-}
 
 std::string stripVolDecor(const std::string& s) {
     std::string t = s;
@@ -88,7 +82,7 @@ bool isSubPartLabel(const std::string& normLow) {
 }
 
 std::string extractVolNumber(const std::string& s) {
-    std::string low = toLowerAscii(stripVolDecor(s));
+    std::string low = strutil::toLowerAscii(stripVolDecor(s));
     size_t pos = low.find("volume ");
     size_t skip = 7;
     if (pos == std::string::npos) {
@@ -119,7 +113,7 @@ struct LocalCbzMeta {
 LocalCbzMeta readCbzMeta(const std::string& path, uint64_t key = 0) {
     LocalCbzMeta m;
     m.path = path;
-    m.lowerBase = toLowerAscii(baseName(path));
+    m.lowerBase = strutil::toLowerAscii(baseName(path));
     m.key = key;
     Cbz book;
     std::string err;
@@ -132,7 +126,7 @@ LocalCbzMeta readCbzMeta(const std::string& path, uint64_t key = 0) {
         m.xmlSeries = xmlTag(xml, "Series");
         m.xmlWeb = xmlTag(xml, "Web");
         m.xmlNotes = xmlTag(xml, "Notes");
-        m.xmlLang = toLowerAscii(xmlTag(xml, "LanguageISO"));
+        m.xmlLang = strutil::toLowerAscii(xmlTag(xml, "LanguageISO"));
     }
     return m;
 }
@@ -175,7 +169,7 @@ void matchSdVolumes(std::vector<StoreVol>& remoteVols, const StoreItem& remoteIt
         }
     };
     if (!sdOriginPath.empty()) {
-        std::string lowP = toLowerAscii(sdOriginPath);
+        std::string lowP = strutil::toLowerAscii(sdOriginPath);
         if (lowP.size() >= 4 && lowP.compare(lowP.size() - 4, 4, ".cbz") == 0) {
             locals.push_back(readCbzMeta(sdOriginPath, bookKey(sdOriginPath, fileSize(sdOriginPath))));
             scanDir(parentOf(sdOriginPath));
@@ -190,7 +184,7 @@ void matchSdVolumes(std::vector<StoreVol>& remoteVols, const StoreItem& remoteIt
     scanDir(remoteDir);
 
     for (auto& rv : remoteVols) {
-        std::string cleanFn = toLowerAscii(cleanName(rv.filename));
+        std::string cleanFn = strutil::toLowerAscii(cleanName(rv.filename));
         std::string rStem = cleanFn;
         if (rStem.size() > 4 && rStem.compare(rStem.size() - 4, 4, ".cbz") == 0) {
             rStem = rStem.substr(0, rStem.size() - 4);
@@ -1297,8 +1291,7 @@ void Store::loadSdCatalog() {
     hasNext_ = false;
     loadingMore_ = false;
     errText_.clear();
-    std::string ql;
-    for (unsigned char c : query_) ql += (char)tolower(c);
+    std::string ql = strutil::toLowerAscii(query_);
 
     std::string sdRoot = nhentaiOnly_ ? (std::string(plat::kMangaDir) + "/nHentai") : std::string(plat::kMangaDir);
     std::vector<Item> sd = listFolder(sdRoot);
@@ -1306,9 +1299,7 @@ void Store::loadSdCatalog() {
     out.reserve(sd.size());
     for (const auto& entry : sd) {
         if (!nhentaiOnly_ && entry.folder) {
-            std::string nl;
-            for (unsigned char ch : entry.name) nl += (char)tolower(ch);
-            if (nl == "nhentai") continue;
+            if (strutil::toLowerAscii(entry.name) == "nhentai") continue;
         }
         StoreItem it;
         it.id = "sd:" + entry.path;
@@ -1352,15 +1343,12 @@ void Store::loadSdCatalog() {
             if (val < kMinSc[std::max(0, std::min(4, filters_.ratingLevel))]) continue;
         }
         if (filters_.lang == "it" || filters_.lang == "en" || filters_.lang == "fr") {
-            std::string il;
-            for (unsigned char c : it.lang) il += (char)tolower(c);
+            std::string il = strutil::toLowerAscii(it.lang);
             if (!il.empty() && il != "sd" && il != filters_.lang) continue;
         }
         bool gOk = true;
         for (const auto& tg : filters_.terms) {
-            std::string tl;
-            for (unsigned char c : tg) tl += (char)tolower(c);
-            if (!containsLower(it.genres, tl)) { gOk = false; break; }
+            if (!containsLower(it.genres, strutil::toLowerAscii(tg))) { gOk = false; break; }
         }
         if (!gOk) continue;
         if (!containsLower(it.title, ql) && !containsLower(it.genres, ql) && !containsLower(it.desc, ql))
@@ -1860,8 +1848,7 @@ private:
 
 std::vector<std::string> Store::fetchSuggestionsNow(const std::string& prefix) {
     std::vector<std::string> out;
-    std::string ql;
-    for (unsigned char c : prefix) ql += (char)tolower(c);
+    std::string ql = strutil::toLowerAscii(prefix);
 
     // 1) Cache locale istantanea degli elementi già caricati o sulla SD
     for (const auto& it : items_) {

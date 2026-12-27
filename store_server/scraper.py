@@ -8,7 +8,6 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from html.parser import HTMLParser
 from typing import Callable, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse, urlunparse
@@ -40,23 +39,16 @@ _VOID_TAGS = {
     "area", "base", "br", "col", "embed", "hr", "img",
     "input", "link", "meta", "param", "source", "track", "wbr",
 }
-_NHENTAI_API_BASE = "https://nhentai.net/api/v2/galleries"
-_NHENTAI_IMG_CDN = "https://i.nhentai.net"
-_NHENTAI_THUMB_CDN = "https://t.nhentai.net"
-_NAMICOMI_API_BASE = "https://api.namicomi.com"
-_NAMICOMI_UPLOADS_BASE = "https://uploads.namicomi.com"
-_LANG_ISO_MAP = {
-    "italian": "it",
-    "english": "en",
-    "japanese": "ja",
-    "chinese": "zh",
-    "korean": "ko",
-    "spanish": "es",
-    "french": "fr",
-    "german": "de",
-    "russian": "ru",
-    "portuguese": "pt",
-}
+
+
+def _number_sort_key(name: str) -> Tuple[int, float, str]:
+    m = _NUMBER_RE.search(name)
+    if m:
+        try:
+            return (0, float(m.group(1)), name.lower())
+        except ValueError:
+            pass
+    return (1, float("inf"), name.lower())
 
 
 @dataclass
@@ -71,13 +63,7 @@ class Chapter:
 
     @property
     def number_key(self) -> Tuple[int, float, str]:
-        m = _NUMBER_RE.search(self.name)
-        if m:
-            try:
-                return (0, float(m.group(1)), self.name.lower())
-            except ValueError:
-                pass
-        return (1, float("inf"), self.name.lower())
+        return _number_sort_key(self.name)
 
 
 @dataclass
@@ -91,13 +77,7 @@ class Volume:
     def number_key(self) -> Tuple[int, float, str]:
         if self.is_loose:
             return (2, float("inf"), self.name.lower())
-        m = _NUMBER_RE.search(self.name)
-        if m:
-            try:
-                return (0, float(m.group(1)), self.name.lower())
-            except ValueError:
-                pass
-        return (1, float("inf"), self.name.lower())
+        return _number_sort_key(self.name)
 
 
 @dataclass
@@ -112,96 +92,12 @@ class MangaInfo:
     genres: List[str] = field(default_factory=list)
     status: str = ""
     volumes: List[Volume] = field(default_factory=list)
-    source: str = "mangaworld"  # mangaworld | mangaworldadult | nhentai
+    source: str = "mangaworld"  # mangaworld | mangaworldadult
     language_iso: str = "it"
 
     @property
-    def total_chapters(self) -> int:
-        return sum(len(v.chapters) for v in self.volumes)
-
-    @property
-    def real_volume_count(self) -> int:
-        return sum(1 for v in self.volumes if not v.is_loose)
-
-    @property
     def is_adult(self) -> bool:
-        return self.source in ("mangaworldadult", "nhentai") or "mangaworldadult.org" in self.site_host
-
-
-def extract_nhentai_codes(raw_input: str) -> List[str]:
-    """Riconosce codici numerici nHentai (singoli o multipli) o URL nhentai.net/g/<id>.
-
-    Restituisce lista di codici unici preservando l'ordine, oppure [] se non è un input nHentai.
-    """
-    text = raw_input.strip()
-    if not text:
-        return []
-
-    # Caso URL singolo nhentai.net/g/<id>
-    url_tokens = re.findall(
-        r"(?:https?://)?(?:www\.)?nhentai\.net/g/(\d+)(?:/\d+)?/?",
-        text,
-        flags=re.I,
-    )
-    if url_tokens:
-        # Verifica che l'input contenga solo URL nHentai / separatori / codici numerici
-        leftover = re.sub(
-            r"(?:https?://)?(?:www\.)?nhentai\.net/g/\d+(?:/\d+)?/?",
-            "",
-            text,
-            flags=re.I,
-        )
-        extra_codes = re.findall(r"(?:#|(?:nh|nhentai)\s*:\s*)?(\d{1,8})", leftover, flags=re.I)
-        cleaned_leftover = re.sub(
-            r"(?:#|(?:nh|nhentai)\s*:\s*)?\d{1,8}|[\s,;]+",
-            "",
-            leftover,
-            flags=re.I,
-        )
-        if not cleaned_leftover:
-            return list(dict.fromkeys(url_tokens + extra_codes))
-
-    # Caso soli codici numerici (es. "177013", "#177013", "nh:177013", "177013, 228922")
-    parts = [p.strip() for p in re.split(r"[\s,;]+", text) if p.strip()]
-    codes: List[str] = []
-    for p in parts:
-        m = re.match(r"^(?:#|(?:nh|nhentai):)?(\d{1,8})$", p, flags=re.I)
-        if not m:
-            return []
-        codes.append(m.group(1))
-    return list(dict.fromkeys(codes))
-
-
-def extract_namicomi_info(raw_input: str) -> Optional[Tuple[str, str]]:
-    """Restituisce `(title_id, lang)` se l'input è un URL NamiComi, altrimenti None."""
-    text = (raw_input or "").strip()
-    if not text:
-        return None
-    if not text.startswith(("http://", "https://")) and "namicomi.com/" in text.lower():
-        text = "https://" + text
-    m = re.match(
-        r"^https?://(?:www\.)?namicomi\.com/(?:([a-zA-Z]{2}(?:-[a-zA-Z0-9]+)?)/)?title/([A-Za-z0-9]+)(?:/|$|\?)",
-        text,
-        flags=re.I,
-    )
-    if not m:
-        return None
-    lang = (m.group(1) or "en").lower()
-    title_id = m.group(2)
-    return title_id, lang
-
-
-def _nc_pick_localized(mapping: Optional[dict], prefer: Tuple[str, ...]) -> str:
-    if not isinstance(mapping, dict):
-        return ""
-    for lang in prefer:
-        val = mapping.get(lang)
-        if val:
-            return str(val).strip()
-    for val in mapping.values():
-        if val:
-            return str(val).strip()
-    return ""
+        return self.source == "mangaworldadult" or "mangaworldadult.org" in self.site_host
 
 
 def normalize_manga_url(raw_url: str) -> Tuple[str, str]:
@@ -212,7 +108,7 @@ def normalize_manga_url(raw_url: str) -> Tuple[str, str]:
     """
     cleaned = raw_url.strip()
     if not cleaned:
-        raise ValueError("Inserisci un link valido o un codice nHentai.")
+        raise ValueError("Inserisci un link valido di MangaWorld o MangaWorldAdult.")
 
     if not cleaned.startswith(("http://", "https://")):
         cleaned = "https://" + cleaned
@@ -221,12 +117,9 @@ def normalize_manga_url(raw_url: str) -> Tuple[str, str]:
     host = parsed.netloc.lower().split(":")[0]
     if host not in ALLOWED_HOSTS:
         raise ValueError(
-            "Input non supportato. Usa:\n"
+            "URL non supportato. Usa:\n"
             "• https://www.mangaworld.me/manga/...\n"
-            "• https://www.mangaworldadult.org/manga/...\n"
-            "• https://namicomi.com/en/title/...\n"
-            "• Un codice nHentai (es. 177013 oppure 177013, 228922)\n"
-            "• Un link https://nhentai.net/g/..."
+            "• https://www.mangaworldadult.org/manga/..."
         )
 
     base_url = ALLOWED_HOSTS[host]
@@ -499,16 +392,6 @@ class MangaWorldScraper:
         self.session.mount("http://", adapter)
 
     def fetch_manga(self, raw_url: str) -> MangaInfo:
-        nc_info = extract_namicomi_info(raw_url)
-        if nc_info:
-            return self._fetch_namicomi_title(nc_info[0], nc_info[1])
-
-        nh_codes = extract_nhentai_codes(raw_url)
-        if nh_codes:
-            if len(nh_codes) == 1:
-                return self._fetch_nhentai_single(nh_codes[0])
-            return self._fetch_nhentai_batch(nh_codes)
-
         manga_url, base_url = normalize_manga_url(raw_url)
         site_host = urlparse(base_url).netloc
 
@@ -638,340 +521,7 @@ class MangaWorldScraper:
             language_iso="it",
         )
 
-    def _fetch_nhentai_gallery_data(self, code: str) -> dict:
-        api_url = f"{_NHENTAI_API_BASE}/{code}"
-        resp = self.session.get(
-            api_url,
-            headers={"Referer": "https://nhentai.net/", "Accept": "application/json"},
-            timeout=self.timeout,
-        )
-        if resp.status_code == 404:
-            raise ValueError(f"Codice nHentai #{code} non trovato (404).")
-        if resp.status_code == 403:
-            raise RuntimeError(
-                f"Accesso negato dall'API nHentai per #{code} (HTTP 403)."
-            )
-        if resp.status_code == 429:
-            raise RuntimeError(
-                f"Troppe richieste verso nHentai (HTTP 429). Attendi qualche secondo e riprova."
-            )
-        resp.raise_for_status()
-        return resp.json()
-
-    @staticmethod
-    def _parse_nhentai_entry(data: dict) -> Tuple[str, str, str, List[str], str, str, str, List[str]]:
-        code = str(data.get("id", ""))
-        title_obj = data.get("title") or {}
-        if isinstance(title_obj, dict):
-            pretty = (title_obj.get("pretty") or "").strip()
-            english = (title_obj.get("english") or "").strip()
-            japanese = (title_obj.get("japanese") or "").strip()
-            title = pretty or english or japanese or f"nHentai #{code}"
-            alts = [t for t in (english, japanese) if t and t != title]
-            alt_titles = " | ".join(alts)
-        else:
-            title = str(title_obj).strip() or f"nHentai #{code}"
-            alt_titles = ""
-
-        cover_obj = data.get("cover") or {}
-        cover_path = cover_obj.get("path", "") if isinstance(cover_obj, dict) else ""
-        cover_url = f"{_NHENTAI_THUMB_CDN}/{cover_path.lstrip('/')}" if cover_path else ""
-
-        upload_ts = data.get("upload_date")
-        date_str = ""
-        if isinstance(upload_ts, (int, float)) and upload_ts > 0:
-            date_str = datetime.fromtimestamp(upload_ts, tz=timezone.utc).strftime("%d/%m/%Y")
-
-        tags_raw = data.get("tags") or []
-        languages: List[str] = []
-        artists: List[str] = []
-        parodies: List[str] = []
-        tags: List[str] = []
-        lang_iso = "en"
-
-        for t in tags_raw:
-            if not isinstance(t, dict):
-                continue
-            t_type = t.get("type", "")
-            t_name = (t.get("name") or "").strip()
-            if not t_name:
-                continue
-            if t_type == "language":
-                languages.append(t_name)
-                if t_name.lower() in _LANG_ISO_MAP:
-                    lang_iso = _LANG_ISO_MAP[t_name.lower()]
-            elif t_type == "artist":
-                artists.append(t_name)
-            elif t_type == "parody":
-                parodies.append(t_name)
-            elif t_type == "tag":
-                tags.append(t_name)
-
-        meta_chips: List[str] = []
-        if artists:
-            meta_chips.append(f"Artista: {', '.join(artists[:3])}")
-        if parodies:
-            meta_chips.append(f"Parodia: {', '.join(parodies[:2])}")
-        meta_chips.extend(tags[:12])
-
-        status = f"Lingua: {', '.join(languages)}" if languages else ""
-
-        pages_raw = data.get("pages") or []
-        pages_sorted = sorted(
-            (p for p in pages_raw if isinstance(p, dict) and p.get("path")),
-            key=lambda p: int(p.get("number", 0)),
-        )
-        page_urls = [
-            f"{_NHENTAI_IMG_CDN}/{p['path'].lstrip('/')}"
-            for p in pages_sorted
-        ]
-        return title, alt_titles, cover_url, meta_chips, status, lang_iso, date_str, page_urls
-
-    def _fetch_nhentai_single(self, code: str) -> MangaInfo:
-        data = self._fetch_nhentai_gallery_data(code)
-        title, alt_titles, cover_url, genres, status, lang_iso, date_str, page_urls = (
-            self._parse_nhentai_entry(data)
-        )
-        num_pages = len(page_urls) or int(data.get("num_pages") or 0)
-        gallery_url = f"https://nhentai.net/g/{code}/"
-
-        ch = Chapter(
-            id=f"nh-{code}",
-            name=f"#{code} — {num_pages} pagine",
-            url=gallery_url,
-            date=date_str,
-            volume_name="Galleria nHentai",
-            pages=page_urls,
-            filename_override=f"#{code} - {title}",
-        )
-        vol = Volume(name="Galleria nHentai", chapters=[ch], cover_url=cover_url, is_loose=True)
-
-        return MangaInfo(
-            title=title,
-            url=gallery_url,
-            site_host="nhentai.net",
-            base_url="https://nhentai.net",
-            cover_url=cover_url,
-            alt_titles=alt_titles,
-            description=f"Codice: #{code}  •  Preferiti: {data.get('num_favorites', 0)}" + (f"  •  {alt_titles}" if alt_titles else ""),
-            genres=genres,
-            status=status,
-            volumes=[vol],
-            source="nhentai",
-            language_iso=lang_iso,
-        )
-
-    def _fetch_nhentai_batch(self, codes: List[str]) -> MangaInfo:
-        chapters: List[Chapter] = []
-        first_cover = ""
-        errors: List[str] = []
-
-        for code in codes:
-            try:
-                data = self._fetch_nhentai_gallery_data(code)
-                title, _, cover_url, _, status, _, date_str, page_urls = (
-                    self._parse_nhentai_entry(data)
-                )
-                if not first_cover and cover_url:
-                    first_cover = cover_url
-                num_pages = len(page_urls) or int(data.get("num_pages") or 0)
-                lang_note = f" [{status.replace('Lingua: ', '')}]" if status else ""
-                chapters.append(
-                    Chapter(
-                        id=f"nh-{code}",
-                        name=f"#{code} — {title} ({num_pages} pag.){lang_note}",
-                        url=f"https://nhentai.net/g/{code}/",
-                        date=date_str,
-                        volume_name="Codici nHentai",
-                        pages=page_urls,
-                        filename_override=f"#{code} - {title}",
-                    )
-                )
-            except Exception as exc:
-                errors.append(f"#{code}: {exc}")
-
-        if not chapters:
-            raise RuntimeError("Nessun codice nHentai valido trovato:\n" + "\n".join(errors))
-
-        vol = Volume(name="Codici nHentai", chapters=chapters, cover_url=first_cover, is_loose=True)
-        desc = f"{len(chapters)}/{len(codes)} gallerie caricate."
-        if errors:
-            desc += " Errori: " + "; ".join(errors)
-
-        return MangaInfo(
-            title="nHentai",
-            url=", ".join(codes),
-            site_host="nhentai.net",
-            base_url="https://nhentai.net",
-            cover_url=first_cover,
-            description=desc,
-            status=f"Batch: {len(chapters)} codici",
-            volumes=[vol],
-            source="nhentai",
-            language_iso="en",
-        )
-
-    def _fetch_namicomi_title(self, title_id: str, lang: str = "en") -> MangaInfo:
-        resp = self.session.get(
-            f"{_NAMICOMI_API_BASE}/title/{title_id}",
-            params={"includes[]": ["cover_art", "tag"]},
-            timeout=self.timeout,
-        )
-        if resp.status_code == 404:
-            raise ValueError(f"Titolo NamiComi non trovato (404): {title_id}")
-        resp.raise_for_status()
-        data = resp.json().get("data") or {}
-        attrs = data.get("attributes") or {}
-        rels = data.get("relationships") or []
-
-        prefer = (lang, "en", "it", "ja-ro", "ja")
-        title = _nc_pick_localized(attrs.get("title"), prefer) or title_id
-        desc = _nc_pick_localized(attrs.get("description"), prefer)
-        status = (attrs.get("publicationStatus") or "").replace("_", " ").capitalize()
-
-        genres: List[str] = []
-        cover_file = ""
-        for rel in rels:
-            rtype = rel.get("type")
-            rattrs = rel.get("attributes") or {}
-            if rtype == "cover_art" and not cover_file and rattrs.get("fileName"):
-                cover_file = str(rattrs["fileName"])
-            elif rtype == "tag":
-                tname = _nc_pick_localized(rattrs.get("name"), ("en", lang))
-                if tname and tname not in genres:
-                    genres.append(tname)
-
-        cover_url = f"{_NAMICOMI_UPLOADS_BASE}/covers/{title_id}/{cover_file}.512.jpg" if cover_file else ""
-        slug = attrs.get("slug") or ""
-        page_url = f"https://namicomi.com/{lang}/title/{title_id}" + (f"/{slug}" if slug else "")
-
-        def _load_chapters(filter_lang: Optional[str]) -> List[dict]:
-            items: List[dict] = []
-            offset = 0
-            limit = 100
-            while True:
-                params = {
-                    "titleId": title_id,
-                    "limit": limit,
-                    "offset": offset,
-                    "order[chapter]": "asc",
-                }
-                if filter_lang:
-                    params["translatedLanguages[]"] = [filter_lang]
-                r_ch = self.session.get(f"{_NAMICOMI_API_BASE}/chapter", params=params, timeout=self.timeout)
-                r_ch.raise_for_status()
-                payload = r_ch.json()
-                batch = payload.get("data") or []
-                items.extend(batch)
-                total = int((payload.get("meta") or {}).get("total", len(items)))
-                offset += len(batch)
-                if not batch or offset >= total:
-                    break
-            return items
-
-        raw_chapters = _load_chapters(lang)
-        used_lang = lang
-        if not raw_chapters:
-            raw_chapters = _load_chapters(None)
-            used_lang = ""
-
-        vol_map: Dict[str, Volume] = {}
-        for item in raw_chapters:
-            cid = str(item.get("id") or "")
-            if not cid:
-                continue
-            ca = item.get("attributes") or {}
-            ch_num = str(ca.get("chapter") or "").strip()
-            vol_num = str(ca.get("volume") or "").strip()
-            ch_title = str(ca.get("name") or "").strip()
-            ch_lang = str(ca.get("translatedLanguage") or used_lang or lang).strip()
-            pub_date = str(ca.get("publishAt") or "")[:10]
-            pages_count = int(ca.get("pages") or 0)
-
-            vol_name = f"Volume {vol_num}" if vol_num and vol_num.lower() != "none" else "Capitoli"
-            is_loose = vol_name == "Capitoli"
-            label_num = f"Capitolo {ch_num}" if ch_num else "Oneshot"
-            full_name = f"{label_num} — {ch_title}" if ch_title else label_num
-            if not used_lang and ch_lang:
-                full_name += f" [{ch_lang}]"
-            if pages_count > 0:
-                full_name += f" ({pages_count} pag.)"
-
-            ch = Chapter(
-                id=f"nc-{cid}",
-                name=full_name,
-                url=f"https://namicomi.com/{ch_lang}/chapter/{cid}",
-                date=pub_date,
-                volume_name=vol_name,
-            )
-            if vol_name not in vol_map:
-                vol_map[vol_name] = Volume(name=vol_name, is_loose=is_loose)
-            vol_map[vol_name].chapters.append(ch)
-
-        volumes = list(vol_map.values())
-        if not volumes:
-            raise RuntimeError(f"Nessun capitolo disponibile su NamiComi per '{title}'.")
-        for vol in volumes:
-            vol.chapters.sort(key=lambda c: c.number_key)
-        volumes.sort(key=lambda v: v.number_key)
-
-        return MangaInfo(
-            title=title,
-            url=page_url,
-            site_host="namicomi.com",
-            base_url="https://namicomi.com",
-            cover_url=cover_url,
-            description=desc,
-            genres=genres,
-            status=status,
-            volumes=volumes,
-            source="namicomi",
-            language_iso=lang.split("-")[0] if lang else "en",
-        )
-
     def fetch_chapter_pages(self, chapter_url: str) -> List[str]:
-        nc_match = re.match(
-            r"^https?://(?:www\.)?namicomi\.com/(?:[a-zA-Z-]+/)?chapter/([A-Za-z0-9]+)",
-            chapter_url,
-            flags=re.I,
-        )
-        if nc_match:
-            cid = nc_match.group(1)
-            resp = self.session.get(
-                f"{_NAMICOMI_API_BASE}/images/chapter/{cid}",
-                params={"newQualities": "true"},
-                timeout=self.timeout,
-            )
-            if resp.status_code == 402:
-                raise RuntimeError(f"Capitolo a pagamento su NamiComi (HTTP 402): {chapter_url}")
-            if resp.status_code == 403:
-                raise RuntimeError(f"Capitolo NamiComi non accessibile (HTTP 403): {chapter_url}")
-            resp.raise_for_status()
-            data = resp.json().get("data") or {}
-            base_url = str(data.get("baseUrl") or "").rstrip("/")
-            ch_hash = str(data.get("hash") or "").strip()
-            if not base_url or not ch_hash:
-                raise RuntimeError(f"Risposta immagini NamiComi non valida per capitolo {cid}")
-            for quality in ("high", "source", "medium", "low"):
-                items = data.get(quality) or []
-                if isinstance(items, list) and items:
-                    urls = [
-                        f"{base_url}/chapter/{cid}/{ch_hash}/{quality}/{it['filename']}"
-                        for it in items
-                        if isinstance(it, dict) and it.get("filename")
-                    ]
-                    if urls:
-                        return urls
-            raise RuntimeError(f"Nessuna immagine trovata per NamiComi capitolo {cid}")
-
-        nh_match = re.match(r"^https?://(?:www\.)?nhentai\.net/g/(\d+)", chapter_url, flags=re.I)
-        if nh_match:
-            data = self._fetch_nhentai_gallery_data(nh_match.group(1))
-            _, _, _, _, _, _, _, page_urls = self._parse_nhentai_entry(data)
-            if not page_urls:
-                raise RuntimeError(f"Nessuna immagine trovata per nHentai #{nh_match.group(1)}")
-            return page_urls
-
         reader_url = chapter_url.split("?")[0] + "?style=list"
         parsed = urlparse(reader_url)
         base_url = f"{parsed.scheme}://{parsed.netloc}"
@@ -1082,11 +632,3 @@ class MangaWorldScraper:
             return resp.content
 
         raise RuntimeError(f"Download fallito dopo {max_attempts} tentativi: {url}")
-
-    def download_cover(self, cover_url: str, referer: str) -> Optional[bytes]:
-        if not cover_url:
-            return None
-        try:
-            return self.download_bytes(cover_url, referer=referer)
-        except Exception:
-            return None

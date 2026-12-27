@@ -64,7 +64,6 @@ PORTABLE_STORE_CONFIG_DEFAULTS: Dict[str, Any] = {
     "enable_mangadex": True,
     "enable_mangaworld": True,
     "enable_mangaworldadult": True,
-    "enable_nhentai": True,
     "enabled_sites": dict(DEFAULT_ENABLED_SITES),
     "mangadex_langs": ["it"],
     "use_doh": True,
@@ -253,7 +252,6 @@ def read_store_server_flags(path: Path = CONFIG_PATH) -> Dict[str, bool]:
             for key in ("enable_mangadex", "enable_mangaworld", "enable_mangaworldadult"):
                 if key in data:
                     flags[key] = bool(data[key])
-            flags["enable_nhentai"] = True
             sites = data.get("enabled_sites")
             if isinstance(sites, dict):
                 for sname in DEFAULT_ENABLED_SITES:
@@ -271,8 +269,6 @@ def source_to_server_key(source_name: str) -> Optional[str]:
         return "enable_mangaworld"
     if source_name == "MangaWorldAdult":
         return "enable_mangaworldadult"
-    if source_name == "nHentai":
-        return "enable_nhentai"
     if source_name in DEFAULT_ENABLED_SITES:
         return f"site:{source_name}"
     return None
@@ -303,7 +299,6 @@ def sync_store_config_password(
         for key in ("enable_mangadex", "enable_mangaworld", "enable_mangaworldadult"):
             if key in server_flags:
                 cfg[key] = bool(server_flags[key])
-        cfg["enable_nhentai"] = True
         sites_cfg = merge_enabled_sites(cfg.get("enabled_sites"))
         for sname in DEFAULT_ENABLED_SITES:
             fkey = f"site:{sname}"

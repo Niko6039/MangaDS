@@ -9,7 +9,8 @@ if ! command -v cargo >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "[BUILD] Compilazione MangaDS_Store (Linux)..."
+OS_LABEL="$(uname -s)"
+echo "[BUILD] Compilazione MangaDS_Store ($OS_LABEL)..."
 cargo build --release --manifest-path "$APP_DIR/launcher_rs/Cargo.toml"
 cp -f "$APP_DIR/launcher_rs/target/release/mangads_store_launcher" "$APP_DIR/MangaDS_Store"
 chmod +x "$APP_DIR/MangaDS_Store"

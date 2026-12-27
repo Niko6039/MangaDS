@@ -1,5 +1,6 @@
 // Cover shelf: folders and books on the bottom screen, details on the top one.
 #include "../core/library.h"
+#include "../core/strutil.h"
 #include "../i18n.h"
 #include "app.h"
 #include "home_art.h"
@@ -15,10 +16,7 @@ const int kPanel = 168;  // where the slanted cover panel ends on the top screen
 const Color kInk = {18, 32, 42};
 
 static bool isNhFolderName(const std::string& name) {
-    std::string low;
-    low.reserve(name.size());
-    for (unsigned char c : name) low += (char)tolower(c);
-    return low == "nhentai";
+    return strutil::toLowerAscii(name) == "nhentai";
 }
 
 class Library : public Screen {

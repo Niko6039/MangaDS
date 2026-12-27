@@ -8,7 +8,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
-#include <zlib.h>
 
 static const char* const kTag = "MangaDS width ";
 static const char* const kQualityTag = " quality ";
@@ -59,79 +58,6 @@ bool recoverShrink(const std::string& path) {
 }
 
 namespace {
-// Writes an uncompressed ZIP; JPEG data would not compress further anyway.
-class ZipWriter {
-public:
-    explicit ZipWriter(const std::string& path) : f_(fopen(path.c_str(), "wb")), ok_(f_) {
-        if (f_) setvbuf(f_, nullptr, _IOFBF, 64 * 1024);
-    }
-    ~ZipWriter() {
-        if (f_) fclose(f_);
-    }
-
-    bool add(const std::string& name, const std::vector<uint8_t>& data) {
-        uint32_t crc = crc32(0, data.data(), data.size()), at = pos_;
-        std::vector<uint8_t> common;  // fields shared by both kinds of header
-        put(common, 20, 2);           // version needed
-        put(common, 0x800, 2);        // UTF-8 names
-        put(common, 0, 2);            // stored
-        put(common, 0x00210000, 4);   // 1980-01-01
-        put(common, crc, 4);
-        put(common, data.size(), 4);
-        put(common, data.size(), 4);
-        put(common, name.size(), 2);
-        put(common, 0, 2);
-
-        std::vector<uint8_t> local;
-        put(local, 0x04034b50, 4);
-        local.insert(local.end(), common.begin(), common.end());
-        write(local.data(), local.size());
-        write(name.data(), name.size());
-        write(data.data(), data.size());
-
-        put(dir_, 0x02014b50, 4);
-        put(dir_, 20, 2);
-        dir_.insert(dir_.end(), common.begin(), common.end());
-        put(dir_, 0, 10);  // comment length, disk, attributes
-        put(dir_, at, 4);
-        dir_.insert(dir_.end(), name.begin(), name.end());
-        count_++;
-        return ok_;
-    }
-
-    bool finish(const std::string& comment) {
-        uint32_t at = pos_;
-        write(dir_.data(), dir_.size());
-        std::vector<uint8_t> e;
-        put(e, 0x06054b50, 4);
-        put(e, 0, 4);
-        put(e, count_, 2);
-        put(e, count_, 2);
-        put(e, dir_.size(), 4);
-        put(e, at, 4);
-        put(e, comment.size(), 2);
-        e.insert(e.end(), comment.begin(), comment.end());
-        write(e.data(), e.size());
-        if (f_ && fclose(f_) != 0) ok_ = false;
-        f_ = nullptr;
-        return ok_;
-    }
-
-private:
-    static void put(std::vector<uint8_t>& v, uint32_t x, int bytes) {
-        for (int i = 0; i < bytes; i++) v.push_back(i < 4 ? (uint8_t)(x >> (i * 8)) : 0);
-    }
-    void write(const void* p, size_t n) {
-        if (ok_ && n && fwrite(p, 1, n, f_) != n) ok_ = false;
-        pos_ += n;
-    }
-
-    FILE* f_;
-    bool ok_;
-    uint32_t pos_ = 0, count_ = 0;
-    std::vector<uint8_t> dir_;
-};
-
 bool writeSmaller(Cbz& in, const std::string& part, const ShrinkOptions& opt, ShrinkProgress& pr,
                   std::string& err) {
     const char* const writeError = i18n::kErrSdWrite;

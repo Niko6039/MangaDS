@@ -187,3 +187,87 @@ bool Cbz::read(const Entry& e, std::vector<uint8_t>& out, std::string& err, bool
     if (checkCrc && crc32(0, out.data(), out.size()) != e.crc) return fail(i18n::kErrCbzCorrupted);
     return true;
 }
+
+ZipWriter::ZipWriter(const std::string& path) : f_(fopen(path.c_str(), "wb")), ok_(f_ != nullptr) {
+    if (f_) setvbuf(f_, nullptr, _IOFBF, 64 * 1024);
+}
+
+ZipWriter::~ZipWriter() {
+    if (f_) fclose(f_);
+}
+
+void ZipWriter::put(std::vector<uint8_t>& v, uint32_t x, int bytes) {
+    for (int i = 0; i < bytes; i++) v.push_back(i < 4 ? (uint8_t)(x >> (i * 8)) : 0);
+}
+
+void ZipWriter::write(const void* p, size_t n) {
+    if (ok_ && n && fwrite(p, 1, n, f_) != n) ok_ = false;
+    pos_ += (uint32_t)n;
+}
+
+bool ZipWriter::add(const std::string& name, const uint8_t* data, size_t len) {
+    if (!ok_ || !f_) return false;
+    if (name.size() > 0xFFFF || count_ >= 0xFFFF ||
+        (uint64_t)pos_ + 30 + name.size() + len > 0xFFFFFFFFull) {
+        ok_ = false;
+        return false;
+    }
+    uint32_t crc = len ? (uint32_t)crc32(0, data, (uInt)len) : 0;
+    uint32_t at = pos_;
+    std::vector<uint8_t> common;  // fields shared by both kinds of header
+    put(common, 20, 2);           // version needed
+    put(common, 0x800, 2);        // UTF-8 names
+    put(common, 0, 2);            // stored
+    put(common, 0x00210000, 4);   // 1980-01-01
+    put(common, crc, 4);
+    put(common, (uint32_t)len, 4);
+    put(common, (uint32_t)len, 4);
+    put(common, (uint32_t)name.size(), 2);
+    put(common, 0, 2);
+
+    std::vector<uint8_t> local;
+    put(local, 0x04034b50, 4);
+    local.insert(local.end(), common.begin(), common.end());
+    write(local.data(), local.size());
+    write(name.data(), name.size());
+    if (len) write(data, len);
+
+    put(dir_, 0x02014b50, 4);
+    put(dir_, 20, 2);
+    dir_.insert(dir_.end(), common.begin(), common.end());
+    put(dir_, 0, 10);  // comment length, disk, attributes
+    put(dir_, at, 4);
+    dir_.insert(dir_.end(), name.begin(), name.end());
+    count_++;
+    return ok_;
+}
+
+bool ZipWriter::add(const std::string& name, const std::vector<uint8_t>& data) {
+    return add(name, data.data(), data.size());
+}
+
+bool ZipWriter::finish(const std::string& comment) {
+    if (!f_) {
+        ok_ = false;
+        return false;
+    }
+    uint32_t at = pos_;
+    uint16_t commentLen = (uint16_t)std::min<size_t>(comment.size(), 0xFFFF);
+    write(dir_.data(), dir_.size());
+    std::vector<uint8_t> e;
+    put(e, 0x06054b50, 4);
+    put(e, 0, 4);
+    put(e, count_, 2);
+    put(e, count_, 2);
+    put(e, (uint32_t)dir_.size(), 4);
+    put(e, at, 4);
+    put(e, commentLen, 2);
+    e.insert(e.end(), comment.begin(), comment.begin() + commentLen);
+    write(e.data(), e.size());
+    if (fclose(f_) != 0) {
+        if (ok_) closeFailed_ = true;
+        ok_ = false;
+    }
+    f_ = nullptr;
+    return ok_;
+}

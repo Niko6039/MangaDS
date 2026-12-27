@@ -220,20 +220,6 @@ class StoreHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if path == "/sources":
-            if not self._require_auth(qs):
-                return
-            mode = (qs.get("mode") or [""])[0].strip().lower()
-            if mode == "extra" and hasattr(backend, "extra_sources"):
-                active = backend.extra_sources()
-            else:
-                active = backend.active_sources()
-            lines = [f"OK {len(active)}"]
-            for sid, lbl in active:
-                lines.append(f"{sid}|{lbl}")
-            self._send_text("\n".join(lines) + "\n")
-            return
-
         if path == "/rescan":
             if not self._require_auth(qs):
                 return

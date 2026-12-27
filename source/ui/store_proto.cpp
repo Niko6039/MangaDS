@@ -2,9 +2,9 @@
 
 #include "../core/library.h"
 #include "../core/net.h"
+#include "../core/strutil.h"
 #include "../platform.h"
 #include <algorithm>
-#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,29 +17,6 @@ namespace {
 std::string storeConfigPath() { return std::string(plat::kDataDir) + "/store.txt"; }
 
 std::string nhCoverCacheDir() { return std::string(plat::kDataDir) + "/nh_covers"; }
-
-std::string unescapeXml(const std::string& s) {
-    std::string out;
-    out.reserve(s.size());
-    for (size_t i = 0; i < s.size(); i++) {
-        if (s[i] == '&') {
-            size_t semi = s.find(';', i + 1);
-            if (semi != std::string::npos && semi - i <= 8) {
-                std::string ent = s.substr(i + 1, semi - i - 1);
-                if (ent == "amp") out += '&';
-                else if (ent == "lt") out += '<';
-                else if (ent == "gt") out += '>';
-                else if (ent == "quot") out += '"';
-                else if (ent == "apos") out += '\'';
-                else out += ' ';
-                i = semi;
-                continue;
-            }
-        }
-        out += (s[i] == '\r' || s[i] == '\n') ? ' ' : s[i];
-    }
-    return out;
-}
 
 void parseKv(const std::string& line, StoreItem& it) {
     size_t eq = line.find('=');
@@ -126,20 +103,6 @@ static bool isSixDigitsStr(const std::string& s) {
     return true;
 }
 
-static std::string trimWs(const std::string& s) {
-    size_t b = 0;
-    while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) b++;
-    size_t e = s.size();
-    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) e--;
-    return s.substr(b, e - b);
-}
-
-static std::string lowerAsciiStr(const std::string& s) {
-    std::string out = s;
-    for (char& ch : out) ch = (char)std::tolower((unsigned char)ch);
-    return out;
-}
-
 PwTxtOverride parsePwTxtContent(const std::string& content) {
     PwTxtOverride ov;
     std::string raw = content;
@@ -150,15 +113,15 @@ PwTxtOverride parsePwTxtContent(const std::string& content) {
     size_t pos = 0;
     while (pos < raw.size()) {
         size_t nl = raw.find('\n', pos);
-        std::string line = trimWs((nl == std::string::npos) ? raw.substr(pos) : raw.substr(pos, nl - pos));
+        std::string line = strutil::trimAscii((nl == std::string::npos) ? raw.substr(pos) : raw.substr(pos, nl - pos));
         pos = (nl == std::string::npos) ? raw.size() : nl + 1;
         if (line.empty() || line[0] == '#' || line[0] == ';') continue;
 
         size_t sep = line.find_first_of("=:");
         bool matchedKey = false;
         if (sep != std::string::npos) {
-            std::string key = lowerAsciiStr(trimWs(line.substr(0, sep)));
-            std::string val = trimWs(line.substr(sep + 1));
+            std::string key = strutil::toLowerAscii(strutil::trimAscii(line.substr(0, sep)));
+            std::string val = strutil::trimAscii(line.substr(sep + 1));
             if (key == "pw" || key == "password" || key == "store_password") {
                 matchedKey = true;
                 if (!val.empty()) {
@@ -181,7 +144,7 @@ PwTxtOverride parsePwTxtContent(const std::string& content) {
         }
         if (matchedKey) continue;
 
-        std::string low = lowerAsciiStr(line);
+        std::string low = strutil::toLowerAscii(line);
         if (low.rfind("http://", 0) == 0 || low.rfind("https://", 0) == 0) {
             if (!ov.hasUrl) {
                 ov.hasUrl = true;
@@ -413,22 +376,12 @@ std::vector<StoreSourceTab> parsePingExtraSources(const std::string& pingBody, c
 }
 
 std::string xmlTag(const std::string& xml, const char* tag) {
-    std::string open = std::string("<") + tag + ">";
-    std::string close = std::string("</") + tag + ">";
-    size_t a = xml.find(open);
-    if (a == std::string::npos) return "";
-    a += open.size();
-    size_t b = xml.find(close, a);
-    if (b == std::string::npos || b <= a) return "";
-    return unescapeXml(xml.substr(a, b - a));
+    return strutil::extractXmlTag(xml, tag, true, true, false);
 }
 
 bool containsLower(const std::string& hay, const std::string& needleLower) {
     if (needleLower.empty()) return true;
-    std::string h;
-    h.reserve(hay.size());
-    for (unsigned char c : hay) h += (char)tolower(c);
-    return h.find(needleLower) != std::string::npos;
+    return strutil::toLowerAscii(hay).find(needleLower) != std::string::npos;
 }
 
 void parseCatalog(const std::vector<uint8_t>& body, std::vector<StoreItem>& out, int& outPage, bool& outHasNext) {
@@ -632,9 +585,7 @@ std::vector<std::string> parseSuggestLines(const std::vector<uint8_t>& body) {
     parseLines(body, lines);
     for (size_t i = 0; i < lines.size(); i++) {
         if (i == 0 && lines[i].rfind("OK", 0) == 0) continue;
-        std::string s = unescapeField(lines[i]);
-        while (!s.empty() && s.front() == ' ') s.erase(s.begin());
-        while (!s.empty() && s.back() == ' ') s.pop_back();
+        std::string s = strutil::trimAscii(unescapeField(lines[i]));
         if (!s.empty()) out.push_back(std::move(s));
     }
     return out;

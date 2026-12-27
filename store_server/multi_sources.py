@@ -25,7 +25,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import urljoin, urlparse
 
 EN_SOURCES: Tuple[str, ...] = ("MangaPill", "WeebCentral", "MangaKatana", "DynastyScans", "NamiComi")
 FR_SOURCES: Tuple[str, ...] = ("FMTeam", "SushiScan", "ScanVF", "LelScans", "NamiComi")
