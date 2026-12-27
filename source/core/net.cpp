@@ -193,6 +193,7 @@ static bool g_socReady = false;
 static bool g_curlReady = false;
 static CURLSH* g_curlShare = nullptr;
 static LightLock g_shareLocks[CURL_LOCK_DATA_LAST + 1];
+static std::vector<CURL*> g_curlPool;
 static LightLock g_netLock;
 static bool g_netLockInit = false;
 static const u32 kSocBufSize = 0x40000;  // 256 KB page-aligned, light enough for Old 3DS XL
@@ -251,6 +252,10 @@ bool ensureInit(std::string& err) {
 
 void shutdown() {
     if (g_netLockInit) LightLock_Lock(&g_netLock);
+    for (CURL* c : g_curlPool) {
+        if (c) curl_easy_cleanup(c);
+    }
+    g_curlPool.clear();
     if (g_curlShare) {
         curl_share_cleanup(g_curlShare);
         g_curlShare = nullptr;
@@ -513,10 +518,35 @@ static int curlXferCb(void* userdata, curl_off_t dltotal, curl_off_t, curl_off_t
     return 0;
 }
 
+static CURL* acquireCurl() {
+    CURL* c = nullptr;
+    LightLock_Lock(&g_netLock);
+    if (!g_curlPool.empty()) {
+        c = g_curlPool.back();
+        g_curlPool.pop_back();
+    }
+    LightLock_Unlock(&g_netLock);
+    if (c) {
+        curl_easy_reset(c);
+        return c;
+    }
+    return curl_easy_init();
+}
+
+static void releaseCurl(CURL* c, bool keepAlive) {
+    if (!c) return;
+    LightLock_Lock(&g_netLock);
+    bool keep = keepAlive && g_curlReady && g_curlPool.size() < 4;
+    if (keep) g_curlPool.push_back(c);
+    LightLock_Unlock(&g_netLock);
+    if (!keep) curl_easy_cleanup(c);
+}
+
 static void applyTlsOpts(CURL* c) {
     // Same 3DS homebrew mbedTLS 2.28.8 setting as nh_direct: TLS 1.2 encryption without
     // strict RTC/system-CA checks that fail on unconfigured 3DS clocks. Force IPv4 since 3DS socInit is IPv4-only.
     if (g_curlShare) curl_easy_setopt(c, CURLOPT_SHARE, g_curlShare);
+    curl_easy_setopt(c, CURLOPT_MAXCONNECTS, 4L);
     curl_easy_setopt(c, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L);
@@ -530,7 +560,7 @@ static bool curlHttpGet(const std::string& host, int port, const std::string& pa
         err = i18n::kErrCurlInit;
         return false;
     }
-    CURL* c = curl_easy_init();
+    CURL* c = acquireCurl();
     if (!c) {
         err = i18n::kErrCurlInitShort;
         return false;
@@ -557,7 +587,7 @@ static bool curlHttpGet(const std::string& host, int port, const std::string& pa
     CURLcode rc = curl_easy_perform(c);
     long code = 0;
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
-    curl_easy_cleanup(c);
+    releaseCurl(c, rc == CURLE_OK && !bctx.overflow);
 
     if (bctx.overflow) {
         outBody.clear();
@@ -598,7 +628,7 @@ static bool curlDownloadFile(const std::string& host, int port, const std::strin
     }
     setvbuf(f, nullptr, _IOFBF, 131072);
 
-    CURL* c = curl_easy_init();
+    CURL* c = acquireCurl();
     if (!c) {
         fclose(f);
         remove(tmpPath.c_str());
@@ -633,7 +663,7 @@ static bool curlDownloadFile(const std::string& host, int port, const std::strin
     CURLcode rc = curl_easy_perform(c);
     long code = 0;
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
-    curl_easy_cleanup(c);
+    releaseCurl(c, rc == CURLE_OK && !fctx.sdErr && !cancel.load());
 
     bool closeOk = (fclose(f) == 0);
     int status = (int)(code ? code : hctx.status);

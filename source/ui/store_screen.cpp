@@ -1102,7 +1102,14 @@ void Store::runDownload(const StoreVol& vol) {
             break;
         }
     }
-    if (cancelDl_.load()) err = i18n::kStoreDlCancelled;
+    if (cancelDl_.load()) {
+        err = i18n::kStoreDlCancelled;
+        std::vector<uint8_t> cb;
+        std::map<std::string, std::string> ch;
+        int cs = 0;
+        std::string ce;
+        net::httpGet(h, p, withPw("/cancel/" + vol.id, pw), cb, ch, cs, ce, 2000, 512);
+    }
 
     bool ok = false;
     if (ready && !cancelDl_.load()) {
@@ -1629,10 +1636,10 @@ void Store::syncCoverCache() {
         wipe_ = 0.f;
         requestCover(*it);
 #ifdef __3DS__
-        if (useDirectNh() && !inDetail_ && connected_) {
+        if (!inDetail_ && connected_) {
             S_LOCK();
             pendingCoverPrefetch_.clear();
-            for (int off = 1; off <= 2; off++) {
+            for (int off = 1; off <= 3; off++) {
                 int idx = sel_ + off;
                 if (idx >= 0 && idx < (int)items_.size()) {
                     const StoreItem& nx = items_[idx];

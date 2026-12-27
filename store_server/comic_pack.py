@@ -68,8 +68,12 @@ def _flatten_image_for_jpeg(im: "Image.Image") -> "Image.Image":
         im = im.convert("RGBA")
     if im.mode in ("RGBA", "LA", "PA"):
         rgba = im.convert("RGBA")
+        alpha = rgba.getchannel("A")
+        lo, _hi = alpha.getextrema()
+        if lo == 255:
+            return rgba.convert("RGB")
         bg = Image.new("RGB", rgba.size, (255, 255, 255))
-        bg.paste(rgba, mask=rgba.getchannel("A"))
+        bg.paste(rgba, mask=alpha)
         return bg
     if im.mode.startswith("I") or im.mode == "F":
         return im.convert("L")
@@ -140,14 +144,21 @@ def prepare_page_images(
 
             if exif_ori != 1:
                 im = ImageOps.exif_transpose(im)
-            im = _flatten_image_for_jpeg(im)
+            elif im.format == "JPEG" and max_width > 0 and w > limit * 2:
+                try:
+                    im.draft("RGB", (limit, max(1, int(round(h * limit / w)))))
+                except Exception:
+                    pass
             w, h = im.size
             limit = max_width * 2 if w > h else max_width
+            if im.mode in ("P", "PA") or im.mode.startswith("I") or im.mode == "F":
+                im = _flatten_image_for_jpeg(im)
             if w > limit and max_width > 0:
                 nh = max(1, int(round(h * limit / w)))
                 resample = Image.Resampling.BILINEAR if fast_mode else Image.Resampling.LANCZOS
                 im = im.resize((limit, nh), resample)
                 w, h = im.size
+            im = _flatten_image_for_jpeg(im)
 
             min_tall_slice = max(3200, int(w * 2.7))
             need_slice = h > _SAFE_STRIP_HARD_MAX_H or (

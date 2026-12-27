@@ -21,6 +21,7 @@ import time
 import urllib.parse
 import zipfile
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait as wait_futures
+from datetime import datetime, timezone
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -184,7 +185,8 @@ class StoreBackend:
         self.md_hosted_cache: Dict[str, int] = self._load_md_hosted_cache()
         self.md_page_cursor: Dict[Tuple[str, int], int] = {}
         self.cloud_mode = is_cloud_mode()
-        self.prep_sem = threading.Semaphore(1 if self.cloud_mode else 2)  # in cloud mantiene RAM entro 512 MB
+        self.prep_sem = threading.Semaphore(2)  # 2 slot con finestra RAM limitata (<512 MB anche in cloud)
+        self._cover_warm_sem = threading.Semaphore(2)
         self._config_mtime: int = CONFIG_PATH.stat().st_mtime_ns if CONFIG_PATH.is_file() else 0
         self._pw_txt_sig: Tuple[Tuple[str, int], ...] = self._pw_txt_signature()
 
@@ -2304,6 +2306,37 @@ class StoreBackend:
             cache_file.write_bytes(jpg)
         return jpg
 
+    def cancel_volume(self, vid: str) -> bool:
+        with self.lock:
+            job = self.jobs.get(vid)
+            if not job:
+                return False
+            job.cancel_event.set()
+            if job.state == "busy":
+                job.msg = "Annullato"
+            return True
+
+    def warm_covers_async(self, entries: List[MangaEntry], limit: int = 6) -> None:
+        cands = [e.id for e in entries if e and e.has_cover() and e.source != "Locale"][:limit]
+        if not cands:
+            return
+
+        def _worker() -> None:
+            for eid in cands:
+                cf = self.covers_dir / f"{eid}_{COVER_W}x{COVER_H}.jpg"
+                if cf.is_file():
+                    continue
+                if not self._cover_warm_sem.acquire(timeout=2):
+                    break
+                try:
+                    self.get_cover(eid, small=False)
+                except Exception:
+                    pass
+                finally:
+                    self._cover_warm_sem.release()
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def prepare_volume(self, vid: str) -> PrepareJob:
         with self.lock:
             v = self.volumes.get(vid)
@@ -2347,9 +2380,13 @@ class StoreBackend:
         try:
             self.prep_sem.acquire()
             acquired = True
+            if job.cancel_event.is_set():
+                raise InterruptedError("Download annullato")
             chapters = v.chapter_refs if v.chapter_refs else [(v.remote_ref, v.label)]
 
             def fetch_ch_urls(cref: str) -> List[str]:
+                if job.cancel_event.is_set():
+                    raise InterruptedError("Download annullato")
                 if v.source == "mangadex":
                     payload = self._md_get(f"https://api.mangadex.org/at-home/server/{cref}")
                     base = str(payload.get("baseUrl") or "").rstrip("/")
@@ -2378,32 +2415,42 @@ class StoreBackend:
             # 1) Raccogli la lista pagine dei capitoli (in parallelo dove non c'e' rate-limit stretto)
             ch_pages: List[Tuple[str, List[str]]] = []
             total_pages = 0
+            if v.pages <= 0:
+                job.total = max(1, len(chapters))
+                job.done = 0
             if len(chapters) > 1 and v.source != "mangadex":
                 idx_urls: Dict[int, List[str]] = {}
                 with ThreadPoolExecutor(max_workers=min(4, len(chapters))) as idx_ex:
                     fut_map = {idx_ex.submit(fetch_ch_urls, cref): ci for ci, (cref, _cn) in enumerate(chapters)}
                     done_idx = 0
                     for fut in as_completed(fut_map):
+                        if job.cancel_event.is_set():
+                            raise InterruptedError("Download annullato")
                         ci = fut_map[fut]
                         idx_urls[ci] = fut.result()
                         done_idx += 1
+                        if v.pages <= 0:
+                            job.done = done_idx
                         job.msg = f"Indice cap. {done_idx}/{len(chapters)}..."
                 for ci, (cref, _cname) in enumerate(chapters):
                     urls = idx_urls.get(ci) or []
                     if urls:
                         ch_pages.append((cref, urls))
                         total_pages += len(urls)
-                        job.total = max(1, total_pages)
             else:
                 for ci, (cref, _cname) in enumerate(chapters):
+                    if job.cancel_event.is_set():
+                        raise InterruptedError("Download annullato")
                     job.msg = f"Indice cap. {ci + 1}/{len(chapters)}..."
                     urls = fetch_ch_urls(cref)
+                    if v.pages <= 0:
+                        job.done = ci + 1
                     if urls:
                         ch_pages.append((cref, urls))
                         total_pages += len(urls)
-                        job.total = max(1, total_pages)
             if not ch_pages or total_pages == 0:
                 raise RuntimeError("Nessuna pagina trovata")
+            job.total = max(1, total_pages)
 
             with self.lock:
                 meta = self.items.get(v.manga_id) if v.manga_id else None
@@ -2464,12 +2511,16 @@ class StoreBackend:
                 ref: str,
                 hdr: Dict[str, str],
             ) -> Tuple[int, int, List[Tuple[str, bytes, int, int]]]:
+                if job.cancel_event.is_set():
+                    raise InterruptedError("Download annullato")
                 if v.source in ("mangaworld", "mangaworldadult") and self.mw_scraper:
-                    raw = self.mw_scraper.download_bytes(url, referer=ref)
+                    raw = self.mw_scraper.download_bytes(url, referer=ref, cancel_event=job.cancel_event)
                 else:
                     r = self.session.get(url, headers=hdr, timeout=25)
                     r.raise_for_status()
                     raw = r.content
+                if job.cancel_event.is_set():
+                    raise InterruptedError("Download annullato")
                 prepared = prepare_page_images(
                     raw,
                     max_width=max_w,
@@ -2492,12 +2543,16 @@ class StoreBackend:
                     )
                 with ThreadPoolExecutor(max_workers=workers) as ex:
                     while next_write < len(flat_tasks):
+                        if job.cancel_event.is_set():
+                            raise InterruptedError("Download annullato")
                         while next_submit < len(flat_tasks) and (next_submit - next_write) < window and len(inflight) < window:
                             ci_t, cref_t, u_t, hdr_t = flat_tasks[next_submit]
                             fut = ex.submit(dl_one, next_submit, ci_t, u_t, cref_t, hdr_t)
                             inflight[fut] = next_submit
                             next_submit += 1
-                        done_set, _ = wait_futures(inflight.keys(), return_when=FIRST_COMPLETED)
+                        done_set, _ = wait_futures(inflight.keys(), timeout=0.5, return_when=FIRST_COMPLETED)
+                        if not done_set:
+                            continue
                         for fut in done_set:
                             inflight.pop(fut, None)
                             idx_r, ci_r, prepared = fut.result()
@@ -2530,6 +2585,10 @@ class StoreBackend:
                 tmp.unlink(missing_ok=True)
             job.state = "error"
             job.msg = str(exc)[:120]
+            if job.cancel_event.is_set():
+                with self.lock:
+                    if self.jobs.get(v.id) is job:
+                        self.jobs.pop(v.id, None)
         finally:
             if acquired:
                 self.prep_sem.release()

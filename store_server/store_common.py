@@ -8,6 +8,7 @@ import json
 import os
 import re
 import socket
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -206,8 +207,8 @@ def apply_runtime_env_overrides(cfg: Dict[str, Any]) -> Dict[str, Any]:
     if is_cloud_mode():
         cfg["local_dirs"] = []
         cfg["download_workers"] = min(6, max(4, int(cfg.get("download_workers", 5))))
-        cfg["max_page_width"] = min(760, max(480, int(cfg.get("max_page_width", 760))))
-        cfg["jpeg_quality"] = min(76, max(65, int(cfg.get("jpeg_quality", 76))))
+        cfg["max_page_width"] = min(640, max(480, int(cfg.get("max_page_width", 640))))
+        cfg["jpeg_quality"] = min(74, max(65, int(cfg.get("jpeg_quality", 74))))
     return cfg
 
 
@@ -426,3 +427,4 @@ class PrepareJob:
     size: int = 0
     folder: str = ""
     filename: str = ""
+    cancel_event: threading.Event = field(default_factory=threading.Event)

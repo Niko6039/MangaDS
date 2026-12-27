@@ -200,6 +200,8 @@ class StoreHandler(BaseHTTPRequestHandler):
             lines = [f"OK {len(entries)} {page} {1 if has_next else 0}"]
             for e in entries:
                 lines.append(format_item(e))
+            if src != "local" and entries:
+                backend.warm_covers_async(entries, limit=6)
             self._send_text("\n".join(lines) + "\n")
             return
 
@@ -259,6 +261,14 @@ class StoreHandler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(jpg)
+            return
+
+        if path.startswith("/cancel/"):
+            if not self._require_auth(qs):
+                return
+            vid = path[len("/cancel/"):].strip("/")
+            backend.cancel_volume(vid)
+            self._send_text("OK\n")
             return
 
         if path.startswith("/prepare/"):
