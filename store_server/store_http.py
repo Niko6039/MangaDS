@@ -295,7 +295,7 @@ class StoreHandler(BaseHTTPRequestHandler):
             try:
                 with job.path.open("rb") as f:
                     while True:
-                        chunk = f.read(65536)
+                        chunk = f.read(262144)
                         if not chunk:
                             break
                         self.wfile.write(chunk)

@@ -558,7 +558,8 @@ void Store::threadMain() {
             std::string err;
             // Fire-and-forget trigger so the PC starts building queued volumes immediately
             // while the 3DS is still transferring the current volume.
-            net::httpGet(h, p, withPw("/prepare/" + prefetchId, pw), body, hdr, status, err, 4000, 16384);
+            int prefTimeout = net::isRemoteHost(h, p) ? 10000 : 4000;
+            net::httpGet(h, p, withPw("/prepare/" + prefetchId, pw), body, hdr, status, err, prefTimeout, 16384);
             continue;
         }
         if (!covId.empty()) {
@@ -1092,7 +1093,7 @@ void Store::runDownload(const StoreVol& vol) {
                 break;
             }
 #ifdef __3DS__
-            svcSleepThread(250000000LL);
+            svcSleepThread(net::isRemoteHost(h, p) ? 1400000000LL : 250000000LL);
 #endif
             continue;
         } else {

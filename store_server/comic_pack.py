@@ -110,28 +110,53 @@ def prepare_page_images(
     max_width: int = 1200,
     quality: int = 85,
     max_strip_height: int = _SAFE_STRIP_TARGET_MAX_H,
+    fast_mode: bool = False,
 ) -> List[Tuple[str, bytes, int, int]]:
     """Ottimizza una pagina per 3DS (JPEG baseline, alfa su bianco, taglio strisce webtoon ultra-lunghe)."""
     if not HAS_PIL:
         return [(_sniff_img_ext(raw), raw, 0, 0)]
     try:
         with Image.open(io.BytesIO(raw)) as im:
-            im = ImageOps.exif_transpose(im)
+            exif_ori = 1
+            try:
+                exif_ori = int(im.getexif().get(274, 1) or 1)
+            except Exception:
+                exif_ori = 1
+            w, h = im.size
+            limit = max_width * 2 if w > h else max_width
+            min_tall_slice = max(3200, int(w * 2.7))
+            need_slice = h > _SAFE_STRIP_HARD_MAX_H or (
+                max_strip_height > 0 and h > max(max_strip_height, min_tall_slice * 2)
+            )
+            if (
+                im.format == "JPEG"
+                and not im.info.get("progressive")
+                and im.mode in ("RGB", "L")
+                and exif_ori == 1
+                and (max_width <= 0 or w <= limit)
+                and not need_slice
+            ):
+                return [(".jpg", raw, w, h)]
+
+            if exif_ori != 1:
+                im = ImageOps.exif_transpose(im)
             im = _flatten_image_for_jpeg(im)
             w, h = im.size
             limit = max_width * 2 if w > h else max_width
             if w > limit and max_width > 0:
                 nh = max(1, int(round(h * limit / w)))
-                im = im.resize((limit, nh), Image.Resampling.LANCZOS)
+                resample = Image.Resampling.BILINEAR if fast_mode else Image.Resampling.LANCZOS
+                im = im.resize((limit, nh), resample)
                 w, h = im.size
 
             min_tall_slice = max(3200, int(w * 2.7))
             need_slice = h > _SAFE_STRIP_HARD_MAX_H or (
                 max_strip_height > 0 and h > max(max_strip_height, min_tall_slice * 2)
             )
+            opt_flag = not fast_mode
             if not need_slice:
                 out = io.BytesIO()
-                im.save(out, format="JPEG", quality=quality, optimize=True, progressive=False)
+                im.save(out, format="JPEG", quality=quality, optimize=opt_flag, progressive=False)
                 return [(".jpg", out.getvalue(), w, h)]
 
             target_slice = min(_SAFE_STRIP_HARD_MAX_H, max(min_tall_slice, min(max_strip_height, 5600)))
@@ -154,7 +179,7 @@ def prepare_page_images(
                     continue
                 tile = im.crop((0, y0, w, y1))
                 out = io.BytesIO()
-                tile.save(out, format="JPEG", quality=quality, optimize=True, progressive=False)
+                tile.save(out, format="JPEG", quality=quality, optimize=opt_flag, progressive=False)
                 slices.append((".jpg", out.getvalue(), w, y1 - y0))
             if slices:
                 return slices

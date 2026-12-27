@@ -20,7 +20,7 @@ import threading
 import time
 import urllib.parse
 import zipfile
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait as wait_futures
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -2348,24 +2348,23 @@ class StoreBackend:
             self.prep_sem.acquire()
             acquired = True
             chapters = v.chapter_refs if v.chapter_refs else [(v.remote_ref, v.label)]
-            # 1) Raccogli la lista pagine di tutti i capitoli del volume
-            ch_pages: List[Tuple[str, List[str]]] = []
-            total_pages = 0
-            for ci, (cref, _cname) in enumerate(chapters):
-                job.msg = f"Indice cap. {ci + 1}/{len(chapters)}..."
-                urls: List[str] = []
+
+            def fetch_ch_urls(cref: str) -> List[str]:
                 if v.source == "mangadex":
                     payload = self._md_get(f"https://api.mangadex.org/at-home/server/{cref}")
                     base = str(payload.get("baseUrl") or "").rstrip("/")
                     ch = payload.get("chapter") or {}
                     h = str(ch.get("hash") or "")
+                    files_ds = ch.get("dataSaver") or []
+                    if self.cloud_mode and files_ds:
+                        return [f"{base}/data-saver/{h}/{f}" for f in files_ds]
                     files = ch.get("data") or []
-                    urls = [f"{base}/data/{h}/{f}" for f in files]
-                elif v.source in ("mangaworld", "mangaworldadult") and self.mw_scraper:
-                    urls = self.mw_scraper.fetch_chapter_pages(cref)
-                elif v.source.startswith("ms:") and HAS_MULTI_SOURCES and multi_sources is not None and self.session:
-                    urls = multi_sources.fetch_chapter_pages(self.session, v.source[3:], cref)
-                elif v.source == "nhentai":
+                    return [f"{base}/data/{h}/{f}" for f in files]
+                if v.source in ("mangaworld", "mangaworldadult") and self.mw_scraper:
+                    return self.mw_scraper.fetch_chapter_pages(cref)
+                if v.source.startswith("ms:") and HAS_MULTI_SOURCES and multi_sources is not None and self.session:
+                    return multi_sources.fetch_chapter_pages(self.session, v.source[3:], cref)
+                if v.source == "nhentai":
                     nh_data = self._nh_fetch_detail(cref)
                     if nh_data:
                         pages_raw = nh_data.get("pages") or []
@@ -2373,11 +2372,36 @@ class StoreBackend:
                             (p for p in pages_raw if isinstance(p, dict) and p.get("path")),
                             key=lambda p: int(p.get("number", 0)),
                         )
-                        urls = [f"{_NHENTAI_IMG_CDN}/{p['path'].lstrip('/')}" for p in pages_sorted]
-                if urls:
-                    ch_pages.append((cref, urls))
-                    total_pages += len(urls)
-                    job.total = max(1, total_pages)
+                        return [f"{_NHENTAI_IMG_CDN}/{p['path'].lstrip('/')}" for p in pages_sorted]
+                return []
+
+            # 1) Raccogli la lista pagine dei capitoli (in parallelo dove non c'e' rate-limit stretto)
+            ch_pages: List[Tuple[str, List[str]]] = []
+            total_pages = 0
+            if len(chapters) > 1 and v.source != "mangadex":
+                idx_urls: Dict[int, List[str]] = {}
+                with ThreadPoolExecutor(max_workers=min(4, len(chapters))) as idx_ex:
+                    fut_map = {idx_ex.submit(fetch_ch_urls, cref): ci for ci, (cref, _cn) in enumerate(chapters)}
+                    done_idx = 0
+                    for fut in as_completed(fut_map):
+                        ci = fut_map[fut]
+                        idx_urls[ci] = fut.result()
+                        done_idx += 1
+                        job.msg = f"Indice cap. {done_idx}/{len(chapters)}..."
+                for ci, (cref, _cname) in enumerate(chapters):
+                    urls = idx_urls.get(ci) or []
+                    if urls:
+                        ch_pages.append((cref, urls))
+                        total_pages += len(urls)
+                        job.total = max(1, total_pages)
+            else:
+                for ci, (cref, _cname) in enumerate(chapters):
+                    job.msg = f"Indice cap. {ci + 1}/{len(chapters)}..."
+                    urls = fetch_ch_urls(cref)
+                    if urls:
+                        ch_pages.append((cref, urls))
+                        total_pages += len(urls)
+                        job.total = max(1, total_pages)
             if not ch_pages or total_pages == 0:
                 raise RuntimeError("Nessuna pagina trovata")
 
@@ -2404,7 +2428,13 @@ class StoreBackend:
                     try:
                         cr = self.session.get(cu, headers=cov_headers, timeout=15)
                         if cr.ok and cr.content:
-                            cov_items = prepare_page_images(cr.content, max_width=max_w, quality=qual, max_strip_height=0)
+                            cov_items = prepare_page_images(
+                                cr.content,
+                                max_width=max_w,
+                                quality=qual,
+                                max_strip_height=0,
+                                fast_mode=self.cloud_mode,
+                            )
                             if cov_items:
                                 cover_ext, cover_bytes, cover_w, cover_h = cov_items[0]
                                 break
@@ -2413,56 +2443,75 @@ class StoreBackend:
 
             job.total = total_pages
             job.done = 0
-            done_lock = threading.Lock()
             page_num = 1
             page_records: List[Dict[str, Any]] = []
 
-            # 3) Scrive capitolo per capitolo nel CBZ (RAM contenuta anche per volumi grandi)
+            # 3) Finestra scorrevole su un solo pool di worker per azzerare i tempi morti tra capitoli
+            flat_tasks: List[Tuple[int, str, str, Dict[str, str]]] = []
+            for ci, (cref, urls) in enumerate(ch_pages):
+                headers = (
+                    {"Referer": cref}
+                    if (v.source in ("mangaworld", "mangaworldadult") or v.source.startswith("ms:"))
+                    else ({"Referer": "https://nhentai.net/"} if v.source == "nhentai" else {})
+                )
+                for u in urls:
+                    flat_tasks.append((ci, cref, u, headers))
+
+            def dl_one(
+                idx: int,
+                ci: int,
+                url: str,
+                ref: str,
+                hdr: Dict[str, str],
+            ) -> Tuple[int, int, List[Tuple[str, bytes, int, int]]]:
+                if v.source in ("mangaworld", "mangaworldadult") and self.mw_scraper:
+                    raw = self.mw_scraper.download_bytes(url, referer=ref)
+                else:
+                    r = self.session.get(url, headers=hdr, timeout=25)
+                    r.raise_for_status()
+                    raw = r.content
+                prepared = prepare_page_images(
+                    raw,
+                    max_width=max_w,
+                    quality=qual,
+                    fast_mode=self.cloud_mode,
+                )
+                return idx, ci, prepared
+
+            window = max(workers * 2, 6)
+            next_submit = 0
+            next_write = 0
+            ready_buf: Dict[int, List[Tuple[str, bytes, int, int]]] = {}
+            inflight: Dict[Any, int] = {}
+
             with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_STORED) as zf:
                 if cover_bytes:
                     zf.writestr(f"0000_cover{cover_ext}", cover_bytes)
                     page_records.append(
                         {"is_cover": True, "w": cover_w, "h": cover_h, "size": len(cover_bytes)}
                     )
-                for ci, (cref, urls) in enumerate(ch_pages):
-                    headers = (
-                        {"Referer": cref}
-                        if (v.source in ("mangaworld", "mangaworldadult") or v.source.startswith("ms:"))
-                        else ({"Referer": "https://nhentai.net/"} if v.source == "nhentai" else {})
-                    )
-                    ch_results: Dict[int, List[Tuple[str, bytes, int, int]]] = {}
-
-                    def dl_one(
-                        idx: int,
-                        url: str,
-                        ref: str = cref,
-                        hdr: Dict[str, str] = headers,
-                    ) -> Tuple[int, List[Tuple[str, bytes, int, int]]]:
-                        if v.source in ("mangaworld", "mangaworldadult") and self.mw_scraper:
-                            raw = self.mw_scraper.download_bytes(url, referer=ref)
-                        else:
-                            r = self.session.get(url, headers=hdr, timeout=25)
-                            r.raise_for_status()
-                            raw = r.content
-                        prepared = prepare_page_images(raw, max_width=max_w, quality=qual)
-                        return idx, prepared
-
-                    with ThreadPoolExecutor(max_workers=workers) as ex:
-                        futs = [ex.submit(dl_one, i, u) for i, u in enumerate(urls)]
-                        for fut in as_completed(futs):
-                            idx, prepared = fut.result()
-                            ch_results[idx] = prepared
-                            with done_lock:
-                                job.done += 1
-                                job.msg = f"PC: {job.done}/{job.total} pag. (cap.{ci + 1}/{len(ch_pages)})"
-
-                    for i in range(len(urls)):
-                        for ext, opt, pw, ph in ch_results[i]:
-                            zf.writestr(f"{page_num:04d}{ext}", opt)
-                            page_records.append(
-                                {"is_cover": False, "w": pw, "h": ph, "size": len(opt)}
-                            )
-                            page_num += 1
+                with ThreadPoolExecutor(max_workers=workers) as ex:
+                    while next_write < len(flat_tasks):
+                        while next_submit < len(flat_tasks) and (next_submit - next_write) < window and len(inflight) < window:
+                            ci_t, cref_t, u_t, hdr_t = flat_tasks[next_submit]
+                            fut = ex.submit(dl_one, next_submit, ci_t, u_t, cref_t, hdr_t)
+                            inflight[fut] = next_submit
+                            next_submit += 1
+                        done_set, _ = wait_futures(inflight.keys(), return_when=FIRST_COMPLETED)
+                        for fut in done_set:
+                            inflight.pop(fut, None)
+                            idx_r, ci_r, prepared = fut.result()
+                            ready_buf[idx_r] = prepared
+                            job.done += 1
+                            job.msg = f"PC: {job.done}/{job.total} pag. (cap.{ci_r + 1}/{len(ch_pages)})"
+                        while next_write in ready_buf:
+                            for ext, opt, pw, ph in ready_buf.pop(next_write):
+                                zf.writestr(f"{page_num:04d}{ext}", opt)
+                                page_records.append(
+                                    {"is_cover": False, "w": pw, "h": ph, "size": len(opt)}
+                                )
+                                page_num += 1
+                            next_write += 1
 
                 ci_xml = build_comic_info_xml(meta, v, page_records, has_cover=bool(cover_bytes))
                 zf.writestr("ComicInfo.xml", ci_xml)

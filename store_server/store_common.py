@@ -205,8 +205,9 @@ def apply_runtime_env_overrides(cfg: Dict[str, Any]) -> Dict[str, Any]:
         cfg["mangadex_langs"] = [env_lang]
     if is_cloud_mode():
         cfg["local_dirs"] = []
-        cfg["download_workers"] = min(2, max(1, int(cfg.get("download_workers", 2))))
-        cfg["max_page_width"] = min(1000, max(480, int(cfg.get("max_page_width", 1000))))
+        cfg["download_workers"] = min(6, max(4, int(cfg.get("download_workers", 5))))
+        cfg["max_page_width"] = min(760, max(480, int(cfg.get("max_page_width", 760))))
+        cfg["jpeg_quality"] = min(76, max(65, int(cfg.get("jpeg_quality", 76))))
     return cfg
 
 

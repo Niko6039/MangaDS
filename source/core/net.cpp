@@ -191,13 +191,26 @@ bool httpDownloadFile(const std::string&, int, const std::string&, const std::st
 static u32* g_socBuf = nullptr;
 static bool g_socReady = false;
 static bool g_curlReady = false;
+static CURLSH* g_curlShare = nullptr;
+static LightLock g_shareLocks[CURL_LOCK_DATA_LAST + 1];
 static LightLock g_netLock;
 static bool g_netLockInit = false;
 static const u32 kSocBufSize = 0x40000;  // 256 KB page-aligned, light enough for Old 3DS XL
 
+static void curlShareLockCb(CURL*, curl_lock_data data, curl_lock_access, void*) {
+    int idx = (int)data;
+    if (idx >= 0 && idx <= CURL_LOCK_DATA_LAST) LightLock_Lock(&g_shareLocks[idx]);
+}
+
+static void curlShareUnlockCb(CURL*, curl_lock_data data, void*) {
+    int idx = (int)data;
+    if (idx >= 0 && idx <= CURL_LOCK_DATA_LAST) LightLock_Unlock(&g_shareLocks[idx]);
+}
+
 bool ensureInit(std::string& err) {
     if (!g_netLockInit) {
         LightLock_Init(&g_netLock);
+        for (int i = 0; i <= CURL_LOCK_DATA_LAST; i++) LightLock_Init(&g_shareLocks[i]);
         g_netLockInit = true;
     }
     LightLock_Lock(&g_netLock);
@@ -223,12 +236,25 @@ bool ensureInit(std::string& err) {
             g_curlReady = true;
         }
     }
+    if (g_curlReady && !g_curlShare) {
+        g_curlShare = curl_share_init();
+        if (g_curlShare) {
+            curl_share_setopt(g_curlShare, CURLSHOPT_LOCKFUNC, curlShareLockCb);
+            curl_share_setopt(g_curlShare, CURLSHOPT_UNLOCKFUNC, curlShareUnlockCb);
+            curl_share_setopt(g_curlShare, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
+            curl_share_setopt(g_curlShare, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
+        }
+    }
     LightLock_Unlock(&g_netLock);
     return true;
 }
 
 void shutdown() {
     if (g_netLockInit) LightLock_Lock(&g_netLock);
+    if (g_curlShare) {
+        curl_share_cleanup(g_curlShare);
+        g_curlShare = nullptr;
+    }
     if (g_curlReady) {
         curl_global_cleanup();
         g_curlReady = false;
@@ -490,6 +516,7 @@ static int curlXferCb(void* userdata, curl_off_t dltotal, curl_off_t, curl_off_t
 static void applyTlsOpts(CURL* c) {
     // Same 3DS homebrew mbedTLS 2.28.8 setting as nh_direct: TLS 1.2 encryption without
     // strict RTC/system-CA checks that fail on unconfigured 3DS clocks. Force IPv4 since 3DS socInit is IPv4-only.
+    if (g_curlShare) curl_easy_setopt(c, CURLOPT_SHARE, g_curlShare);
     curl_easy_setopt(c, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L);
@@ -569,7 +596,7 @@ static bool curlDownloadFile(const std::string& host, int port, const std::strin
         err = i18n::kErrSdWrite;
         return false;
     }
-    setvbuf(f, nullptr, _IOFBF, 65536);
+    setvbuf(f, nullptr, _IOFBF, 131072);
 
     CURL* c = curl_easy_init();
     if (!c) {
@@ -587,6 +614,7 @@ static bool curlDownloadFile(const std::string& host, int port, const std::strin
     curl_easy_setopt(c, CURLOPT_ERRORBUFFER, errbuf);
     curl_easy_setopt(c, CURLOPT_URL, url.c_str());
     curl_easy_setopt(c, CURLOPT_USERAGENT, "MangaDS-3DS/1.0");
+    curl_easy_setopt(c, CURLOPT_BUFFERSIZE, 65536L);
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(c, CURLOPT_MAXREDIRS, 4L);
     curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, curlHeaderCb);
