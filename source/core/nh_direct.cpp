@@ -22,7 +22,7 @@ namespace nh {
 void cleanup() {}
 void logLine(const std::string&) {}
 bool search(const std::string&, int, std::vector<Item>&, bool&, std::string& err,
-            const std::string&, const std::vector<std::string>&, int, bool) {
+            const std::string&, const std::vector<std::string>&, int, int, const std::string&) {
     err = i18n::kErrNhOnly3ds;
     return false;
 }
@@ -52,6 +52,22 @@ static LightLock g_lock;
 static bool g_lockInit = false;
 static CURL* g_coverCurl = nullptr;
 static std::map<std::string, Detail> g_detailCache;
+
+struct NhPageCacheEntry {
+    double cachedMs = 0.0;
+    int numPages = 0;
+    int total = 0;
+    int perPage = 25;
+    std::vector<Item> items;  // raw API order
+};
+
+struct NhAscState {
+    int nextApiPage = 0;
+    std::vector<std::string> seenIds;
+};
+
+static std::map<std::string, NhPageCacheEntry> g_nhPageCache;
+static std::map<std::string, NhAscState> g_nhAscState;
 
 static void nhLog(const std::string& line) {
 #ifdef MANGADS_DEBUG_LOG
@@ -83,6 +99,8 @@ void cleanup() {
     ensureLock();
     LightLock_Lock(&g_lock);
     g_detailCache.clear();
+    g_nhPageCache.clear();
+    g_nhAscState.clear();
     if (g_coverCurl) {
         curl_easy_cleanup(g_coverCurl);
         g_coverCurl = nullptr;
@@ -529,75 +547,16 @@ bool detail(const std::string& code, Detail& outDetail, std::string& err) {
     return true;
 }
 
-bool search(const std::string& query, int page, std::vector<Item>& outItems, bool& outHasNext,
-            std::string& err, const std::string& langFilter,
-            const std::vector<std::string>& tagsFilter, int minFavorites, bool sortPopular) {
-    outItems.clear();
-    outHasNext = false;
-    if (!ensureCurl(err)) return false;
-    page = std::max(1, page);
 
-    std::string code = extractCode(query);
-    if (!code.empty()) {
-        Detail d;
-        if (!detail(code, d, err)) return false;
-        outItems.push_back(d.item);
-        outHasNext = false;
-        return true;
-    }
 
-    std::string fullQ = strutil::trimAscii(query);
-    if (!langFilter.empty() && langFilter != "all" && langFilter != "auto") {
-        std::string lf = langFilter;
-        if (lf == "en") lf = "english";
-        else if (lf == "ja") lf = "japanese";
-        else if (lf == "zh") lf = "chinese";
-        else if (lf == "it") lf = "italian";
-        if (!fullQ.empty()) fullQ += ' ';
-        fullQ += "language:" + lf;
-    }
-    for (const auto& tg : tagsFilter) {
-        std::string ts = strutil::trimAscii(tg);
-        if (ts.empty()) continue;
-        if (!fullQ.empty()) fullQ += ' ';
-        if (ts.find(' ') != std::string::npos) fullQ += "tag:\"" + ts + "\"";
-        else fullQ += "tag:" + ts;
-    }
-
-    std::string url;
-    if (fullQ.empty() && !sortPopular && minFavorites <= 0) {
-        url = std::string(kApiBase) + "/galleries?page=" + std::to_string(page);
-    } else {
-        std::string qUse = fullQ.empty() ? "pages:>0" : fullQ;
-        url = std::string(kApiBase) + "/search?query=" + net::urlEncode(qUse) +
-              "&page=" + std::to_string(page) + "&sort=popular";
-    }
-
-    CURL* c = curl_easy_init();
-    if (!c) { err = i18n::kErrCurlInitShort; return false; }
-    std::vector<uint8_t> body;
-    long httpCode = 0;
-    bool ok = curlGet(c, url, true, body, httpCode, err, 2u << 20, 15000, nullptr);
-    curl_easy_cleanup(c);
-    if (!ok) return false;
-
-    JVal root;
-    JParser parser((const char*)body.data(), (const char*)body.data() + body.size());
-    if (!parser.parse(root) || root.type != JVal::Obj) {
-        err = i18n::kErrBadJson;
-        return false;
-    }
-    const JVal* res = root.get("result");
-    if (!res || res->type != JVal::Arr) {
-        err = i18n::kErrNoResultField;
-        return false;
-    }
+static void parseSearchArray(const JVal* res, std::vector<Item>& out) {
+    out.clear();
+    if (!res || res->type != JVal::Arr) return;
     for (const auto& obj : res->arr) {
         const JVal* idv = obj.get("id");
         if (!idv) continue;
         const JVal* nf = obj.get("num_favorites");
         int favs = nf ? (int)nf->asInt() : 0;
-        if (minFavorites > 0 && favs < minFavorites) continue;
         Item it;
         it.code = std::to_string((long long)idv->asInt());
         const JVal* en = obj.get("english_title");
@@ -613,11 +572,208 @@ bool search(const std::string& query, int page, std::vector<Item>& outItems, boo
         it.lang = detectLang(it.title);
         it.info = "#" + it.code + " \xc2\xb7 " + std::to_string(it.pages) + "p";
         it.desc = i18n::nhSearchDesc(it.code, it.pages, it.favorites);
-        outItems.push_back(std::move(it));
+        out.push_back(std::move(it));
     }
-    const JVal* numPages = root.get("num_pages");
-    int totalPages = numPages ? (int)numPages->asInt() : 0;
-    outHasNext = !outItems.empty() && (totalPages > 0 ? page < totalPages : outItems.size() >= 20);
+}
+
+static bool fetchSearchPageCached(const std::string& cacheKeyPrefix, const std::string& url,
+                                  int apiPage, NhPageCacheEntry& outEntry, std::string& err) {
+    std::string key = cacheKeyPrefix + "|" + std::to_string(apiPage);
+    double now = plat::nowMs();
+    LightLock_Lock(&g_lock);
+    auto it = g_nhPageCache.find(key);
+    if (it != g_nhPageCache.end() && (now - it->second.cachedMs) < 120000.0) {
+        outEntry = it->second;
+        LightLock_Unlock(&g_lock);
+        return true;
+    }
+    LightLock_Unlock(&g_lock);
+
+    CURL* c = curl_easy_init();
+    if (!c) { err = i18n::kErrCurlInitShort; return false; }
+    std::vector<uint8_t> body;
+    long httpCode = 0;
+    bool ok = false;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (attempt > 0) svcSleepThread(1500000000LL);
+        ok = curlGet(c, url, true, body, httpCode, err, 2u << 20, 15000, nullptr);
+        if (ok || httpCode != 429) break;
+    }
+    curl_easy_cleanup(c);
+    if (!ok) return false;
+
+    JVal root;
+    JParser parser((const char*)body.data(), (const char*)body.data() + body.size());
+    if (!parser.parse(root) || root.type != JVal::Obj) {
+        err = i18n::kErrBadJson;
+        return false;
+    }
+    const JVal* res = root.get("result");
+    if (!res || res->type != JVal::Arr) {
+        err = i18n::kErrNoResultField;
+        return false;
+    }
+    outEntry = NhPageCacheEntry();
+    outEntry.cachedMs = plat::nowMs();
+    const JVal* np = root.get("num_pages");
+    const JVal* tot = root.get("total");
+    const JVal* pp = root.get("per_page");
+    outEntry.numPages = np ? (int)np->asInt() : 0;
+    outEntry.total = tot ? (int)tot->asInt() : 0;
+    outEntry.perPage = std::max(1, pp ? (int)pp->asInt() : 25);
+    parseSearchArray(res, outEntry.items);
+
+    LightLock_Lock(&g_lock);
+    if (g_nhPageCache.size() >= 16) g_nhPageCache.clear();
+    g_nhPageCache[key] = outEntry;
+    LightLock_Unlock(&g_lock);
+    return true;
+}
+
+bool search(const std::string& query, int page, std::vector<Item>& outItems, bool& outHasNext,
+            std::string& err, const std::string& langFilter,
+            const std::vector<std::string>& tagsFilter, int minFavorites,
+            int maxFavorites, const std::string& sortMode) {
+    outItems.clear();
+    outHasNext = false;
+    if (!ensureCurl(err)) return false;
+    page = std::max(1, page);
+
+    std::string code = extractCode(query);
+    if (!code.empty()) {
+        Detail d;
+        if (!detail(code, d, err)) return false;
+        outItems.push_back(d.item);
+        outHasNext = false;
+        return true;
+    }
+
+    int minF = std::max(0, minFavorites);
+    int maxF = std::max(0, maxFavorites);
+    if (maxF > 0 && minF > maxF) std::swap(minF, maxF);
+
+    std::string fullQ = strutil::trimAscii(query);
+    if (!langFilter.empty() && langFilter != "all" && langFilter != "auto") {
+        std::string lf = strutil::toLowerAscii(langFilter);
+        if (lf == "en") lf = "english";
+        else if (lf == "ja" || lf == "jp") lf = "japanese";
+        else if (lf == "zh" || lf == "cn") lf = "chinese";
+        if (!fullQ.empty()) fullQ += ' ';
+        if (lf == "it" || lf == "italian") fullQ += "\"[italian]\"";
+        else fullQ += "language:" + lf;
+    }
+    for (const auto& tg : tagsFilter) {
+        std::string ts = strutil::trimAscii(tg);
+        if (ts.empty()) continue;
+        if (!fullQ.empty()) fullQ += ' ';
+        if (ts.find(' ') != std::string::npos) fullQ += "tag:\"" + ts + "\"";
+        else fullQ += "tag:" + ts;
+    }
+    if (minF > 0) {
+        if (!fullQ.empty()) fullQ += ' ';
+        fullQ += "favorites:>=" + std::to_string(minF);
+    }
+    if (maxF > 0) {
+        if (!fullQ.empty()) fullQ += ' ';
+        fullQ += "favorites:<=" + std::to_string(maxF);
+    }
+
+    std::string sm = strutil::toLowerAscii(strutil::trimAscii(sortMode));
+    std::string mode = "date";
+    if (sm == "asc" || sm == "min" || sm == "min_to_max") mode = "asc";
+    else if (sm == "desc" || sm == "max" || sm == "max_to_min" || sm == "popular") mode = "desc";
+    else if (sm == "date" || sm == "recent" || sm == "newest") mode = "date";
+    else if (minF > 0 || maxF > 0) mode = "asc";
+
+    auto matchesRange = [&](const Item& it) -> bool {
+        if (minF > 0 && it.favorites < minF) return false;
+        if (maxF > 0 && it.favorites > maxF) return false;
+        return true;
+    };
+
+    if (mode == "asc") {
+        std::string qUse = fullQ.empty() ? "pages:>0" : fullQ;
+        std::string encQ = net::urlEncode(qUse);
+        std::string ckPrefix = qUse + "|popular";
+        auto makeUrl = [&](int p) {
+            return std::string(kApiBase) + "/search?query=" + encQ + "&page=" + std::to_string(p) + "&sort=popular";
+        };
+        NhPageCacheEntry firstEntry;
+        if (!fetchSearchPageCached(ckPrefix, makeUrl(1), 1, firstEntry, err)) return false;
+        int numPages = firstEntry.numPages;
+        if (numPages <= 0) return true;
+
+        NhAscState st;
+        LightLock_Lock(&g_lock);
+        if (page == 1 || g_nhAscState.find(qUse) == g_nhAscState.end()) {
+            st.nextApiPage = std::max(1, numPages - (page - 1));
+        } else {
+            st = g_nhAscState[qUse];
+        }
+        LightLock_Unlock(&g_lock);
+
+        auto alreadySeen = [&](const std::string& codeStr) -> bool {
+            return std::find(st.seenIds.begin(), st.seenIds.end(), codeStr) != st.seenIds.end();
+        };
+
+        std::vector<Item> collected;
+        int curAp = st.nextApiPage;
+        int fetches = 0;
+        while (curAp >= 1 && fetches < 2 && collected.size() < 18) {
+            NhPageCacheEntry pg;
+            if (curAp == 1) pg = firstEntry;
+            else if (!fetchSearchPageCached(ckPrefix, makeUrl(curAp), curAp, pg, err)) return false;
+            fetches++;
+            curAp--;
+            for (int idx = (int)pg.items.size() - 1; idx >= 0; idx--) {
+                const Item& it = pg.items[idx];
+                if (!matchesRange(it) || alreadySeen(it.code)) continue;
+                st.seenIds.push_back(it.code);
+                collected.push_back(it);
+            }
+        }
+        std::stable_sort(collected.begin(), collected.end(), [](const Item& a, const Item& b) {
+            return a.favorites < b.favorites;
+        });
+        st.nextApiPage = curAp;
+        if (st.seenIds.size() > 1000) {
+            st.seenIds.erase(st.seenIds.begin(), st.seenIds.end() - 400);
+        }
+        LightLock_Lock(&g_lock);
+        g_nhAscState[qUse] = std::move(st);
+        LightLock_Unlock(&g_lock);
+        outItems = std::move(collected);
+        outHasNext = (curAp >= 1);
+        return true;
+    }
+
+    std::string url;
+    std::string qUse = fullQ.empty() ? "pages:>0" : fullQ;
+    std::string cacheGroup;
+    if (mode == "desc") {
+        url = std::string(kApiBase) + "/search?query=" + net::urlEncode(qUse) +
+              "&page=" + std::to_string(page) + "&sort=popular";
+        cacheGroup = qUse + "|popular";
+    } else if (fullQ.empty()) {
+        url = std::string(kApiBase) + "/galleries?page=" + std::to_string(page);
+        cacheGroup = "|galleries";
+    } else {
+        url = std::string(kApiBase) + "/search?query=" + net::urlEncode(qUse) +
+              "&page=" + std::to_string(page) + "&sort=date";
+        cacheGroup = qUse + "|date";
+    }
+
+    NhPageCacheEntry pg;
+    if (!fetchSearchPageCached(cacheGroup, url, page, pg, err)) return false;
+    for (const auto& it : pg.items) {
+        if (matchesRange(it)) outItems.push_back(it);
+    }
+    if (mode == "desc" && outItems.size() > 1) {
+        std::stable_sort(outItems.begin(), outItems.end(), [](const Item& a, const Item& b) {
+            return a.favorites > b.favorites;
+        });
+    }
+    outHasNext = !pg.items.empty() && (pg.numPages > 0 ? page < pg.numPages : pg.items.size() >= 20);
     return true;
 }
 

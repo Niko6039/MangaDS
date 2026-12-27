@@ -84,17 +84,12 @@ make -j4 MANGADS_LANG="$MANGADS_LANG" MANGADS_STORE_PW_HEX="$MANGADS_STORE_PW_HE
 bash tools/make_cia.sh
 '@
 
-function Invoke-BuildScriptFile {
-    param([string]$ScriptText, [scriptblock]$Runner)
+function Write-BuildScriptFile {
+    param([string]$ScriptText)
     $tmpSh = Join-Path ([IO.Path]::GetTempPath()) ("mangads_build_" + [Guid]::NewGuid().ToString("N") + ".sh")
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [IO.File]::WriteAllText($tmpSh, $ScriptText.Replace("`r`n", "`n"), $utf8NoBom)
-    try {
-        & $Runner $tmpSh
-        return $LASTEXITCODE
-    } finally {
-        Remove-Item -Force -ErrorAction SilentlyContinue $tmpSh
-    }
+    return $tmpSh
 }
 
 $msysBash = "C:\msys64\usr\bin\bash.exe"
@@ -115,9 +110,13 @@ export MANGADS_EXTRA_PIN_HEX="$pinHex"
 cd "$msysRoot"
 "@
     Write-Output "[BUILD] Compilazione locale via MSYS2 devkitARM (MANGADS_LANG=$lang)..."
-    $rc = Invoke-BuildScriptFile ($msysHeader + "`n" + $commonBuildSh) {
-        param($shPath)
-        & $msysBash $shPath
+    $tmpSh = Write-BuildScriptFile ($msysHeader + "`n" + $commonBuildSh)
+    $rc = 1
+    try {
+        & $msysBash $tmpSh
+        $rc = $LASTEXITCODE
+    } finally {
+        Remove-Item -Force -ErrorAction SilentlyContinue $tmpSh
     }
     exit $rc
 }
@@ -126,17 +125,21 @@ if (Get-Command docker -ErrorAction SilentlyContinue) {
     Write-Output "[BUILD] Compilazione via Docker devkitARM (MANGADS_LANG=$lang)..."
     docker build -q -t mangads-build $PSScriptRoot
     if (-not $? -or $LASTEXITCODE -ne 0) { exit 1 }
-    $rc = Invoke-BuildScriptFile $commonBuildSh {
-        param($shPath)
+    $tmpSh = Write-BuildScriptFile $commonBuildSh
+    $rc = 1
+    try {
         docker run --rm `
             -e "MANGADS_LANG=$lang" `
             -e "MANGADS_STORE_PW_HEX=$pwHex" `
             -e "MANGADS_STORE_URL_HEX=$urlHex" `
             -e "MANGADS_EXTRA_PIN_HEX=$pinHex" `
             -v "${root}:/work" `
-            -v "${shPath}:/tmp/mangads_build.sh:ro" `
+            -v "${tmpSh}:/tmp/mangads_build.sh:ro" `
             -w /work `
             mangads-build bash /tmp/mangads_build.sh
+        $rc = $LASTEXITCODE
+    } finally {
+        Remove-Item -Force -ErrorAction SilentlyContinue $tmpSh
     }
     exit $rc
 }

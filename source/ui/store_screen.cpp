@@ -699,16 +699,21 @@ void Store::runJob(const JobReq& req) {
     }
 
     if (req.kind == JobKind::Catalog) {
+        int effSort = req.filters.effectiveSort(nhentaiOnly_);
+        std::string sortToken = (effSort == 1) ? "asc" : (effSort == 2 ? "desc" : "date");
         if (req.directNh) {
             std::vector<nh::Item> nhItems;
             bool gotNext = false;
             std::string err;
-            static const int kFavSteps[5] = {0, 0, 100, 500, 1000};
-            int lvl = std::max(0, std::min(4, req.filters.ratingLevel));
-            int minFav = kFavSteps[lvl];
-            bool sortPop = (lvl >= 1);
+            int minFav = req.filters.minFav;
+            int maxFav = req.filters.maxFav;
+            if (minFav == 0 && req.filters.ratingLevel > 0) {
+                static const int kFavSteps[5] = {0, 0, 100, 500, 1000};
+                int lvl = std::max(0, std::min(4, req.filters.ratingLevel));
+                minFav = kFavSteps[lvl];
+            }
             bool ok = nh::search(req.query, std::max(1, req.page), nhItems, gotNext, err,
-                                 req.filters.lang, req.filters.terms, minFav, sortPop);
+                                 req.filters.lang, req.filters.terms, minFav, maxFav, sortToken);
             std::vector<StoreItem> parsed;
             if (ok) {
                 parsed.reserve(nhItems.size());
@@ -757,13 +762,21 @@ void Store::runJob(const JobReq& req) {
         if (!req.filters.terms.empty()) {
             rawPath += "&genres=" + net::urlEncode(req.filters.termsCsv());
         }
-        if (req.filters.ratingLevel > 0) {
+        if (req.filters.minFav > 0 || req.filters.maxFav > 0 || req.filters.ratingLevel > 0 || req.filters.sortDir > 0) {
             if (nhentaiOnly_ && srcId == "nhentai") {
-                static const int kNhFavs[5] = {0, 1, 100, 500, 1000};
-                int lvl = std::max(0, std::min(4, req.filters.ratingLevel));
-                rawPath += "&min_rating=" + std::to_string(kNhFavs[lvl]);
-                rawPath += "&sort=popular";
-            } else {
+                if (req.filters.minFav > 0) rawPath += "&min_rating=" + std::to_string(req.filters.minFav);
+                if (req.filters.maxFav > 0) rawPath += "&max_rating=" + std::to_string(req.filters.maxFav);
+                if (req.filters.minFav > 0 || req.filters.maxFav > 0 || req.filters.sortDir > 0) {
+                    rawPath += "&sort=" + sortToken;
+                }
+            } else if (nhentaiOnly_ && srcId == "mangaworldadult") {
+                static const int kMwaScores[6] = {0, 5, 6, 7, 8, 9};
+                int lvl = std::max(0, std::min(5, req.filters.ratingLevel));
+                if (lvl > 0) rawPath += "&min_rating=" + std::to_string(kMwaScores[lvl]);
+                if (effSort == 1) rawPath += "&sort=asc";
+                else if (effSort == 2) rawPath += "&sort=desc";
+                else if (req.filters.sortDir == 3) rawPath += "&sort=newest";
+            } else if (req.filters.ratingLevel > 0) {
                 static const int kRegScores[5] = {0, 6, 7, 8, 9};
                 int lvl = std::max(0, std::min(4, req.filters.ratingLevel));
                 rawPath += "&min_rating=" + std::to_string(kRegScores[lvl]);
@@ -1311,9 +1324,10 @@ void Store::loadSdCatalog() {
         it.sdCoverPath = entry.coverPath;
         it.hasCover = !entry.coverPath.empty();
 
-        const bool needXmlFilter = !filters_.terms.empty() ||
-                                   filters_.lang == "it" || filters_.lang == "en" || filters_.lang == "fr" ||
-                                   filters_.ratingLevel > 0;
+        int effSort = filters_.effectiveSort(nhentaiOnly_);
+        const bool needXmlFilter = !filters_.terms.empty() || !filters_.lang.empty() ||
+                                   filters_.ratingLevel > 0 || filters_.minFav > 0 || filters_.maxFav > 0 ||
+                                   (effSort == 1 || effSort == 2);
         if (needXmlFilter && !entry.coverPath.empty()) {
             Cbz book;
             std::string err;
@@ -1325,6 +1339,21 @@ void Store::loadSdCatalog() {
                 it.status = xmlTag(xml, "Status");
                 it.lang = xmlTag(xml, "LanguageISO");
                 for (char& ch : it.lang) ch = (char)toupper((unsigned char)ch);
+                it.rating = xmlTag(xml, "CommunityRating");
+                if (it.rating.empty()) it.rating = xmlTag(xml, "Rating");
+                if (it.rating.empty()) {
+                    std::string lowD = strutil::toLowerAscii(it.desc);
+                    for (const char* pat : {"preferiti:", "favorites:"}) {
+                        size_t p = lowD.find(pat);
+                        if (p != std::string::npos) {
+                            p += strlen(pat);
+                            while (p < lowD.size() && (lowD[p] == ' ' || lowD[p] == ':')) p++;
+                            std::string digits;
+                            while (p < lowD.size() && isdigit((unsigned char)lowD[p])) digits += lowD[p++];
+                            if (!digits.empty()) { it.rating = digits; break; }
+                        }
+                    }
+                }
             }
         }
         if (entry.folder) {
@@ -1337,14 +1366,28 @@ void Store::loadSdCatalog() {
                 it.desc = i18n::storeSdFileDesc(it.info);
         }
         if (it.lang.empty()) it.lang = "SD";
-        if (filters_.ratingLevel > 0 && it.rating.empty() == false) {
+        if (nhentaiOnly_ && (filters_.minFav > 0 || filters_.maxFav > 0)) {
+            if (!it.rating.empty()) {
+                long fav = atol(it.rating.c_str());
+                if (filters_.minFav > 0 && fav < filters_.minFav) continue;
+                if (filters_.maxFav > 0 && fav > filters_.maxFav) continue;
+            }
+        } else if (filters_.ratingLevel > 0 && !it.rating.empty()) {
             double val = strtod(it.rating.c_str(), nullptr);
-            static const double kMinSc[5] = {0.0, 6.0, 7.0, 8.0, 9.0};
-            if (val < kMinSc[std::max(0, std::min(4, filters_.ratingLevel))]) continue;
+            static const double kMinSc[6] = {0.0, 5.0, 6.0, 7.0, 8.0, 9.0};
+            static const double kRegSc[5] = {0.0, 6.0, 7.0, 8.0, 9.0};
+            double minReq = nhentaiOnly_ ? kMinSc[std::max(0, std::min(5, filters_.ratingLevel))]
+                                         : kRegSc[std::max(0, std::min(4, filters_.ratingLevel))];
+            if (val < minReq) continue;
         }
-        if (filters_.lang == "it" || filters_.lang == "en" || filters_.lang == "fr") {
+        if (!filters_.lang.empty() && filters_.lang != "all" && filters_.lang != "auto") {
             std::string il = strutil::toLowerAscii(it.lang);
-            if (!il.empty() && il != "sd" && il != filters_.lang) continue;
+            std::string fl = strutil::toLowerAscii(filters_.lang);
+            if (fl == "english") fl = "en";
+            else if (fl == "japanese") fl = "ja";
+            else if (fl == "chinese") fl = "zh";
+            else if (fl == "italian") fl = "it";
+            if (!il.empty() && il != "sd" && il != fl) continue;
         }
         bool gOk = true;
         for (const auto& tg : filters_.terms) {
@@ -1354,6 +1397,18 @@ void Store::loadSdCatalog() {
         if (!containsLower(it.title, ql) && !containsLower(it.genres, ql) && !containsLower(it.desc, ql))
             continue;
         out.push_back(std::move(it));
+    }
+    int sdEffSort = filters_.effectiveSort(nhentaiOnly_);
+    if ((sdEffSort == 1 || sdEffSort == 2) && out.size() > 1) {
+        bool asc = (sdEffSort == 1);
+        std::stable_sort(out.begin(), out.end(), [asc](const StoreItem& a, const StoreItem& b) {
+            bool ha = !a.rating.empty(), hb = !b.rating.empty();
+            if (ha != hb) return ha;
+            if (!ha) return false;
+            double va = strtod(a.rating.c_str(), nullptr);
+            double vb = strtod(b.rating.c_str(), nullptr);
+            return asc ? (va < vb) : (va > vb);
+        });
     }
     items_ = std::move(out);
     sel_ = first_ = 0;
@@ -1945,7 +2000,8 @@ void Store::openSearch() {
 }
 
 void Store::openTermsGrid() {
-    if (nhentaiOnly_ && currentSrcId() == "nhentai") {
+    std::string sid = currentSrcId();
+    if (nhentaiOnly_ && (sid == "nhentai" || sid == "sd")) {
         std::vector<std::string> pool = popularNhTags();
         for (const auto& sel : filters_.terms) {
             if (std::find(pool.begin(), pool.end(), sel) == pool.end()) pool.insert(pool.begin(), sel);
@@ -1969,13 +2025,45 @@ void Store::openTermsGrid() {
 void Store::openFilterMenu() {
     StoreFilters before = filters_;
     std::vector<Sheet::Row> rows;
-    if (nhentaiOnly_ && currentSrcId() == "nhentai") {
-        rows.push_back({i18n::kStoreFilterPopLabel, [this] {
-                            filters_.ratingLevel = (filters_.ratingLevel + 1) % 5;
+    std::string sid = currentSrcId();
+    if (nhentaiOnly_ && (sid == "nhentai" || sid == "sd")) {
+        rows.push_back({i18n::kStoreFilterMinFavLabel, [this] {
+                            static const int kPresets[7] = {0, 50, 100, 250, 500, 1000, 2500};
+                            int next = 0;
+                            for (int p : kPresets) {
+                                if (p > filters_.minFav) { next = p; break; }
+                            }
+                            filters_.minFav = next;
+                            if (filters_.maxFav > 0 && filters_.minFav > filters_.maxFav) filters_.maxFav = 0;
+                            if (filters_.minFav > 0 && filters_.sortDir == 0) filters_.sortDir = 1;
                             app.sound.play(Sfx::Toggle);
                         }, [this]() -> std::string {
-                            static const char* const labels[5] = {i18n::kStoreSortRecent, i18n::kStoreSortPopular, "* 100+", "* 500+", "* 1000+"};
-                            return labels[std::max(0, std::min(4, filters_.ratingLevel))];
+                            return filters_.minFav > 0 ? ("* " + std::to_string(filters_.minFav) + "+")
+                                                       : std::string(i18n::kStoreStarsAny);
+                        }});
+        rows.push_back({i18n::kStoreFilterOrderLabel, [this] {
+                            filters_.sortDir = (filters_.sortDir + 1) % 4;
+                            app.sound.play(Sfx::Toggle);
+                        }, [this]() -> std::string {
+                            if (filters_.sortDir == 1) return i18n::kStoreOrderMinMax;
+                            if (filters_.sortDir == 2) return i18n::kStoreOrderMaxMin;
+                            if (filters_.sortDir == 3) return i18n::kStoreOrderRecent;
+                            int eff = filters_.effectiveSort(true);
+                            return std::string(i18n::kStoreOrderAuto) + " (" +
+                                   (eff == 1 ? i18n::kStoreOrderMinMax : i18n::kStoreOrderRecent) + ")";
+                        }});
+        rows.push_back({i18n::kStoreFilterMaxFavLabel, [this] {
+                            static const int kMaxPresets[6] = {0, 250, 500, 1000, 2500, 5000};
+                            int next = 0;
+                            for (int p : kMaxPresets) {
+                                if (p > filters_.maxFav && p >= filters_.minFav) { next = p; break; }
+                            }
+                            filters_.maxFav = next;
+                            if (filters_.maxFav > 0 && filters_.sortDir == 0) filters_.sortDir = 1;
+                            app.sound.play(Sfx::Toggle);
+                        }, [this]() -> std::string {
+                            return filters_.maxFav > 0 ? std::to_string(filters_.maxFav)
+                                                       : std::string(i18n::kStoreFavUnlimited);
                         }});
         rows.push_back({i18n::kStoreFilterLangLabel, [this] {
                             static const char* const codes[5] = {"", "english", "japanese", "chinese", "italian"};
@@ -1992,6 +2080,32 @@ void Store::openFilterMenu() {
                         }});
         std::string tVal = filters_.terms.empty() ? i18n::kStoreLangAll : (std::to_string(filters_.terms.size()) + " sel.");
         rows.push_back({std::string(i18n::kStoreFilterTagsLabel), [this] { openTermsGrid(); }, nullptr, nullptr, tVal});
+        rows.push_back({i18n::kStoreFilterCustomMin, [this] {
+                            std::string init = filters_.minFav > 0 ? std::to_string(filters_.minFav) : "";
+                            std::string out;
+                            if (plat::askText(i18n::kStoreMinFavPrompt, init, out, true)) {
+                                int v = std::max(0, atoi(out.c_str()));
+                                filters_.minFav = v;
+                                if (filters_.maxFav > 0 && filters_.minFav > filters_.maxFav) filters_.maxFav = 0;
+                                if (filters_.minFav > 0 && filters_.sortDir == 0) filters_.sortDir = 1;
+                            }
+                        }, [this]() -> std::string {
+                            return filters_.minFav > 0 ? (std::to_string(filters_.minFav) + "+")
+                                                       : std::string(i18n::kStoreStarsAny);
+                        }});
+        rows.push_back({i18n::kStoreFilterCustomMax, [this] {
+                            std::string init = filters_.maxFav > 0 ? std::to_string(filters_.maxFav) : "";
+                            std::string out;
+                            if (plat::askText(i18n::kStoreMaxFavPrompt, init, out, true)) {
+                                int v = std::max(0, atoi(out.c_str()));
+                                filters_.maxFav = v;
+                                if (filters_.maxFav > 0 && filters_.minFav > filters_.maxFav) filters_.minFav = filters_.maxFav;
+                                if (filters_.maxFav > 0 && filters_.sortDir == 0) filters_.sortDir = 1;
+                            }
+                        }, [this]() -> std::string {
+                            return filters_.maxFav > 0 ? std::to_string(filters_.maxFav)
+                                                       : std::string(i18n::kStoreFavUnlimited);
+                        }});
         rows.push_back({i18n::kStoreFilterAddTag, [this] {
                             std::string tagOut;
                             bool mid = false;
@@ -2005,13 +2119,24 @@ void Store::openFilterMenu() {
                             }
                             openFilterMenu();
                         }, nullptr});
-    } else if (nhentaiOnly_ && currentSrcId() == "mangaworldadult") {
+    } else if (nhentaiOnly_ && sid == "mangaworldadult") {
         rows.push_back({i18n::kStoreFilterStarsLabel, [this] {
-                            filters_.ratingLevel = (filters_.ratingLevel + 1) % 5;
+                            filters_.ratingLevel = (filters_.ratingLevel + 1) % 6;
+                            if (filters_.ratingLevel > 0 && filters_.sortDir == 0) filters_.sortDir = 1;
                             app.sound.play(Sfx::Toggle);
                         }, [this]() -> std::string {
-                            static const char* const labels[5] = {i18n::kStoreStarsAny, "* 6+", "* 7+", "* 8+", "* 9+"};
-                            return labels[std::max(0, std::min(4, filters_.ratingLevel))];
+                            static const char* const labels[6] = {i18n::kStoreStarsAny, "* 5+", "* 6+", "* 7+", "* 8+", "* 9+"};
+                            return labels[std::max(0, std::min(5, filters_.ratingLevel))];
+                        }});
+        rows.push_back({i18n::kStoreFilterOrderLabel, [this] {
+                            filters_.sortDir = (filters_.sortDir + 1) % 4;
+                            app.sound.play(Sfx::Toggle);
+                        }, [this]() -> std::string {
+                            if (filters_.sortDir == 1) return i18n::kStoreOrderMinMax;
+                            if (filters_.sortDir == 2) return i18n::kStoreOrderMaxMin;
+                            if (filters_.sortDir == 3) return i18n::kStoreOrderRecent;
+                            if (filters_.ratingLevel > 0) return std::string(i18n::kStoreOrderAuto) + " (" + i18n::kStoreOrderMinMax + ")";
+                            return i18n::kStoreOrderPopular;
                         }});
         std::string gVal = filters_.terms.empty() ? i18n::kStoreLangAll : (std::to_string(filters_.terms.size()) + " sel.");
         rows.push_back({std::string(i18n::kStoreFilterGenresLabel), [this] { openTermsGrid(); }, nullptr, nullptr, gVal});

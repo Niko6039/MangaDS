@@ -151,12 +151,22 @@ class StoreBackend:
         self._cat_cache_lock = threading.Lock()
         self._cat_cache: Dict[Tuple[Any, ...], Tuple[float, List[MangaEntry], bool]] = {}
         self._cat_cache_ttl = 180.0
+        self._nh_cache_lock = threading.Lock()
+        self._nh_page_cache: Dict[Tuple[str, str, int], Tuple[float, dict]] = {}
+        self._nh_total_cache: Dict[Tuple[str, str], Tuple[float, int, int, int]] = {}
+        self._nh_asc_state: Dict[str, Tuple[int, set]] = {}
+        self._nh_last_req = 0.0
+        self._nh_cache_ttl = 120.0
 
         self.rescan_local()
 
     def invalidate_catalog_cache(self) -> None:
         with self._cat_cache_lock:
             self._cat_cache.clear()
+        with self._nh_cache_lock:
+            self._nh_page_cache.clear()
+            self._nh_total_cache.clear()
+            self._nh_asc_state.clear()
 
     def prewarm_default_catalogs(self) -> None:
         """Pre-popola in background i cataloghi iniziali per risposte <5ms al primo accesso 3DS."""
@@ -1088,93 +1098,122 @@ class StoreBackend:
         page: int = 1,
         genres: Optional[List[str]] = None,
         min_rating: float = 0.0,
+        max_rating: float = 0.0,
         sort_by: str = "",
     ) -> Tuple[List[MangaEntry], bool]:
         if not (self.session and self.mw_scraper):
             return [], False
         page = max(1, page)
         url = f"{base_url}/archive"
-        params: List[Tuple[str, str]] = []
-        if query.strip():
-            params.append(("keyword", query.strip()))
-        else:
-            params.append(("sort", "newest" if sort_by == "newest" else "most_read"))
-        for g in genres or []:
-            slug = re.sub(r"[^a-z0-9]+", "-", g.strip().lower()).strip("-")
-            if slug:
-                params.append(("genre", slug))
-        if page > 1:
-            params.append(("page", str(page)))
-        try:
-            resp = self.session.get(
-                url,
-                params=params,
-                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36"},
-                timeout=18,
-            )
-            resp.raise_for_status()
-            text = resp.text
-        except Exception as exc:
-            print(f"[{source_name} search] errore: {exc}")
-            return [], False
+        sort_l = (sort_by or "").strip().lower()
+        want_asc = sort_l in ("asc", "min", "rating_asc", "min_to_max")
+        want_desc = sort_l in ("desc", "max", "rating", "rating_desc", "max_to_min")
+        want_newest = sort_l in ("newest", "date", "recent")
+        need_multi_scan = (min_rating > 0 or max_rating > 0 or want_asc or want_desc)
+        src_span = 3 if need_multi_scan else 1
+        start_src_page = (page - 1) * src_span + 1
 
         entries: List[MangaEntry] = []
         seen = set()
         host = re.sub(r"^https?://", "", base_url.rstrip("/")).lower()
         host_bare = host[4:] if host.startswith("www.") else host
-        blocks = re.findall(r'<article[^>]*class="[^"]*archive-card[^"]*"[^>]*>(.*?)</article>', text, re.S | re.I)
         link_re = re.compile(
             rf'href="(https?://(?:www\.)?{re.escape(host_bare)}/manga/[^"]+)"[^>]*title="([^"]*)"',
             re.I,
         )
         is_adult = source_name == "MangaWorldAdult"
-        for blk in blocks:
-            m = link_re.search(blk)
-            if not m:
-                continue
-            murl, title = m.group(1), html_lib.unescape(m.group(2)).strip()
-            if murl in seen or not title:
-                continue
-            seen.add(murl)
-            rm = re.search(r'rating-chip[^>]*>.*?<strong>([0-9]+(?:\.[0-9]+)?)</strong>', blk, re.S | re.I)
-            rating_str = rm.group(1) if rm else ""
-            if min_rating > 0:
-                try:
-                    if float(rating_str or "0") < min_rating:
-                        continue
-                except ValueError:
+        more_src_pages = False
+
+        for offset_i in range(src_span):
+            cur_p = start_src_page + offset_i
+            params: List[Tuple[str, str]] = []
+            if query.strip():
+                params.append(("keyword", query.strip()))
+            else:
+                params.append(("sort", "newest" if want_newest else "most_read"))
+            for g in genres or []:
+                slug = re.sub(r"[^a-z0-9]+", "-", g.strip().lower()).strip("-")
+                if slug:
+                    params.append(("genre", slug))
+            if cur_p > 1:
+                params.append(("page", str(cur_p)))
+            try:
+                resp = self.session.get(
+                    url,
+                    params=params,
+                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36"},
+                    timeout=18,
+                )
+                resp.raise_for_status()
+                text = resp.text
+            except Exception as exc:
+                print(f"[{source_name} search] errore: {exc}")
+                break
+
+            blocks = re.findall(r'<article[^>]*class="[^"]*archive-card[^"]*"[^>]*>(.*?)</article>', text, re.S | re.I)
+            raw_found = 0
+            for blk in blocks:
+                m = link_re.search(blk)
+                if not m:
                     continue
-            cm = re.search(r'<img[^>]+src="([^"]+)"', blk, re.I)
-            cover_url = html_lib.unescape(cm.group(1)) if cm else ""
-            sm = re.search(r'class="[^"]*status[^"]*"[^>]*>([^<]+)<', blk, re.I)
-            status = html_lib.unescape(sm.group(1)).strip() if sm else ""
-            gm = re.findall(r'/archive\?genre=[^"]*"[^>]*>([^<]+)<', blk, re.I)
-            entry_genres = ", ".join(html_lib.unescape(g).strip() for g in gm[:6])
-            dm = re.search(r'class="[^"]*archive-plot[^"]*"[^>]*>(.*?)</p>', blk, re.S | re.I)
-            desc = re.sub(r"<[^>]+>", "", html_lib.unescape(dm.group(1))).strip() if dm else ""
-            eid = short_id("mwa" if is_adult else "mw", murl)
-            e = MangaEntry(
-                id=eid,
-                title=title,
-                source=source_name,
-                genres=entry_genres,
-                desc=desc or f"Apri per scaricare dettagli e volumi da {source_name}.",
-                status=status,
-                lang="IT",
-                info=status or source_name,
-                cover_url=cover_url,
-                remote_url=murl,
-                rating=rating_str,
-                age_rating="Adults Only 18+" if is_adult else "",
+                murl, title = m.group(1), html_lib.unescape(m.group(2)).strip()
+                raw_found += 1
+                if murl in seen or not title:
+                    continue
+                seen.add(murl)
+                rm = re.search(r'rating-chip[^>]*>.*?<strong>([0-9]+(?:\.[0-9]+)?)</strong>', blk, re.S | re.I)
+                rating_str = rm.group(1) if rm else ""
+                try:
+                    rval = float(rating_str) if rating_str else 0.0
+                except ValueError:
+                    rval = 0.0
+                if min_rating > 0 and (not rating_str or rval < min_rating):
+                    continue
+                if max_rating > 0 and (not rating_str or rval > max_rating):
+                    continue
+                cm = re.search(r'<img[^>]+src="([^"]+)"', blk, re.I)
+                cover_url = html_lib.unescape(cm.group(1)) if cm else ""
+                sm = re.search(r'class="[^"]*status[^"]*"[^>]*>([^<]+)<', blk, re.I)
+                status = html_lib.unescape(sm.group(1)).strip() if sm else ""
+                gm = re.findall(r'/archive\?genre=[^"]*"[^>]*>([^<]+)<', blk, re.I)
+                entry_genres = ", ".join(html_lib.unescape(g).strip() for g in gm[:6])
+                dm = re.search(r'class="[^"]*archive-plot[^"]*"[^>]*>(.*?)</p>', blk, re.S | re.I)
+                desc = re.sub(r"<[^>]+>", "", html_lib.unescape(dm.group(1))).strip() if dm else ""
+                eid = short_id("mwa" if is_adult else "mw", murl)
+                e = MangaEntry(
+                    id=eid,
+                    title=title,
+                    source=source_name,
+                    genres=entry_genres,
+                    desc=desc or f"Apri per scaricare dettagli e volumi da {source_name}.",
+                    status=status,
+                    lang="IT",
+                    info=status or source_name,
+                    cover_url=cover_url,
+                    remote_url=murl,
+                    rating=rating_str,
+                    age_rating="Adults Only 18+" if is_adult else "",
+                )
+                entries.append(e)
+
+            page_has_next = bool(raw_found) and (
+                f"page={cur_p + 1}" in text or 'rel="next"' in text or raw_found >= 20
             )
-            entries.append(e)
+            more_src_pages = page_has_next
+            if not page_has_next:
+                break
 
-        if sort_by == "rating" and len(entries) > 1:
-            entries.sort(key=lambda x: float(x.rating or "0") if x.rating else 0.0, reverse=True)
+        if want_asc and len(entries) > 1:
+            entries.sort(
+                key=lambda x: (0, float(x.rating)) if x.rating else (1, 0.0)
+            )
+        elif want_desc and len(entries) > 1:
+            entries.sort(
+                key=lambda x: float(x.rating or "0") if x.rating else -1.0,
+                reverse=True,
+            )
 
-        has_next = bool(entries) and (
-            f"page={page + 1}" in text or 'rel="next"' in text or len(entries) >= 20
-        )
+        has_next = bool(entries) and more_src_pages
         with self.lock:
             for e in entries:
                 prev = self.items.get(e.id)
@@ -1189,13 +1228,14 @@ class StoreBackend:
         page: int = 1,
         genres: Optional[List[str]] = None,
         min_rating: float = 0.0,
+        max_rating: float = 0.0,
         sort_by: str = "",
     ) -> Tuple[List[MangaEntry], bool]:
         if not self.cfg.get("enable_mangaworld", True):
             return [], False
         return self._search_mangaworld_site(
             "https://www.mangaworld.me", "MangaWorld", query,
-            page=page, genres=genres, min_rating=min_rating, sort_by=sort_by,
+            page=page, genres=genres, min_rating=min_rating, max_rating=max_rating, sort_by=sort_by,
         )
 
     def search_mangaworldadult(
@@ -1204,13 +1244,14 @@ class StoreBackend:
         page: int = 1,
         genres: Optional[List[str]] = None,
         min_rating: float = 0.0,
+        max_rating: float = 0.0,
         sort_by: str = "",
     ) -> Tuple[List[MangaEntry], bool]:
         if not self.cfg.get("enable_mangaworldadult", True):
             return [], False
         return self._search_mangaworld_site(
             "https://www.mangaworldadult.org", "MangaWorldAdult", query,
-            page=page, genres=genres, min_rating=min_rating, sort_by=sort_by,
+            page=page, genres=genres, min_rating=min_rating, max_rating=max_rating, sort_by=sort_by,
         )
 
     def _pack_mw_volumes(self, info: Any, entry_id: str) -> List[VolumeEntry]:
@@ -1523,6 +1564,70 @@ class StoreBackend:
             self.volumes[vol.id] = vol
         return [vol]
 
+    def _nh_fetch_search_page(self, query_str: str, api_page: int, api_sort: str) -> Optional[dict]:
+        if not self.session:
+            return None
+        ck = (query_str, api_sort, api_page)
+        now = time.monotonic()
+        with self._nh_cache_lock:
+            hit = self._nh_page_cache.get(ck)
+            if hit is not None and (now - hit[0]) < self._nh_cache_ttl:
+                return hit[1]
+
+        payload = None
+        for attempt in range(3):
+            with self._nh_cache_lock:
+                t_now = time.monotonic()
+                wait_s = max(0.0, self._nh_last_req + 0.45 - t_now)
+                if wait_s > 0:
+                    self._nh_last_req = t_now + wait_s
+                else:
+                    self._nh_last_req = t_now
+            if wait_s > 0:
+                time.sleep(wait_s)
+            try:
+                if not query_str and api_sort == "galleries":
+                    resp = self.session.get(
+                        f"{_NHENTAI_API_BASE}/galleries",
+                        params={"page": str(api_page)},
+                        headers=self._nh_headers(),
+                        timeout=18,
+                    )
+                else:
+                    resp = self.session.get(
+                        f"{_NHENTAI_API_BASE}/search",
+                        params={"query": query_str or "pages:>0", "page": str(api_page), "sort": api_sort},
+                        headers=self._nh_headers(),
+                        timeout=18,
+                    )
+                if resp.status_code == 429 and attempt < 2:
+                    ra = resp.headers.get("Retry-After", "").strip()
+                    delay = min(max(float(ra) if ra.isdigit() else 1.8 * (attempt + 1), 1.0), 4.0)
+                    time.sleep(delay)
+                    continue
+                if not resp.ok:
+                    print(f"[NH search] HTTP {resp.status_code} sort={api_sort} page={api_page}")
+                    return None
+                payload = resp.json()
+                break
+            except Exception as exc:
+                print(f"[NH search] errore: {exc}")
+                return None
+
+        if isinstance(payload, dict):
+            now_done = time.monotonic()
+            num_pages = int(payload.get("num_pages") or 0)
+            per_page = max(1, int(payload.get("per_page") or 25))
+            total = int(payload.get("total") or 0)
+            with self._nh_cache_lock:
+                if len(self._nh_page_cache) >= 40:
+                    oldest = min(self._nh_page_cache.items(), key=lambda kv: kv[1][0])[0]
+                    self._nh_page_cache.pop(oldest, None)
+                self._nh_page_cache[ck] = (now_done, payload)
+                if num_pages > 0 or total > 0:
+                    self._nh_total_cache[(query_str, api_sort)] = (now_done, num_pages, total, per_page)
+        return payload
+
     def search_nhentai(
         self,
         query: str,
@@ -1530,6 +1635,7 @@ class StoreBackend:
         tags: Optional[List[str]] = None,
         lang_filter: str = "",
         min_fav: int = 0,
+        max_fav: int = 0,
         sort_by: str = "",
     ) -> Tuple[List[MangaEntry], bool]:
         if not self.session:
@@ -1556,51 +1662,133 @@ class StoreBackend:
                 self.items[e.id] = e
             return [e], False
 
+        min_f = max(0, int(min_fav or 0))
+        max_f = max(0, int(max_fav or 0))
+        if max_f > 0 and min_f > max_f:
+            min_f, max_f = max_f, min_f
+
         terms: List[str] = []
         if q:
             terms.append(q)
         lf = (lang_filter or "").strip().lower()
-        lang_alias = {"en": "english", "ja": "japanese", "jp": "japanese", "zh": "chinese", "cn": "chinese", "it": "italian"}
+        lang_alias = {"en": "english", "ja": "japanese", "jp": "japanese", "zh": "chinese", "cn": "chinese"}
         if lf and lf not in ("all", "auto"):
-            terms.append(f"language:{lang_alias.get(lf, lf)}")
+            if lf in ("it", "italian"):
+                terms.append('"[italian]"')
+            else:
+                terms.append(f"language:{lang_alias.get(lf, lf)}")
         for tg in tags or []:
             ts = tg.strip()
             if ts:
                 terms.append(f'tag:"{ts}"' if " " in ts else f"tag:{ts}")
+        if min_f > 0:
+            terms.append(f"favorites:>={min_f}")
+        if max_f > 0:
+            terms.append(f"favorites:<={max_f}")
         full_q = " ".join(terms).strip()
 
-        try:
-            if full_q or sort_by in ("popular", "rating"):
-                search_q = full_q or "pages:>0"
-                resp = self.session.get(
-                    f"{_NHENTAI_API_BASE}/search",
-                    params={"query": search_q, "page": str(page), "sort": "popular" if sort_by != "newest" else "recent"},
-                    headers=self._nh_headers(),
-                    timeout=18,
+        sl = (sort_by or "").strip().lower()
+        if sl in ("asc", "min", "min_to_max", "rating_asc"):
+            sort_mode = "asc"
+        elif sl in ("desc", "max", "max_to_min", "popular", "rating", "rating_desc"):
+            sort_mode = "desc"
+        elif sl in ("date", "recent", "newest"):
+            sort_mode = "date"
+        else:
+            sort_mode = "asc" if (min_f > 0 or max_f > 0) else "date"
+
+        batch: List[dict] = []
+        has_next = False
+
+        if sort_mode == "asc":
+            q_use = full_q or "pages:>0"
+            now = time.monotonic()
+            meta = None
+            with self._nh_cache_lock:
+                mhit = self._nh_total_cache.get((q_use, "popular"))
+                if mhit is not None and (now - mhit[0]) < self._nh_cache_ttl:
+                    meta = mhit[1:]
+            if meta is None:
+                p0 = self._nh_fetch_search_page(q_use, 1, "popular")
+                if not p0:
+                    return [], False
+                meta = (
+                    int(p0.get("num_pages") or 0),
+                    int(p0.get("total") or 0),
+                    max(1, int(p0.get("per_page") or 25)),
                 )
-            else:
-                resp = self.session.get(
-                    f"{_NHENTAI_API_BASE}/galleries",
-                    params={"page": str(page)},
-                    headers=self._nh_headers(),
-                    timeout=18,
-                )
-            if not resp.ok:
-                print(f"[NH search] HTTP {resp.status_code}")
+            num_pages, total, per_page = meta
+            if num_pages <= 0:
                 return [], False
-            payload = resp.json()
-        except Exception as exc:
-            print(f"[NH search] errore: {exc}")
-            return [], False
+
+            with self._nh_cache_lock:
+                if page == 1 or q_use not in self._nh_asc_state:
+                    next_api_p = max(1, num_pages - (page - 1))
+                    seen_ids: set = set()
+                else:
+                    next_api_p, seen_ids = self._nh_asc_state[q_use]
+                    seen_ids = set(seen_ids)
+
+            collected: List[dict] = []
+            cur_ap = next_api_p
+            target_cnt = 18
+            max_fetches = 2
+            fetches = 0
+            while cur_ap >= 1 and fetches < max_fetches and len(collected) < target_cnt:
+                pl = self._nh_fetch_search_page(q_use, cur_ap, "popular")
+                fetches += 1
+                cur_ap -= 1
+                if not pl:
+                    break
+                res = pl.get("result") or []
+                for obj in reversed(res):
+                    if not isinstance(obj, dict) or not obj.get("id"):
+                        continue
+                    oid = str(obj["id"])
+                    if oid in seen_ids:
+                        continue
+                    fav = int(obj.get("num_favorites") or 0)
+                    if min_f > 0 and fav < min_f:
+                        continue
+                    if max_f > 0 and fav > max_f:
+                        continue
+                    seen_ids.add(oid)
+                    collected.append(obj)
+
+            collected.sort(key=lambda o: (int(o.get("num_favorites") or 0), int(o.get("id") or 0)))
+            with self._nh_cache_lock:
+                if len(seen_ids) > 2000:
+                    seen_ids = set(list(seen_ids)[-500:])
+                self._nh_asc_state[q_use] = (cur_ap, seen_ids)
+            batch = collected
+            has_next = cur_ap >= 1
+        elif sort_mode == "desc":
+            q_use = full_q or "pages:>0"
+            payload = self._nh_fetch_search_page(q_use, page, "popular")
+            if not payload:
+                return [], False
+            batch = list(payload.get("result") or [])
+            batch.sort(key=lambda o: int(o.get("num_favorites") or 0), reverse=True)
+            num_pages = int(payload.get("num_pages") or 0)
+            has_next = bool(batch) and (page < num_pages if num_pages else len(batch) >= 20)
+        else:
+            api_sort = "date" if full_q else "galleries"
+            payload = self._nh_fetch_search_page(full_q, page, api_sort)
+            if not payload:
+                return [], False
+            batch = list(payload.get("result") or [])
+            num_pages = int(payload.get("num_pages") or 0)
+            has_next = bool(batch) and (page < num_pages if num_pages else len(batch) >= 20)
 
         entries: List[MangaEntry] = []
-        batch = payload.get("result") or []
-        num_pages = int(payload.get("num_pages") or 0)
         with self.lock:
             for obj in batch:
                 if not isinstance(obj, dict) or not obj.get("id"):
                     continue
-                if min_fav > 0 and int(obj.get("num_favorites") or 0) < min_fav:
+                fav = int(obj.get("num_favorites") or 0)
+                if min_f > 0 and fav < min_f:
+                    continue
+                if max_f > 0 and fav > max_f:
                     continue
                 e = self._nh_entry_from_summary(obj)
                 prev = self.items.get(e.id)
@@ -1608,7 +1796,6 @@ class StoreBackend:
                     e = prev
                 self.items[e.id] = e
                 entries.append(e)
-        has_next = bool(batch) and (page < num_pages if num_pages else len(batch) >= 20)
         return entries, has_next
 
     # ---- Multi-sources EN/FR (sostituiscono MangaWorld su build EN/FR) ----
@@ -1919,6 +2106,7 @@ class StoreBackend:
         lang: Optional[str] = None,
         genres: Optional[List[str]] = None,
         min_rating: float = 0.0,
+        max_rating: float = 0.0,
         sort_by: str = "",
     ) -> Tuple[List[MangaEntry], bool]:
         self._maybe_reload_config()
@@ -1928,17 +2116,22 @@ class StoreBackend:
         raw_lang = (lang or self.cfg.get("store_lang") or "it").lower()
         if src == "local" or page > 2:
             return self._catalog_uncached(
-                src, q, page=page, raw_lang=raw_lang, lang=lang, genres=genres, min_rating=min_rating, sort_by=sort_by
+                src, q, page=page, raw_lang=raw_lang, lang=lang, genres=genres,
+                min_rating=min_rating, max_rating=max_rating, sort_by=sort_by,
             )
         norm_genres = tuple(sorted(g.strip().lower() for g in (genres or []) if g.strip()))
-        cache_key = (src, q.lower(), page, raw_lang, norm_genres, round(float(min_rating), 2), (sort_by or "").lower())
+        cache_key = (
+            src, q.lower(), page, raw_lang, norm_genres,
+            round(float(min_rating), 2), round(float(max_rating), 2), (sort_by or "").lower(),
+        )
         now = time.monotonic()
         with self._cat_cache_lock:
             hit = self._cat_cache.get(cache_key)
             if hit is not None and (now - hit[0]) < self._cat_cache_ttl:
                 return list(hit[1]), hit[2]
         entries, has_next = self._catalog_uncached(
-            src, q, page=page, raw_lang=raw_lang, lang=lang, genres=genres, min_rating=min_rating, sort_by=sort_by
+            src, q, page=page, raw_lang=raw_lang, lang=lang, genres=genres,
+            min_rating=min_rating, max_rating=max_rating, sort_by=sort_by,
         )
         if entries:
             with self._cat_cache_lock:
@@ -1957,6 +2150,7 @@ class StoreBackend:
         lang: Optional[str] = None,
         genres: Optional[List[str]] = None,
         min_rating: float = 0.0,
+        max_rating: float = 0.0,
         sort_by: str = "",
     ) -> Tuple[List[MangaEntry], bool]:
         ql = q.lower()
@@ -2011,22 +2205,31 @@ class StoreBackend:
 
         if src == "nhentai":
             nh_lang = (lang or "").strip().lower()
-            nh_fav = int(min_rating) if min_rating >= 10 else ({1: 0, 2: 100, 3: 500, 4: 1000}.get(int(min_rating), 0))
-            nh_sort = sort_by or ("popular" if int(min_rating) >= 1 else "")
+            if sort_by in ("asc", "min", "min_to_max", "desc", "max", "max_to_min", "date", "recent", "newest"):
+                nh_fav = int(min_rating)
+                nh_sort = sort_by
+            else:
+                nh_fav = int(min_rating) if min_rating >= 10 else ({1: 0, 2: 100, 3: 500, 4: 1000}.get(int(min_rating), 0))
+                nh_sort = sort_by or ("asc" if nh_fav > 0 else "")
+            nh_max = int(max_rating) if max_rating >= 1 else 0
             return self.search_nhentai(
-                q, page=page, tags=genres, lang_filter=nh_lang, min_fav=nh_fav, sort_by=nh_sort
+                q, page=page, tags=genres, lang_filter=nh_lang, min_fav=nh_fav, max_fav=nh_max, sort_by=nh_sort
             )
 
         if src == "mangaworldadult":
             if raw_lang in ("en", "fr", "english", "japanese", "chinese"):
                 return [], False
             mw_min = float(min_rating) if (0 < min_rating <= 10) else 0.0
-            return self.search_mangaworldadult(q, page=page, genres=genres, min_rating=mw_min, sort_by=sort_by)
+            mw_max = float(max_rating) if (0 < max_rating <= 10) else 0.0
+            return self.search_mangaworldadult(
+                q, page=page, genres=genres, min_rating=mw_min, max_rating=mw_max, sort_by=sort_by
+            )
 
         if src == "extra":
             nh_lang = (lang or "").strip().lower()
             nh_fav = int(min_rating) if min_rating >= 10 else 0
-            nh_sort = "popular" if min_rating >= 1 else sort_by
+            nh_max = int(max_rating) if max_rating >= 1 else 0
+            nh_sort = sort_by or ("asc" if nh_fav > 0 else "")
             mw_min = float(min_rating) if (0 < min_rating <= 10) else 0.0
             it_genre_map = {
                 "arti marziali": "martial arts",

@@ -32,7 +32,7 @@ void logLine(const std::string& line);
 bool search(const std::string& query, int page, std::vector<Item>& outItems, bool& outHasNext,
             std::string& err, const std::string& langFilter = "",
             const std::vector<std::string>& tagsFilter = {}, int minFavorites = 0,
-            bool sortPopular = false);
+            int maxFavorites = 0, const std::string& sortMode = "");
 bool detail(const std::string& code, Detail& outDetail, std::string& err);
 bool fetchCover(const std::string& url, std::vector<uint8_t>& outBytes, std::string& err);
 bool downloadCbz(const std::string& code, const std::string& tmpPath, std::string& outFilename,

@@ -48,15 +48,34 @@ enum class JobKind { None, Connect, Catalog, Item, ResolveSd, Cover, Download };
 enum class NhMode { Auto = 0, PcOnly = 1, DirectOnly = 2 };
 
 struct StoreFilters {
-    int ratingLevel = 0;  // Regular: 0=Any, 1=6+, 2=7+, 3=8+, 4=9+ | Extra: 0=Recent, 1=Pop, 2=100+, 3=500+, 4=1000+
+    int ratingLevel = 0;  // Regular: 0=Any, 1=6+, 2=7+, 3=8+, 4=9+ | MWAdult: 0=Any, 1=5+, 2=6+, 3=7+, 4=8+, 5=9+
+    int minFav = 0;       // Extra (nHentai): soglia minima preferiti (0 = qualsiasi)
+    int maxFav = 0;       // Extra (nHentai): soglia massima preferiti (0 = nessun limite)
+    int sortDir = 0;      // 0=Auto, 1=MinToMax, 2=MaxToMin, 3=Recent
     std::string lang;     // Regular: "", "all", "it", "en", "fr" | Extra: "", "english", "japanese", "chinese", "italian"
     std::vector<std::string> terms;  // Generi (Regular) o Tag (Extra)
 
-    bool active() const { return ratingLevel > 0 || !lang.empty() || !terms.empty(); }
-    bool operator!=(const StoreFilters& o) const {
-        return ratingLevel != o.ratingLevel || lang != o.lang || terms != o.terms;
+    bool active() const {
+        return ratingLevel > 0 || minFav > 0 || maxFav > 0 || sortDir > 0 || !lang.empty() || !terms.empty();
     }
-    void reset() { ratingLevel = 0; lang.clear(); terms.clear(); }
+    bool operator!=(const StoreFilters& o) const {
+        return ratingLevel != o.ratingLevel || minFav != o.minFav || maxFav != o.maxFav ||
+               sortDir != o.sortDir || lang != o.lang || terms != o.terms;
+    }
+    void reset() {
+        ratingLevel = 0;
+        minFav = 0;
+        maxFav = 0;
+        sortDir = 0;
+        lang.clear();
+        terms.clear();
+    }
+    int effectiveSort(bool isExtra) const {
+        if (sortDir != 0) return sortDir;
+        if (isExtra && (minFav > 0 || maxFav > 0 || ratingLevel > 0)) return 1;  // Min -> Max di default con filtro attivo
+        if (!isExtra && ratingLevel > 0) return 2;
+        return 3;
+    }
     std::string termsCsv() const;
 };
 

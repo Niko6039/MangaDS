@@ -250,6 +250,10 @@ class StoreHandler(BaseHTTPRequestHandler):
                 min_rating = max(0.0, float((qs.get("min_rating") or ["0"])[0]))
             except ValueError:
                 min_rating = 0.0
+            try:
+                max_rating = max(0.0, float((qs.get("max_rating") or ["0"])[0]))
+            except ValueError:
+                max_rating = 0.0
             sort_by = (qs.get("sort") or [""])[0].strip().lower()
             try:
                 page = max(1, int((qs.get("page") or ["1"])[0]))
@@ -262,6 +266,7 @@ class StoreHandler(BaseHTTPRequestHandler):
                 lang=req_lang,
                 genres=genres_list,
                 min_rating=min_rating,
+                max_rating=max_rating,
                 sort_by=sort_by,
             )
             lines = [f"OK {len(entries)} {page} {1 if has_next else 0}"]

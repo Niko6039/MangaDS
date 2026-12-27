@@ -361,6 +361,13 @@ def build_comic_info_xml(
         lines.append(f"  <AgeRating>{xe(meta.age_rating)}</AgeRating>")
     if meta and meta.status:
         lines.append(f"  <Status>{xe(meta.status)}</Status>")
+    if meta and meta.rating:
+        try:
+            rval = float(str(meta.rating).strip())
+            if rval > 0:
+                lines.append(f"  <CommunityRating>{rval:.2f}</CommunityRating>")
+        except ValueError:
+            pass
     if page_records:
         lines.append("  <Pages>")
         for idx, rec in enumerate(page_records):

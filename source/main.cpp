@@ -104,7 +104,7 @@ void keepAwake(bool on) { aptSetSleepAllowed(!on); }
 bool askText(const char* hint, const std::string& initial, std::string& out, bool digits) {
     static SwkbdState kb;
     char buf[256] = "";
-    swkbdInit(&kb, digits ? SWKBD_TYPE_NUMPAD : SWKBD_TYPE_NORMAL, 2, digits ? 5 : 60);
+    swkbdInit(&kb, digits ? SWKBD_TYPE_NUMPAD : SWKBD_TYPE_NORMAL, 2, digits ? 6 : 60);
     swkbdSetHintText(&kb, hint);
     swkbdSetInitialText(&kb, initial.c_str());
     swkbdSetValidation(&kb, SWKBD_NOTEMPTY_NOTBLANK, 0, 0);
