@@ -156,11 +156,29 @@ static void loadCover(uint64_t key, const std::string& path, bool large, Cover& 
     c.pixels.swap(large ? l : t);
 }
 
+static bool readCacheHeader(uint64_t key, Header& h) {
+    FILE* f = fopen(cacheFile(key).c_str(), "rb");
+    if (!f) return false;
+    h = {};
+    bool ok = fread(&h, sizeof h, 1, f) == 1 && h.magic == kMagic;
+    fclose(f);
+    h.author[sizeof(h.author) - 1] = '\0';
+    h.genres[sizeof(h.genres) - 1] = '\0';
+    return ok;
+}
+
 static FolderMeta loadFolderMeta(const std::string& folderPath) {
     FolderMeta out;
     std::string err;
     for (const Item& it : listFolder(folderPath)) {
         if (it.folder) continue;
+        Header h;
+        if (readCacheHeader(it.key, h)) {
+            out.totalPages += h.pages;
+            if (out.author.empty() && h.author[0]) out.author = h.author;
+            if (out.genres.empty() && h.genres[0]) out.genres = h.genres;
+            continue;
+        }
         Cbz book;
         if (!book.open(it.path, err)) continue;
         out.totalPages += (int)book.pageCount();
@@ -268,10 +286,13 @@ void Worker::clearQueue() {
 }
 
 void Worker::trim() {
+    const size_t maxReady = plat::console().smallMemory ? 80 : 160;
+    const int maxLarge = plat::console().smallMemory ? 8 : 14;
+    const size_t maxFolder = plat::console().smallMemory ? 32 : 64;
     int large = 0;
     for (auto& r : ready_) large += r.first.second;
-    if (ready_.size() > 400 || large > 24) ready_.clear();
-    if (folderReady_.size() > 120) folderReady_.clear();
+    if (ready_.size() > maxReady || large > maxLarge) ready_.clear();
+    if (folderReady_.size() > maxFolder) folderReady_.clear();
 }
 
 void Worker::startShrink(const std::vector<std::string>& paths, const ShrinkOptions& opt) {

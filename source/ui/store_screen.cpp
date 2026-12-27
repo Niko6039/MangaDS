@@ -31,7 +31,7 @@ const int kPanel = 168;
 const int kTabsY = 24, kTabsH = 24;
 const int kListY = 50, kRowH = 32, kRows = 5;
 const int kFootY = 210;
-const size_t kMaxCoverCache = 20;
+const size_t kMaxCoverCache = 10;
 const Color kInk = {18, 32, 42};
 
 std::string toLowerAscii(const std::string& s) {
@@ -331,6 +331,8 @@ private:
     bool sdDirty_ = false;
     bool sdMergedView_ = false;
     bool sdAutoPendingConnect_ = false;
+    bool directBootActive_ = false;
+    bool directBootFallbackTried_ = false;
     std::vector<StoreVol> vols_;
     int sel_ = 0, first_ = 0, savedSel_ = 0, savedFirst_ = 0;
     float wipe_ = 1.f;
@@ -387,6 +389,8 @@ private:
     int resCatPage_ = 1;
     bool resCatHasNext_ = false;
     std::vector<StoreItem> resItems_;
+    bool resCatSourcesDone_ = false;
+    std::vector<StoreSourceTab> resCatSources_;
     bool resItemDone_ = false;
     bool resSdCheckDone_ = false;
     bool resSdAutoInline_ = false;
@@ -428,10 +432,11 @@ Store::Store(App& app, bool nhentaiOnly) : Screen(app), nhentaiOnly_(nhentaiOnly
     } else {
         sources_ = {
             {"sd", i18n::kStoreTabSd},
-            {"all", i18n::kStoreTabAll},
             {"mangaworld", i18n::kStoreTabLocalized},
             {"mangadex", "MangaDex"},
+            {"all", i18n::kStoreTabAll},
         };
+        src_ = 1;
     }
 #ifdef __3DS__
     LightLock_Init(&lock_);
@@ -449,16 +454,24 @@ Store::Store(App& app, bool nhentaiOnly) : Screen(app), nhentaiOnly_(nhentaiOnly
             statusText_ = nhMode_ == NhMode::Auto ? i18n::kStoreFindingPc : i18n::kStoreConnectingPc;
             startConnect(host_.empty());
         }
+    } else if (!host_.empty()) {
+        connected_ = true;
+        directBootActive_ = true;
+        startCatalog(false);
     } else {
-        loadSdCatalog();
-        startConnect(host_.empty());
+        startConnect(true);
     }
 }
 
 Store::~Store() {
     stopNetThread();
+    covers_.clear();
+    coverOrder_.clear();
+    items_.clear();
+    vols_.clear();
     if (nhentaiOnly_) nh::cleanup();
     net::shutdown();
+    app.worker.trim();
 }
 
 void Store::startNetThread() {
@@ -765,14 +778,21 @@ void Store::runJob(const JobReq& req) {
         std::map<std::string, std::string> hdr;
         int status = 0;
         std::string err;
-        int catTimeout = net::isRemoteHost(h, p) ? 50000 : 20000;
+        int catTimeout = net::isRemoteHost(h, p) ? 65000 : 20000;
         bool ok = net::httpGet(h, p, path, body, hdr, status, err, catTimeout, 1u << 20);
         std::vector<StoreItem> parsed;
+        std::vector<StoreSourceTab> hdrSources;
+        bool hasHdrSources = false;
         int gotPage = req.page;
         bool gotNext = false;
         bool unauthorized = false;
         if (ok && status == 200) {
             parseCatalog(body, parsed, gotPage, gotNext);
+            auto hsIt = hdr.find(nhentaiOnly_ ? "x-store-extra-sources" : "x-store-sources");
+            if (hsIt != hdr.end() && !hsIt->second.empty()) {
+                hdrSources = parseSourcesSpec(hsIt->second, i18n::kStoreTabSd, i18n::kStoreTabAll, nhentaiOnly_);
+                hasHdrSources = hdrSources.size() > 1;
+            }
         } else if (ok) {
             unauthorized = (status == 401);
             err = unauthorized ? std::string(i18n::kStorePasswordRequired) : i18n::storeServerHttpErr(status);
@@ -795,6 +815,10 @@ void Store::runJob(const JobReq& req) {
         if (unauthorized) resUnauthorized_ = true;
         if (ok) {
             resItems_ = std::move(parsed);
+            if (hasHdrSources) {
+                resCatSourcesDone_ = true;
+                resCatSources_ = std::move(hdrSources);
+            }
             resErr_.clear();
         } else {
             resErr_ = err;
@@ -1289,7 +1313,10 @@ void Store::loadSdCatalog() {
         it.sdCoverPath = entry.coverPath;
         it.hasCover = !entry.coverPath.empty();
 
-        if (!entry.coverPath.empty()) {
+        const bool needXmlFilter = !filters_.terms.empty() ||
+                                   filters_.lang == "it" || filters_.lang == "en" || filters_.lang == "fr" ||
+                                   filters_.ratingLevel > 0;
+        if (needXmlFilter && !entry.coverPath.empty()) {
             Cbz book;
             std::string err;
             std::vector<uint8_t> infoRaw;
@@ -1383,14 +1410,6 @@ void Store::openSdItem(const StoreItem& it, bool keepSavedPos) {
     inDetail_ = true;
     statusText_ = countText((int)vols_.size(), i18n::kVolumeOne, i18n::kVolumeMany);
     syncCoverCache();
-    if (!keepSavedPos && !vols_.empty()) {
-        if (connected_ && (!nhentaiOnly_ || nhUsePc_)) {
-            startCheckSdMissing(vols_[0], true);
-        } else if (!(nhentaiOnly_ && nhMode_ == NhMode::DirectOnly)) {
-            sdAutoPendingConnect_ = true;
-            if (!busy_.load()) startConnect(host_.empty());
-        }
-    }
 }
 
 void Store::startCheckSdMissing(const StoreVol& vol, bool autoInline) {
@@ -1560,7 +1579,7 @@ int Store::listCount() const {
 }
 
 void Store::maybeLoadMore() {
-    if (inDetail_ || !hasNext_ || loadingMore_ || items_.empty() || items_.size() >= 2000) return;
+    if (inDetail_ || !hasNext_ || loadingMore_ || items_.empty() || items_.size() >= 200) return;
     if (sel_ >= (int)items_.size() - 2 || first_ + kRows >= (int)items_.size()) {
         startCatalog(true);
     }
@@ -1647,16 +1666,14 @@ void Store::syncCoverCache() {
         wipe_ = 0.f;
         requestCover(*it);
 #ifdef __3DS__
-        if (!inDetail_ && connected_) {
+        if (!inDetail_ && connected_ && !downloading_.load()) {
             S_LOCK();
             pendingCoverPrefetch_.clear();
-            for (int off = 1; off <= 3; off++) {
-                int idx = sel_ + off;
-                if (idx >= 0 && idx < (int)items_.size()) {
-                    const StoreItem& nx = items_[idx];
-                    if (nx.hasCover && !nx.id.empty() && !covers_.count(nx.id)) {
-                        pendingCoverPrefetch_.push_back(nx.id);
-                    }
+            int idx = sel_ + 1;
+            if (idx >= 0 && idx < (int)items_.size()) {
+                const StoreItem& nx = items_[idx];
+                if (nx.hasCover && !nx.id.empty() && !covers_.count(nx.id)) {
+                    pendingCoverPrefetch_.push_back(nx.id);
                 }
             }
             S_UNLOCK();
@@ -2299,11 +2316,12 @@ int Store::update(const Input& in) {
 
     // Drain async results from the network thread.
     if (hasResult_.exchange(false)) {
-        bool cDone, cOk, cNeedsAuth, catDone, catAppend, catHasNext, itDone, sdCheckDone, sdAutoInl, covDone, dlDone, dlOk, tBad, unauth;
+        bool cDone, cOk, cNeedsAuth, catDone, catAppend, catHasNext, catSrcDone, itDone, sdCheckDone, sdAutoInl, covDone, dlDone, dlOk, tBad, unauth;
         std::string h, err, st, toast, covId, dlVid, sdOrigId;
         int p = kDefaultPort, catPage = 1;
         std::vector<StoreSourceTab> newSources;
         std::vector<StoreSourceTab> newExtraSources;
+        std::vector<StoreSourceTab> newCatSources;
         std::vector<StoreItem> newItems;
         StoreItem newDetail;
         std::vector<StoreVol> newVols;
@@ -2321,6 +2339,8 @@ int Store::update(const Input& in) {
         unauth = resUnauthorized_; resUnauthorized_ = false;
         catDone = resCatDone_; resCatDone_ = false;
         catAppend = resCatAppend_; catPage = resCatPage_; catHasNext = resCatHasNext_;
+        catSrcDone = resCatSourcesDone_; resCatSourcesDone_ = false;
+        if (catSrcDone) newCatSources.swap(resCatSources_);
         if (catDone) newItems.swap(resItems_);
         itDone = resItemDone_; resItemDone_ = false;
         sdCheckDone = resSdCheckDone_; resSdCheckDone_ = false;
@@ -2415,15 +2435,36 @@ int Store::update(const Input& in) {
         }
         if (catDone) {
             loadingMore_ = false;
+            bool needFallbackReload = false;
+            if (catSrcDone && !newCatSources.empty()) {
+                std::string prevId = currentSrcId();
+                sources_ = std::move(newCatSources);
+                int matchedIdx = -1;
+                for (int i = 0; i < (int)sources_.size(); i++) {
+                    if (sources_[i].id == prevId) { matchedIdx = i; break; }
+                }
+                if (matchedIdx >= 0) {
+                    src_ = matchedIdx;
+                } else {
+                    src_ = std::min(1, (int)sources_.size() - 1);
+                    if (err.empty() && newItems.empty() && src_ > 0) needFallbackReload = true;
+                }
+                int vis = std::min(4, (int)sources_.size());
+                if (src_ < tabOffset_) tabOffset_ = src_;
+                if (src_ >= tabOffset_ + vis) tabOffset_ = src_ - vis + 1;
+                tabOffset_ = std::max(0, std::min(tabOffset_, std::max(0, (int)sources_.size() - vis)));
+            }
             if (err.empty()) {
+                connected_ = true;
+                directBootActive_ = false;
                 page_ = catPage;
-                hasNext_ = catHasNext && items_.size() < 2000;
+                hasNext_ = catHasNext && items_.size() < 200;
                 if (catAppend) {
                     std::map<std::string, bool> seen;
                     for (const auto& ex : items_) seen[ex.id] = true;
                     int added = 0;
                     for (auto& ni : newItems) {
-                        if (!seen.count(ni.id) && items_.size() < 2000) {
+                        if (!seen.count(ni.id) && items_.size() < 200) {
                             seen[ni.id] = true;
                             items_.push_back(std::move(ni));
                             added++;
@@ -2441,14 +2482,22 @@ int Store::update(const Input& in) {
                                              : ("\"" + query_ + "\" \xc2\xb7 " + countLabel);
                 errText_.clear();
                 syncCoverCache();
+                if (needFallbackReload) startCatalog(false);
             } else if (nhentaiOnly_ && nhUsePc_ && nhMode_ == NhMode::Auto && !unauth) {
                 switchNhBackend(false, true, i18n::kStorePcDroppedDirect);
+            } else if (!unauth && directBootActive_ && !directBootFallbackTried_ && !nhentaiOnly_ && !net::isRemoteHost(host_, port_)) {
+                directBootActive_ = false;
+                directBootFallbackTried_ = true;
+                startConnect(true);
             } else {
+                if (!unauth && directBootActive_) connected_ = false;
+                directBootActive_ = false;
                 if (!catAppend) {
                     items_.clear();
                     errText_ = err;
                 }
-                statusText_ = catAppend ? (host_ + " \xc2\xb7 " + std::to_string(items_.size())) : std::string(i18n::kStoreError);
+                statusText_ = catAppend ? (host_ + " \xc2\xb7 " + std::to_string(items_.size()))
+                                        : (connected_ ? std::string(i18n::kStoreError) : std::string(i18n::kStoreOffline));
             }
             dirty |= kBoth;
         }
@@ -2730,13 +2779,11 @@ void Store::drawTop(Canvas& top) {
         return;
     }
 
+    const Cover* sdCov = !it->sdCoverPath.empty() ? app.worker.cover(it->sdKey, it->sdCoverPath) : nullptr;
     auto drawCover = [&](const std::string& cid, int edge) {
-        if (!it->sdCoverPath.empty() && cid == it->id) {
-            const Cover* c = app.worker.cover(it->sdKey, it->sdCoverPath);
-            if (c && !c->bad && c->pixels.size() == (size_t)kCoverW * kCoverH) {
-                top.slantImage(edge, kCoverW, kCoverH, c->pixels.data());
-                return;
-            }
+        if (sdCov && cid == it->id && !sdCov->bad && sdCov->pixels.size() == (size_t)kCoverW * kCoverH) {
+            top.slantImage(edge, kCoverW, kCoverH, sdCov->pixels.data());
+            return;
         }
         auto cit = covers_.find(cid);
         if (cit != covers_.end() && cit->second.ok && cit->second.pixels.size() == (size_t)kCoverW * kCoverH) {
@@ -2768,9 +2815,10 @@ void Store::drawTop(Canvas& top) {
     }
 
     // Generi (genres)
-    if (!it->genres.empty()) {
+    const std::string& dispGenres = !it->genres.empty() ? it->genres : (sdCov ? sdCov->genres : it->genres);
+    if (!dispGenres.empty()) {
         y += 2;
-        for (const auto& l : wrapText(bodyFont, it->genres, w, 2)) {
+        for (const auto& l : wrapText(bodyFont, dispGenres, w, 2)) {
             top.text(bodyFont, x, y, l, t.accent);
             y += 16;
         }

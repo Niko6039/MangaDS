@@ -54,11 +54,15 @@ static std::map<std::string, std::string> g_dnsCache;
 static std::map<std::string, Detail> g_detailCache;
 
 static void nhLog(const std::string& line) {
+#ifdef MANGADS_DEBUG_LOG
     std::string p = std::string(plat::kDataDir) + "/nh_debug.log";
     FILE* f = fopen(p.c_str(), "a");
     if (!f) return;
     fprintf(f, "%s\n", line.c_str());
     fclose(f);
+#else
+    (void)line;
+#endif
 }
 
 void logLine(const std::string& line) { nhLog(line); }

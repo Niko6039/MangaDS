@@ -188,6 +188,15 @@ class StoreHandler(BaseHTTPRequestHandler):
             )
         self._send_text("\n".join(lines) + "\n")
 
+    @staticmethod
+    def _sources_headers(backend: StoreBackend) -> Dict[str, str]:
+        active = backend.active_sources()
+        extra_active = backend.extra_sources() if hasattr(backend, "extra_sources") else [("nhentai", "nHentai")]
+        return {
+            "X-Store-Sources": ",".join(f"{sid}:{lbl}" for sid, lbl in active),
+            "X-Store-Extra-Sources": ",".join(f"{sid}:{lbl}" for sid, lbl in extra_active),
+        }
+
     def do_GET(self) -> None:
         backend = self.backend
         assert backend is not None
@@ -272,9 +281,9 @@ class StoreHandler(BaseHTTPRequestHandler):
             lines = [f"OK {len(entries)} {page} {1 if has_next else 0}"]
             for e in entries:
                 lines.append(format_item(e))
-            if src != "local" and entries:
-                backend.warm_covers_async(entries, limit=6)
-            self._send_text("\n".join(lines) + "\n")
+            if src != "local" and entries and not getattr(backend, "cloud_mode", False):
+                backend.warm_covers_async(entries, limit=2)
+            self._send_text("\n".join(lines) + "\n", 200, extra_headers=self._sources_headers(backend))
             return
 
         if path == "/suggest":

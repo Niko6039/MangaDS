@@ -103,6 +103,7 @@ std::string defaultStorePassword();
 std::string defaultStoreUrl();
 std::string defaultExtraPin();
 std::string withPw(const std::string& path, const std::string& pw);
+std::vector<StoreSourceTab> parseSourcesSpec(const std::string& spec, const char* sdLabel, const char* allLabel, bool skipExtra = false);
 std::vector<StoreSourceTab> parsePingSources(const std::string& pingBody, const char* sdLabel, const char* allLabel);
 std::vector<StoreSourceTab> parsePingExtraSources(const std::string& pingBody, const char* sdLabel);
 void loadStoreCfg(std::string& host, int& port, NhMode& nhMode, std::string& password);

@@ -38,7 +38,7 @@ APP_AUTHOR	:=	MangaDS
 ICON		:=	assets/icon.png
 BUILD		:=	build
 SOURCES		:=	source source/core source/ui
-DATA		:=	data
+DATA		:=	
 INCLUDES	:=	include
 GRAPHICS	:=	gfx
 GFXBUILD	:=	$(BUILD)
@@ -95,7 +95,7 @@ CFLAGS	+=	$(INCLUDE) -D__3DS__ $(LANG_DEF) $(PW_DEF) $(URL_DEF) $(PIN_DEF)
 CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++17
 
 ASFLAGS	:=	-g $(ARCH)
-LDFLAGS	=	-specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
+LDFLAGS	=	-specs=3dsx.specs -Wl,--gc-sections -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 
 LIBS	:= -ljpeg -lpng -lwebpdecoder -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz -lctru -lm
 

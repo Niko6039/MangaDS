@@ -311,15 +311,27 @@ void Canvas::dot(int cx, int cy, int size, Color c) {
 }
 
 void Canvas::halftone(Rect r, Color c) {
-    Rect old = clip_, area = r;
-    if (!cut(area)) return;
-    clip_ = area;
-    for (int row = 0; w_ && row * 5 < r.h + 5; row++)
-        for (int x = row & 1 ? 5 : 0; x < r.w + 5; x += 10) {
-            int y = row * 5;
-            dot(r.x + x, r.y + y, (x + y) * 8 / (r.w + r.h), c);
+    Rect area = r;
+    if (!w_ || r.w <= 0 || r.h <= 0 || !cut(area)) return;
+    const int span = std::max(1, r.w + r.h);
+    for (int row = 0; row * 6 < r.h + 6; row++) {
+        const int cy = r.y + row * 6;
+        if (cy + 1 < area.y || cy - 1 >= area.y + area.h) continue;
+        for (int col = (row & 1) ? 5 : 0; col < r.w + 6; col += 10) {
+            const int cx = r.x + col;
+            if (cx + 1 < area.x || cx - 1 >= area.x + area.w) continue;
+            const int lvl = (col + row * 6) * 8 / span;
+            if (lvl <= 0) continue;
+            const int alpha = lvl >= 6 ? 190 : 100 + lvl * 15;
+            const int rad = lvl >= 5 ? 1 : 0;
+            const int x0 = std::max(area.x, cx - rad), x1 = std::min(area.x + area.w - 1, cx + rad);
+            const int y0 = std::max(area.y, cy - rad), y1 = std::min(area.y + area.h - 1, cy + rad);
+            for (int x = x0; x <= x1; x++) {
+                uint8_t* p = at(x, y1);
+                for (int y = y0; y <= y1; y++, p += 3) mix(p, c, alpha);
+            }
         }
-    clip_ = old;
+    }
 }
 
 void Canvas::slantImage(int edge, int w, int h, const uint16_t* px) {

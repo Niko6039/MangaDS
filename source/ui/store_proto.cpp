@@ -354,9 +354,33 @@ std::string withPw(const std::string& path, const std::string& pw) {
     return path + sep + "pw=" + net::urlEncode(pw);
 }
 
-std::vector<StoreSourceTab> parsePingSources(const std::string& pingBody, const char* sdLabel, const char* allLabel) {
+std::vector<StoreSourceTab> parseSourcesSpec(const std::string& spec, const char* sdLabel, const char* allLabel,
+                                           bool skipExtra) {
     std::vector<StoreSourceTab> out;
     out.push_back({"sd", sdLabel ? sdLabel : "SD"});
+    if (spec.empty()) return out;
+    size_t cur = 0;
+    while (cur < spec.size()) {
+        size_t comma = spec.find(',', cur);
+        std::string tok = (comma == std::string::npos) ? spec.substr(cur) : spec.substr(cur, comma - cur);
+        size_t col = tok.find(':');
+        if (col != std::string::npos && col > 0) {
+            std::string sid = tok.substr(0, col);
+            std::string lbl = tok.substr(col + 1);
+            if (skipExtra && (sid == "extra" || sid == "all")) {
+                // ignored in extra sources list
+            } else {
+                if (sid == "all" && allLabel) lbl = allLabel;
+                if (!lbl.empty()) out.push_back({sid, lbl});
+            }
+        }
+        if (comma == std::string::npos) break;
+        cur = comma + 1;
+    }
+    return out;
+}
+
+std::vector<StoreSourceTab> parsePingSources(const std::string& pingBody, const char* sdLabel, const char* allLabel) {
     size_t curLine = 0;
     std::string spec;
     while (curLine < pingBody.size()) {
@@ -369,27 +393,10 @@ std::vector<StoreSourceTab> parsePingSources(const std::string& pingBody, const 
         if (nl == std::string::npos) break;
         curLine = nl + 1;
     }
-    if (spec.empty()) return out;
-    size_t cur = 0;
-    while (cur < spec.size()) {
-        size_t comma = spec.find(',', cur);
-        std::string tok = (comma == std::string::npos) ? spec.substr(cur) : spec.substr(cur, comma - cur);
-        size_t col = tok.find(':');
-        if (col != std::string::npos && col > 0) {
-            std::string sid = tok.substr(0, col);
-            std::string lbl = tok.substr(col + 1);
-            if (sid == "all" && allLabel) lbl = allLabel;
-            if (!lbl.empty()) out.push_back({sid, lbl});
-        }
-        if (comma == std::string::npos) break;
-        cur = comma + 1;
-    }
-    return out;
+    return parseSourcesSpec(spec, sdLabel, allLabel, false);
 }
 
 std::vector<StoreSourceTab> parsePingExtraSources(const std::string& pingBody, const char* sdLabel) {
-    std::vector<StoreSourceTab> out;
-    out.push_back({"sd", sdLabel ? sdLabel : "SD"});
     size_t curLine = 0;
     std::string spec;
     while (curLine < pingBody.size()) {
@@ -402,23 +409,7 @@ std::vector<StoreSourceTab> parsePingExtraSources(const std::string& pingBody, c
         if (nl == std::string::npos) break;
         curLine = nl + 1;
     }
-    if (spec.empty()) return out;
-    size_t cur = 0;
-    while (cur < spec.size()) {
-        size_t comma = spec.find(',', cur);
-        std::string tok = (comma == std::string::npos) ? spec.substr(cur) : spec.substr(cur, comma - cur);
-        size_t col = tok.find(':');
-        if (col != std::string::npos && col > 0) {
-            std::string sid = tok.substr(0, col);
-            std::string lbl = tok.substr(col + 1);
-            if (sid != "extra" && sid != "all" && !lbl.empty()) {
-                out.push_back({sid, lbl});
-            }
-        }
-        if (comma == std::string::npos) break;
-        cur = comma + 1;
-    }
-    return out;
+    return parseSourcesSpec(spec, sdLabel, nullptr, true);
 }
 
 std::string xmlTag(const std::string& xml, const char* tag) {
@@ -479,11 +470,15 @@ void parseCatalog(const std::vector<uint8_t>& body, std::vector<StoreItem>& out,
 }
 
 void logStore(const std::string& line) {
+#ifdef MANGADS_DEBUG_LOG
     std::string p = std::string(plat::kDataDir) + "/store_debug.log";
     FILE* f = fopen(p.c_str(), "a");
     if (!f) return;
     fprintf(f, "%s\n", line.c_str());
     fclose(f);
+#else
+    (void)line;
+#endif
 }
 
 bool parseItemDetail(const std::vector<uint8_t>& body, StoreItem& outItem, std::vector<StoreVol>& outVols) {

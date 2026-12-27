@@ -198,8 +198,33 @@ class StoreBackend:
         self._active_downloads = 0
         self._config_mtime: int = CONFIG_PATH.stat().st_mtime_ns if CONFIG_PATH.is_file() else 0
         self._pw_txt_sig: Tuple[Tuple[str, int], ...] = self._pw_txt_signature()
+        self._cat_cache_lock = threading.Lock()
+        self._cat_cache: Dict[Tuple[Any, ...], Tuple[float, List[MangaEntry], bool]] = {}
+        self._cat_cache_ttl = 180.0
 
         self.rescan_local()
+
+    def invalidate_catalog_cache(self) -> None:
+        with self._cat_cache_lock:
+            self._cat_cache.clear()
+
+    def prewarm_default_catalogs(self) -> None:
+        """Pre-popola in background i cataloghi iniziali per risposte <5ms al primo accesso 3DS."""
+        try:
+            default_lang = (self.cfg.get("store_lang") or "it").lower()
+            targets: List[Tuple[str, Optional[str]]] = []
+            if self.cfg.get("enable_mangaworld", True):
+                targets.append(("mangaworld", default_lang))
+            elif self.cfg.get("enable_mangadex", True):
+                targets.append(("mangadex", default_lang))
+            targets.append(("nhentai", ""))
+            for src_id, lg in targets:
+                try:
+                    self.catalog(src_id, "", page=1, lang=lg)
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
     def _load_md_hosted_cache(self) -> Dict[str, int]:
         if not self.md_hosted_path.is_file():
@@ -314,6 +339,7 @@ class StoreBackend:
                 pass
         apply_runtime_env_overrides(self.cfg)
         self.pinned_urls = self._load_pinned()
+        self.invalidate_catalog_cache()
 
     def _enabled_localized_sites(self) -> set:
         sites = _merge_enabled_sites(self.cfg.get("enabled_sites"))
@@ -364,6 +390,7 @@ class StoreBackend:
                 self.local_ids.append(entry.id)
             for v in entry.volumes:
                 self.volumes[v.id] = v
+        self.invalidate_catalog_cache()
         return True, entry.title
 
     def _fetch_url_entry(self, url: str) -> Optional[MangaEntry]:
@@ -483,6 +510,7 @@ class StoreBackend:
         # Carica URL fissati in background (non blocca avvio)
         if self.pinned_urls:
             threading.Thread(target=self._refresh_pinned, daemon=True).start()
+        self.invalidate_catalog_cache()
         return len(ordered_ids)
 
     def _refresh_pinned(self) -> None:
@@ -799,8 +827,8 @@ class StoreBackend:
         qkey = f"{query.strip().lower()}|{'/'.join(allowed_langs)}|{'/'.join(tag_uuids)}|{sort_by}|{min_rating}"
         raw_offset = 0 if page == 1 else self.md_page_cursor.get((qkey, page - 1), (page - 1) * 25)
         raw_batch_size = 25
-        target_valid = 15
-        max_batches = 4
+        target_valid = 12
+        max_batches = 2 if page == 1 else 3
         t_start = time.monotonic()
 
         entries: List[MangaEntry] = []
@@ -896,7 +924,7 @@ class StoreBackend:
                     self.items[e.id] = e
                     entries.append(e)
 
-            if len(entries) >= target_valid or raw_offset >= total or (time.monotonic() - t_start) >= 8.5:
+            if len(entries) >= target_valid or raw_offset >= total or (time.monotonic() - t_start) >= 4.0:
                 break
 
         if cache_dirty:
@@ -1762,11 +1790,7 @@ class StoreBackend:
     def active_sources(self) -> List[Tuple[str, str]]:
         """Restituisce le sorgenti dello Store manga regolare abilitate secondo store_config.json."""
         self._maybe_reload_config()
-        out: List[Tuple[str, str]] = [("all", "Tutti")]
-        with self.lock:
-            has_local = bool(self.local_ids)
-        if has_local:
-            out.append(("local", "PC/Fissati"))
+        out: List[Tuple[str, str]] = []
         if self.cfg.get("enable_mangaworld", True):
             out.append(("mangaworld", "MangaWorld"))
         if self.cfg.get("enable_mangadex", True):
@@ -1777,6 +1801,11 @@ class StoreBackend:
                 if site_name in enabled_sites:
                     label = multi_sources.SOURCE_LABELS.get(site_name, site_name)
                     out.append((site_name.lower(), label))
+        with self.lock:
+            has_local = bool(self.local_ids)
+        if has_local:
+            out.append(("local", "PC/Fissati"))
+        out.append(("all", "Tutti"))
         return out
 
     def extra_sources(self) -> List[Tuple[str, str]]:
@@ -1944,11 +1973,44 @@ class StoreBackend:
         sort_by: str = "",
     ) -> Tuple[List[MangaEntry], bool]:
         self._maybe_reload_config()
-        src = (src or "all").lower()
+        src = (src or "mangaworld").lower()
         q = (query or "").strip()
-        ql = q.lower()
         page = max(1, page)
         raw_lang = (lang or self.cfg.get("store_lang") or "it").lower()
+        if src == "local" or page > 2:
+            return self._catalog_uncached(
+                src, q, page=page, raw_lang=raw_lang, lang=lang, genres=genres, min_rating=min_rating, sort_by=sort_by
+            )
+        norm_genres = tuple(sorted(g.strip().lower() for g in (genres or []) if g.strip()))
+        cache_key = (src, q.lower(), page, raw_lang, norm_genres, round(float(min_rating), 2), (sort_by or "").lower())
+        now = time.monotonic()
+        with self._cat_cache_lock:
+            hit = self._cat_cache.get(cache_key)
+            if hit is not None and (now - hit[0]) < self._cat_cache_ttl:
+                return list(hit[1]), hit[2]
+        entries, has_next = self._catalog_uncached(
+            src, q, page=page, raw_lang=raw_lang, lang=lang, genres=genres, min_rating=min_rating, sort_by=sort_by
+        )
+        if entries:
+            with self._cat_cache_lock:
+                if len(self._cat_cache) >= 64:
+                    oldest = min(self._cat_cache.items(), key=lambda kv: kv[1][0])[0]
+                    self._cat_cache.pop(oldest, None)
+                self._cat_cache[cache_key] = (now, list(entries), bool(has_next))
+        return entries, has_next
+
+    def _catalog_uncached(
+        self,
+        src: str,
+        q: str,
+        page: int = 1,
+        raw_lang: str = "it",
+        lang: Optional[str] = None,
+        genres: Optional[List[str]] = None,
+        min_rating: float = 0.0,
+        sort_by: str = "",
+    ) -> Tuple[List[MangaEntry], bool]:
+        ql = q.lower()
         active_lang = raw_lang if raw_lang in ("it", "en", "fr", "all") else "it"
         out: List[MangaEntry] = []
 
@@ -2746,6 +2808,7 @@ def main() -> None:
         print(f"\n[ERRORE] Impossibile aprire la porta {port}: {exc}")
         print("[INFO] Chiudi eventuali altre finestre/istanze di MangaDS_Store.exe gia' aperte e riprova.")
         sys.exit(1)
+    threading.Thread(target=BACKEND.prewarm_default_catalogs, daemon=True).start()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

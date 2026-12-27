@@ -261,6 +261,7 @@ static void onSystemEvent(APT_HookType hook, void* app) {
 static size_t freeHeap() { return (size_t)mallinfo().fordblks + (size_t)(fake_heap_end - (char*)sbrk(0)); }
 
 static void startLog(const App& app) {
+#ifdef MANGADS_DEBUG_LOG
     FILE* f = fopen("sdmc:/3ds/MangaDS/timings.csv", "w");
     if (!f) return;
     fprintf(f, "# %s, %s mode, app_memory_kb=%lu\n", plat::console().name,
@@ -268,6 +269,9 @@ static void startLog(const App& app) {
             (unsigned long)(osGetMemRegionSize(MEMREGION_APPLICATION) / 1024));
     fprintf(f, "book,page,kind,src_w,src_h,kb,read_ms,decode_ms,made,error\n");
     fclose(f);
+#else
+    (void)app;
+#endif
 }
 
 // The Circle Pad's direction bits sit 24 places above the D-pad's.

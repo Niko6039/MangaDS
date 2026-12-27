@@ -30,6 +30,10 @@ public:
           dir_(rootDir_) {
         refresh("");
     }
+    ~Library() override {
+        app.worker.clearQueue();
+        app.worker.trim();
+    }
     int update(const Input& in) override;
     void draw(Canvas& top, Canvas& bottom) override;
     bool music() const override { return true; }

@@ -149,10 +149,15 @@ bool Pages::work() {
 }
 
 void Pages::log(const PageKey& k, const PageImage& p) const {
+#ifdef MANGADS_DEBUG_LOG
     std::string path = std::string(plat::kDataDir) + "/timings.csv";
     FILE* f = fopen(path.c_str(), "a");
     if (!f) return;
     fprintf(f, "%08x,%d,%s,%d,%d,%d,%d,%d,%dx%d,%s\n", (unsigned)id_, k.page + 1, p.info.kind, p.info.srcW,
             p.info.srcH, p.kb, p.readMs, p.decodeMs, p.image.w, p.image.h, p.err.c_str());
     fclose(f);
+#else
+    (void)k;
+    (void)p;
+#endif
 }
