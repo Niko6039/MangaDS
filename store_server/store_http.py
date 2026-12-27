@@ -7,9 +7,10 @@ import html as html_lib
 import socket
 import time
 import urllib.parse
+import zlib
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler
-from typing import Any, Dict, List, Optional, Tuple, Type
+from typing import Any, Dict, List, Optional, Tuple, Type, Union
 
 from store_common import MangaEntry, clean_field, get_lan_ip
 
@@ -35,6 +36,15 @@ def format_item(e: MangaEntry) -> str:
 
 class StoreHandler(BaseHTTPRequestHandler):
     backend: Any = None
+    protocol_version = "HTTP/1.1"
+
+    def setup(self) -> None:
+        super().setup()
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 262144)
+        except OSError:
+            pass
 
     def log_message(self, fmt: str, *args: Any) -> None:
         print(f"[HTTP] {self.client_address[0]} {fmt % args}")
@@ -45,6 +55,59 @@ class StoreHandler(BaseHTTPRequestHandler):
         except (ConnectionResetError, BrokenPipeError, TimeoutError):
             print(f"[HTTP] {self.client_address[0]} connessione chiusa dal client")
 
+    def _should_keep_alive(self) -> bool:
+        raw = (self.headers.get("Connection") or "").lower()
+        tokens = {t.strip() for t in raw.split(",") if t.strip()}
+        if "close" in tokens:
+            return False
+        if self.request_version == "HTTP/1.0":
+            return "keep-alive" in tokens
+        return True
+
+    def _apply_conn_header(self, force_close: bool = False) -> None:
+        keep = (not force_close) and self._should_keep_alive()
+        self.close_connection = not keep
+        self.send_header("Connection", "keep-alive" if keep else "close")
+
+    def _accepts_gzip(self) -> bool:
+        ae = (self.headers.get("Accept-Encoding") or "").lower()
+        return "gzip" in ae
+
+    @staticmethod
+    def _parse_range_header(range_hdr: str, total_size: int) -> Optional[Union[Tuple[int, int], str]]:
+        if not range_hdr or total_size <= 0:
+            return None
+        spec = range_hdr.strip()
+        if not spec.lower().startswith("bytes="):
+            return None
+        val = spec[6:].strip()
+        if not val or "," in val or "-" not in val:
+            return None
+        s_part, e_part = val.split("-", 1)
+        s_part = s_part.strip()
+        e_part = e_part.strip()
+        if not s_part:
+            if not e_part.isdigit():
+                return None
+            suffix = int(e_part)
+            if suffix <= 0:
+                return "unsatisfiable"
+            start = max(0, total_size - suffix)
+            return start, total_size - 1
+        if not s_part.isdigit():
+            return None
+        start = int(s_part)
+        if start >= total_size:
+            return "unsatisfiable"
+        if not e_part:
+            return start, total_size - 1
+        if not e_part.isdigit():
+            return None
+        end = min(int(e_part), total_size - 1)
+        if start > end:
+            return "unsatisfiable"
+        return start, end
+
     def _send_text(
         self,
         text: str,
@@ -53,13 +116,22 @@ class StoreHandler(BaseHTTPRequestHandler):
         extra_headers: Optional[Dict[str, str]] = None,
     ) -> None:
         data = text.encode("utf-8")
+        gzipped = False
+        if len(data) >= 512 and self._accepts_gzip():
+            gz = zlib.compress(data, level=4, wbits=31)
+            if len(gz) < len(data):
+                data = gz
+                gzipped = True
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
+        if gzipped:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         if extra_headers:
             for hk, hv in extra_headers.items():
                 self.send_header(hk, hv)
-        self.send_header("Connection", "close")
+        self._apply_conn_header()
         self.end_headers()
         self.wfile.write(data)
 
@@ -252,13 +324,15 @@ class StoreHandler(BaseHTTPRequestHandler):
             if not jpg:
                 self.send_response(404)
                 self.send_header("Content-Length", "0")
-                self.send_header("Connection", "close")
+                self.send_header("Cache-Control", "no-store")
+                self._apply_conn_header()
                 self.end_headers()
                 return
             self.send_response(200)
             self.send_header("Content-Type", "image/jpeg")
             self.send_header("Content-Length", str(len(jpg)))
-            self.send_header("Connection", "close")
+            self.send_header("Cache-Control", "public, max-age=86400")
+            self._apply_conn_header()
             self.end_headers()
             self.wfile.write(jpg)
             return
@@ -295,22 +369,49 @@ class StoreHandler(BaseHTTPRequestHandler):
                 self._send_text(f"ERR {clean_field(job.msg or 'File non pronto', 120)}\n", 409)
                 return
             size = job.path.stat().st_size
-            self.send_response(200)
+            range_res = self._parse_range_header(self.headers.get("Range") or "", size)
+            if range_res == "unsatisfiable":
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.send_header("Accept-Ranges", "bytes")
+                self._apply_conn_header()
+                self.end_headers()
+                return
+            if isinstance(range_res, tuple):
+                start, end = range_res
+                length = end - start + 1
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            else:
+                start = 0
+                length = size
+                self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(size))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(length))
             self.send_header("X-Folder", urllib.parse.quote(job.folder))
             self.send_header("X-Filename", urllib.parse.quote(job.filename))
-            self.send_header("Connection", "close")
+            self._apply_conn_header()
             self.end_headers()
+            if hasattr(backend, "begin_download_stream"):
+                backend.begin_download_stream()
             try:
+                remaining = length
                 with job.path.open("rb") as f:
-                    while True:
-                        chunk = f.read(262144)
+                    if start > 0:
+                        f.seek(start)
+                    while remaining > 0:
+                        chunk = f.read(min(524288, remaining))
                         if not chunk:
                             break
                         self.wfile.write(chunk)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+                        remaining -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                self.close_connection = True
+            finally:
+                if hasattr(backend, "end_download_stream"):
+                    backend.end_download_stream()
             return
 
         if path == "/":

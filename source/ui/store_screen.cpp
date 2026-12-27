@@ -370,6 +370,8 @@ private:
     std::atomic<bool> prepPhase_{false};
     uint64_t lastDlShown_ = 0;
     int lastPrepShown_ = -1;
+    bool lastPrepPhaseShown_ = false;
+    double lastDlDrawMs_ = 0.0;
 
     // Completed results handed back to UI thread (guarded by lock_)
     bool resConnDone_ = false, resConnOk_ = false, resConnNeedsAuth_ = false;
@@ -463,11 +465,16 @@ void Store::startNetThread() {
 #ifdef __3DS__
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    int dlCore = plat::console().isNew ? 2 : -2;
     thread_ = threadCreate([](void* arg) { ((Store*)arg)->threadMain(); }, this, 128 * 1024,
                            prio + 1, -2, false);
     threadRunning_ = (thread_ != nullptr);
     dlThread_ = threadCreate([](void* arg) { ((Store*)arg)->dlThreadMain(); }, this, 96 * 1024,
-                             prio + 2, -2, false);
+                             prio + 1, dlCore, false);
+    if (!dlThread_ && dlCore != -2) {
+        dlThread_ = threadCreate([](void* arg) { ((Store*)arg)->dlThreadMain(); }, this, 96 * 1024,
+                                 prio + 1, -2, false);
+    }
     dlThreadRunning_ = (dlThread_ != nullptr);
 #endif
 }
@@ -525,16 +532,17 @@ void Store::threadMain() {
             S_UNLOCK();
             break;
         }
+        bool deferBg = downloading_.load() && net::isRemoteHost(host_, port_);
         if (pendingMain_.kind != JobKind::None) {
             req = pendingMain_;
             pendingMain_.kind = JobKind::None;
-        } else if (!pendingPrefetch_.empty()) {
+        } else if (!pendingPrefetch_.empty() && !deferBg) {
             prefetchId = pendingPrefetch_.front();
             pendingPrefetch_.pop_front();
         } else if (!pendingCover_.empty() && !resCoverDone_) {
             covId = pendingCover_;
             pendingCover_.clear();
-        } else if (!pendingCoverPrefetch_.empty() && !resCoverDone_) {
+        } else if (!pendingCoverPrefetch_.empty() && !resCoverDone_ && !deferBg) {
             covId = pendingCoverPrefetch_.front();
             pendingCoverPrefetch_.pop_front();
         }
@@ -1158,6 +1166,9 @@ void Store::runDownload(const StoreVol& vol) {
     resToastBad_ = !ok;
     S_UNLOCK();
     hasResult_ = true;
+#ifdef __3DS__
+    LightEvent_Signal(&wake_);
+#endif
 }
 
 const char* Store::nhModeLabel() const {
@@ -2594,10 +2605,18 @@ int Store::update(const Input& in) {
     if (downloading_.load()) {
         uint64_t cur = dlDone_.load();
         int pr = prepDone_.load();
-        if (cur != lastDlShown_ || pr != lastPrepShown_) {
-            lastDlShown_ = cur;
-            lastPrepShown_ = pr;
-            dirty |= kBottom;
+        bool pph = prepPhase_.load();
+        if (cur != lastDlShown_ || pr != lastPrepShown_ || pph != lastPrepPhaseShown_) {
+            double now = plat::nowMs();
+            uint64_t tot = dlTotal_.load();
+            if (pph != lastPrepPhaseShown_ || now - lastDlDrawMs_ >= 200.0 ||
+                (tot > 0 && cur >= tot)) {
+                lastDlShown_ = cur;
+                lastPrepShown_ = pr;
+                lastPrepPhaseShown_ = pph;
+                lastDlDrawMs_ = now;
+                dirty |= kBottom;
+            }
         }
     }
 

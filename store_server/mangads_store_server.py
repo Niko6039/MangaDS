@@ -71,8 +71,10 @@ _merge_enabled_sites = merge_enabled_sites
 
 try:
     import requests
+    from requests.adapters import HTTPAdapter
     HAS_REQUESTS = True
 except ImportError:
+    HTTPAdapter = None  # type: ignore
     HAS_REQUESTS = False
 
 AGY_DIR = BASE_DIR.parent.parent
@@ -177,6 +179,10 @@ class StoreBackend:
         self.mw_scraper = MangaWorldScraper(timeout=25) if (HAS_MANGAWORLD and need_mw) else None
         self.session = requests.Session() if HAS_REQUESTS else None
         if self.session:
+            if HTTPAdapter is not None:
+                adapter = HTTPAdapter(pool_connections=20, pool_maxsize=20)
+                self.session.mount("https://", adapter)
+                self.session.mount("http://", adapter)
             self.session.headers.update({"User-Agent": "MangaDS-Store/1.0"})
         self.md_last_req = 0.0
         self.md_lock = threading.Lock()
@@ -187,6 +193,9 @@ class StoreBackend:
         self.cloud_mode = is_cloud_mode()
         self.prep_sem = threading.Semaphore(2)  # 2 slot con finestra RAM limitata (<512 MB anche in cloud)
         self._cover_warm_sem = threading.Semaphore(2)
+        self._cover_fail_cache: Dict[str, float] = {}
+        self._stream_lock = threading.Lock()
+        self._active_downloads = 0
         self._config_mtime: int = CONFIG_PATH.stat().st_mtime_ns if CONFIG_PATH.is_file() else 0
         self._pw_txt_sig: Tuple[Tuple[str, int], ...] = self._pw_txt_signature()
 
@@ -857,7 +866,7 @@ class StoreBackend:
                 return o, (cnt if was_cached else -(cnt + 1))
 
             checked: Dict[str, int] = {}
-            with ThreadPoolExecutor(max_workers=5) as ex:
+            with ThreadPoolExecutor(max_workers=8) as ex:
                 for o, val in ex.map(check_obj, cands):
                     mid = str(o["id"])
                     if val < 0:
@@ -2262,12 +2271,57 @@ class StoreBackend:
                 self._ms_load_chapters(e)
         return e
 
+    def begin_download_stream(self) -> None:
+        with self._stream_lock:
+            self._active_downloads += 1
+
+    def end_download_stream(self) -> None:
+        with self._stream_lock:
+            self._active_downloads = max(0, self._active_downloads - 1)
+
+    def has_active_downloads(self) -> bool:
+        with self._stream_lock:
+            return self._active_downloads > 0
+
+    def _fetch_image_bytes(self, img_url: str, referer: str = "", timeout: int = 15) -> Optional[bytes]:
+        if not (self.session and img_url):
+            return None
+        host = (urllib.parse.urlparse(img_url).netloc or "").lower()
+        if "mangadex.org" in host or "mangadex.network" in host:
+            # uploads.mangadex.org reindirizza a /edge/challenge con User-Agent browser/Referer finti
+            headers: Dict[str, str] = {
+                "User-Agent": "MangaDS-Store/1.0",
+                "Accept": "image/jpeg,image/png,image/*,*/*;q=0.8",
+            }
+        else:
+            headers = {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                "Accept": "image/webp,image/png,image/jpeg,image/*,*/*;q=0.8",
+            }
+            if referer:
+                headers["Referer"] = referer
+        try:
+            resp = self.session.get(img_url, headers=headers, timeout=timeout)
+            if not getattr(resp, "ok", False) or not resp.content:
+                return None
+            resp_hdrs = getattr(resp, "headers", None) or {}
+            ct = str(resp_hdrs.get("content-type") or "").lower()
+            if "text/html" in ct:
+                return None
+            return resp.content
+        except Exception:
+            return None
+
     def get_cover(self, eid: str, small: bool = False) -> Optional[bytes]:
         w, h = (THUMB_W, THUMB_H) if small else (COVER_W, COVER_H)
-        cache_file = self.covers_dir / f"{eid}_{w}x{h}.jpg"
+        cache_key = f"{eid}_{w}x{h}"
+        cache_file = self.covers_dir / f"{cache_key}.jpg"
         if cache_file.is_file():
             return cache_file.read_bytes()
         with self.lock:
+            fail_ts = self._cover_fail_cache.get(cache_key, 0.0)
+            if fail_ts and (time.monotonic() - fail_ts) < 60.0:
+                return None
             e = self.items.get(eid)
         if not e:
             return None
@@ -2286,24 +2340,18 @@ class StoreBackend:
             raw = e.cover_path.read_bytes()
         elif e.cover_cbz and e.cover_cbz.is_file():
             raw = extract_first_image(e.cover_cbz)
-        elif e.cover_url and self.session:
-            try:
-                headers = {
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-                }
-                if e.remote_url:
-                    headers["Referer"] = e.remote_url
-                resp = self.session.get(e.cover_url, headers=headers, timeout=15)
-                if resp.ok:
-                    raw = resp.content
-            except Exception:
-                raw = None
+        elif e.cover_url:
+            raw = self._fetch_image_bytes(e.cover_url, referer=e.remote_url or "", timeout=12)
         if not raw:
+            with self.lock:
+                self._cover_fail_cache[cache_key] = time.monotonic()
             return None
-        jpg = resize_cover_jpeg(raw, w, h)
+        jpg = resize_cover_jpeg(raw, w, h, fast_mode=self.cloud_mode)
         if jpg:
             cache_file.write_bytes(jpg)
+        else:
+            with self.lock:
+                self._cover_fail_cache[cache_key] = time.monotonic()
         return jpg
 
     def cancel_volume(self, vid: str) -> bool:
@@ -2317,12 +2365,17 @@ class StoreBackend:
             return True
 
     def warm_covers_async(self, entries: List[MangaEntry], limit: int = 6) -> None:
-        cands = [e.id for e in entries if e and e.has_cover() and e.source != "Locale"][:limit]
+        if self.has_active_downloads():
+            return
+        max_warm = min(limit, 3) if self.cloud_mode else limit
+        cands = [e.id for e in entries if e and e.has_cover() and e.source != "Locale"][:max_warm]
         if not cands:
             return
 
         def _worker() -> None:
             for eid in cands:
+                if self.has_active_downloads():
+                    break
                 cf = self.covers_dir / f"{eid}_{COVER_W}x{COVER_H}.jpg"
                 if cf.is_file():
                     continue
@@ -2470,23 +2523,20 @@ class StoreBackend:
                     if v.source == "mangadex" and cu.endswith(".256.jpg"):
                         expanded.append(cu[:-8])
                     expanded.append(cu)
-                cov_headers = {"Referer": v.referer or (meta.remote_url if meta else "")} if (v.referer or (meta and meta.remote_url)) else {}
+                cov_ref = v.referer or (meta.remote_url if meta else "")
                 for cu in expanded:
-                    try:
-                        cr = self.session.get(cu, headers=cov_headers, timeout=15)
-                        if cr.ok and cr.content:
-                            cov_items = prepare_page_images(
-                                cr.content,
-                                max_width=max_w,
-                                quality=qual,
-                                max_strip_height=0,
-                                fast_mode=self.cloud_mode,
-                            )
-                            if cov_items:
-                                cover_ext, cover_bytes, cover_w, cover_h = cov_items[0]
-                                break
-                    except Exception:
-                        continue
+                    raw_cov = self._fetch_image_bytes(cu, referer=cov_ref, timeout=12)
+                    if raw_cov:
+                        cov_items = prepare_page_images(
+                            raw_cov,
+                            max_width=max_w,
+                            quality=qual,
+                            max_strip_height=0,
+                            fast_mode=self.cloud_mode,
+                        )
+                        if cov_items:
+                            cover_ext, cover_bytes, cover_w, cover_h = cov_items[0]
+                            break
 
             job.total = total_pages
             job.done = 0
@@ -2598,6 +2648,9 @@ class StoreHTTPServer(ThreadingHTTPServer):
     """Server HTTP con bind esclusivo su Windows e reuse standard su container Linux."""
 
     allow_reuse_address = sys.platform != "win32"
+    daemon_threads = True
+    request_queue_size = 64
+    block_on_close = False
 
     def server_bind(self) -> None:
         if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):

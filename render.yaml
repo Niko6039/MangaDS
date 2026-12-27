@@ -3,6 +3,8 @@ services:
     name: mangads-store
     runtime: python
     plan: free
+    # Per nuovi deploy in Europa (~40 ms RTT dall'Italia): decommenta region: frankfurt
+    # region: frankfurt
     buildCommand: pip install --no-cache-dir -r store_server/requirements.txt
     startCommand: python -u store_server/mangads_store_server.py
     healthCheckPath: /ping

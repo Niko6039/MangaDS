@@ -29,7 +29,12 @@ _SAFE_STRIP_HARD_MAX_H = 12000
 _SAFE_STRIP_TARGET_MAX_H = 6400
 
 
-def resize_cover_jpeg(raw: bytes, w: int = COVER_W, h: int = COVER_H) -> Optional[bytes]:
+def resize_cover_jpeg(
+    raw: bytes,
+    w: int = COVER_W,
+    h: int = COVER_H,
+    fast_mode: bool = False,
+) -> Optional[bytes]:
     if not raw:
         return None
     if not HAS_PIL:
@@ -42,11 +47,12 @@ def resize_cover_jpeg(raw: bytes, w: int = COVER_W, h: int = COVER_H) -> Optiona
                 return None
             scale = max(w / sw, h / sh)
             nw, nh = max(w, int(round(sw * scale))), max(h, int(round(sh * scale)))
-            im = im.resize((nw, nh), Image.Resampling.LANCZOS)
+            resample = Image.Resampling.BILINEAR if fast_mode else Image.Resampling.LANCZOS
+            im = im.resize((nw, nh), resample)
             left = max(0, (nw - w) // 2)
             im = im.crop((left, 0, left + w, h))
             out = io.BytesIO()
-            im.save(out, format="JPEG", quality=60, optimize=True, progressive=False)
+            im.save(out, format="JPEG", quality=60, optimize=(not fast_mode), progressive=False)
             return out.getvalue()
     except Exception:
         return None
