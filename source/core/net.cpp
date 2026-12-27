@@ -15,11 +15,8 @@
 #include <curl/multi.h>
 #include <fcntl.h>
 #include <malloc.h>
-#include <mbedtls/ssl.h>
-#include <mbedtls/ssl_ciphersuites.h>
 #include <netdb.h>
 #include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -192,16 +189,21 @@ bool httpDownloadFile(const std::string&, int, const std::string&, const std::st
 }
 #else
 
+struct DnsCacheEntry {
+    std::string ip;
+    double cachedMs = 0.0;
+};
+
 static u32* g_socBuf = nullptr;
 static bool g_socReady = false;
 static bool g_curlReady = false;
 static CURLSH* g_curlShare = nullptr;
 static LightLock g_shareLocks[CURL_LOCK_DATA_LAST + 1];
 static std::vector<CURL*> g_curlPool;
+static std::map<std::string, DnsCacheEntry> g_dnsCache;
 static LightLock g_netLock;
 static bool g_netLockInit = false;
-static const u32 kSocBufPreferred = 0x80000;  // 512 KB for parallel transfers / wider TCP windows
-static const u32 kSocBufFallback = 0x40000;   // 256 KB safe fallback on memory-tight consoles
+static const u32 kSocBufSize = 0x40000;  // 256 KB page-aligned (proven stable on Old 3DS soc:u)
 
 static void curlShareLockCb(CURL*, curl_lock_data data, curl_lock_access, void*) {
     int idx = (int)data;
@@ -213,46 +215,6 @@ static void curlShareUnlockCb(CURL*, curl_lock_data data, void*) {
     if (idx >= 0 && idx <= CURL_LOCK_DATA_LAST) LightLock_Unlock(&g_shareLocks[idx]);
 }
 
-static void tuneSocket(int fd, int rcvBufBytes = 131072) {
-    if (fd < 0) return;
-    int nodelay = 1;
-    setsockopt(fd, SOL_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-    if (rcvBufBytes > 0) {
-        int rcv = rcvBufBytes;
-        if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv)) != 0 && rcvBufBytes > 65536) {
-            rcv = 65536;
-            setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
-        }
-    }
-}
-
-static int curlSockOptCb(void*, curl_socket_t curlfd, curlsocktype purpose) {
-    if (purpose == CURLSOCKTYPE_IPCXN) tuneSocket((int)curlfd, 131072);
-    return CURL_SOCKOPT_OK;
-}
-
-static const int kArm11FastCiphers[] = {
-    MBEDTLS_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-    MBEDTLS_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-    MBEDTLS_TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-    MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-    MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-    MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256,
-    MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256,
-    MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-    MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-    MBEDTLS_TLS_RSA_WITH_AES_128_GCM_SHA256,
-    MBEDTLS_TLS_RSA_WITH_AES_128_CBC_SHA256,
-    0,
-};
-
-static CURLcode curlSslCtxCb(CURL*, void* sslCtx, void*) {
-    if (sslCtx) {
-        mbedtls_ssl_conf_ciphersuites(static_cast<mbedtls_ssl_config*>(sslCtx), kArm11FastCiphers);
-    }
-    return CURLE_OK;
-}
-
 bool ensureInit(std::string& err) {
     if (!g_netLockInit) {
         LightLock_Init(&g_netLock);
@@ -261,23 +223,21 @@ bool ensureInit(std::string& err) {
     }
     LightLock_Lock(&g_netLock);
     if (!g_socReady) {
-        Result r = -1;
-        for (u32 sz : {kSocBufPreferred, kSocBufFallback}) {
-            u32* buf = (u32*)memalign(0x1000, sz);
-            if (!buf) continue;
-            r = socInit(buf, sz);
-            if (R_SUCCEEDED(r)) {
-                g_socBuf = buf;
-                g_socReady = true;
-                break;
-            }
-            free(buf);
+        u32* buf = (u32*)memalign(0x1000, kSocBufSize);
+        if (!buf) {
+            LightLock_Unlock(&g_netLock);
+            err = i18n::kErrNetMem;
+            return false;
         }
-        if (!g_socReady) {
+        Result r = socInit(buf, kSocBufSize);
+        if (R_FAILED(r)) {
+            free(buf);
             LightLock_Unlock(&g_netLock);
             err = i18n::kErrNetWifiSoc;
             return false;
         }
+        g_socBuf = buf;
+        g_socReady = true;
     }
     if (!g_curlReady) {
         if (curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK) {
@@ -303,6 +263,7 @@ void shutdown() {
         if (c) curl_easy_cleanup(c);
     }
     g_curlPool.clear();
+    g_dnsCache.clear();
     if (g_curlShare) {
         curl_share_cleanup(g_curlShare);
         g_curlShare = nullptr;
@@ -408,7 +369,6 @@ static int connectHost(const std::string& host, int port, int timeoutMs, std::st
         }
     }
     setNonBlock(fd, false);
-    tuneSocket(fd, 131072);
     return fd;
 }
 
@@ -590,19 +550,266 @@ static void releaseCurl(CURL* c, bool keepAlive) {
     if (!keep) curl_easy_cleanup(c);
 }
 
-static void applyTlsOpts(CURL* c) {
-    // Same 3DS homebrew mbedTLS 2.28.8 setting as nh_direct: TLS 1.2 encryption without
-    // strict RTC/system-CA checks that fail on unconfigured 3DS clocks. Force IPv4 + HTTP/1.1 + ChaCha20 priority.
+static std::string extractBareHost(const std::string& host) {
+    std::string h = stripScheme(trim(host));
+    size_t slash = h.find('/');
+    if (slash != std::string::npos) h = h.substr(0, slash);
+    size_t col = h.rfind(':');
+    if (col != std::string::npos) h = h.substr(0, col);
+    return trim(h);
+}
+
+static bool isValidIpv4Literal(const std::string& ip) {
+    struct in_addr a = {};
+    return inet_pton(AF_INET, ip.c_str(), &a) == 1;
+}
+
+static bool resolveUdpDns(const std::string& bareHost, const char* dnsIp, int timeoutMs,
+                          std::string& outIp) {
+    outIp.clear();
+    if (bareHost.empty() || bareHost.size() > 240) return false;
+
+    uint8_t pkt[300];
+    size_t pos = 0;
+    uint16_t txId = (uint16_t)(((uint32_t)plat::nowMs()) ^ 0x4D44u);
+    pkt[pos++] = (uint8_t)(txId >> 8);
+    pkt[pos++] = (uint8_t)(txId & 0xFF);
+    pkt[pos++] = 0x01;  // RD = 1
+    pkt[pos++] = 0x00;
+    pkt[pos++] = 0x00;
+    pkt[pos++] = 0x01;  // QDCOUNT = 1
+    pkt[pos++] = 0x00;
+    pkt[pos++] = 0x00;  // ANCOUNT = 0
+    pkt[pos++] = 0x00;
+    pkt[pos++] = 0x00;  // NSCOUNT = 0
+    pkt[pos++] = 0x00;
+    pkt[pos++] = 0x00;  // ARCOUNT = 0
+
+    size_t i = 0;
+    while (i < bareHost.size()) {
+        size_t dot = bareHost.find('.', i);
+        size_t len = (dot == std::string::npos) ? (bareHost.size() - i) : (dot - i);
+        if (len == 0 || len > 63 || pos + 1 + len + 5 >= sizeof(pkt)) return false;
+        pkt[pos++] = (uint8_t)len;
+        memcpy(pkt + pos, bareHost.data() + i, len);
+        pos += len;
+        if (dot == std::string::npos) break;
+        i = dot + 1;
+    }
+    pkt[pos++] = 0x00;  // root label
+    pkt[pos++] = 0x00;
+    pkt[pos++] = 0x01;  // QTYPE = A
+    pkt[pos++] = 0x00;
+    pkt[pos++] = 0x01;  // QCLASS = IN
+
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return false;
+
+    struct sockaddr_in dst = {};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(53);
+    if (inet_pton(AF_INET, dnsIp, &dst.sin_addr) != 1) {
+        close(fd);
+        return false;
+    }
+    if (sendto(fd, pkt, pos, 0, (struct sockaddr*)&dst, sizeof(dst)) <= 0) {
+        close(fd);
+        return false;
+    }
+
+    uint8_t resp[512];
+    ssize_t n = 0;
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(fd, &rfds);
+    struct timeval tv;
+    tv.tv_sec = timeoutMs / 1000;
+    tv.tv_usec = (timeoutMs % 1000) * 1000;
+    if (select(fd + 1, &rfds, nullptr, nullptr, &tv) > 0) {
+        struct sockaddr_in from = {};
+        socklen_t flen = sizeof(from);
+        n = recvfrom(fd, resp, sizeof(resp), 0, (struct sockaddr*)&from, &flen);
+    }
+    close(fd);
+
+    if (n < 12) return false;
+    if (resp[0] != pkt[0] || resp[1] != pkt[1]) return false;
+    if ((resp[3] & 0x0F) != 0) return false;
+    uint16_t qd = (uint16_t)((resp[4] << 8) | resp[5]);
+    uint16_t an = (uint16_t)((resp[6] << 8) | resp[7]);
+    if (an == 0) return false;
+
+    auto skipDnsName = [&](size_t& off) -> bool {
+        int hops = 0;
+        while (off < (size_t)n && hops++ < 64) {
+            uint8_t len = resp[off];
+            if (len == 0) {
+                off++;
+                return true;
+            }
+            if ((len & 0xC0) == 0xC0) {
+                if (off + 1 >= (size_t)n) return false;
+                off += 2;
+                return true;
+            }
+            if (len > 63 || off + 1 + len >= (size_t)n) return false;
+            off += 1 + len;
+        }
+        return false;
+    };
+
+    size_t rpos = 12;
+    for (uint16_t q = 0; q < qd; q++) {
+        if (!skipDnsName(rpos) || rpos + 4 > (size_t)n) return false;
+        rpos += 4;
+    }
+    for (uint16_t a = 0; a < an; a++) {
+        if (!skipDnsName(rpos) || rpos + 10 > (size_t)n) return false;
+        uint16_t rtype = (uint16_t)((resp[rpos] << 8) | resp[rpos + 1]);
+        uint16_t rclass = (uint16_t)((resp[rpos + 2] << 8) | resp[rpos + 3]);
+        uint16_t rdlen = (uint16_t)((resp[rpos + 8] << 8) | resp[rpos + 9]);
+        rpos += 10;
+        if (rpos + rdlen > (size_t)n) return false;
+        if (rtype == 1 && rclass == 1 && rdlen == 4) {
+            char buf[32];
+            snprintf(buf, sizeof(buf), "%u.%u.%u.%u", resp[rpos], resp[rpos + 1], resp[rpos + 2], resp[rpos + 3]);
+            outIp = buf;
+            return true;
+        }
+        rpos += rdlen;
+    }
+    return false;
+}
+
+static bool parseDohJsonIpv4(const std::string& json, std::string& outIp) {
+    outIp.clear();
+    size_t ans = json.find("\"Answer\"");
+    if (ans == std::string::npos) return false;
+    size_t pos = ans;
+    while (pos < json.size()) {
+        size_t dataKey = json.find("\"data\"", pos);
+        if (dataKey == std::string::npos) break;
+        size_t col = json.find(':', dataKey + 6);
+        if (col == std::string::npos) break;
+        size_t q1 = json.find('"', col + 1);
+        if (q1 == std::string::npos) break;
+        size_t q2 = json.find('"', q1 + 1);
+        if (q2 == std::string::npos) break;
+        std::string cand = json.substr(q1 + 1, q2 - q1 - 1);
+        if (isValidIpv4Literal(cand)) {
+            outIp = cand;
+            return true;
+        }
+        pos = q2 + 1;
+    }
+    return false;
+}
+
+static bool resolveDohIpv4(const std::string& bareHost, std::string& outIp) {
+    outIp.clear();
+    static const char* const kResolvers[2] = {"1.1.1.1", "8.8.8.8"};
+    for (int i = 0; i < 2; i++) {
+        CURL* c = curl_easy_init();
+        if (!c) continue;
+        std::vector<uint8_t> body;
+        CurlBufCtx bctx{&body, 16384, false};
+        std::string url = std::string("https://") + kResolvers[i] + "/dns-query?name=" +
+                          urlEncode(bareHost) + "&type=A";
+        struct curl_slist* hdrs = curl_slist_append(nullptr, "Accept: application/dns-json");
+        curl_easy_setopt(c, CURLOPT_URL, url.c_str());
+        curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
+        curl_easy_setopt(c, CURLOPT_USERAGENT, "MangaDS-3DS/1.0");
+        curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, curlWriteBufCb);
+        curl_easy_setopt(c, CURLOPT_WRITEDATA, &bctx);
+        curl_easy_setopt(c, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+        curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L);
+        curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L);
+        curl_easy_setopt(c, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
+        curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, 4000L);
+        curl_easy_setopt(c, CURLOPT_TIMEOUT_MS, 5000L);
+        curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+        CURLcode rc = curl_easy_perform(c);
+        long code = 0;
+        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+        curl_slist_free_all(hdrs);
+        curl_easy_cleanup(c);
+        if (rc == CURLE_OK && code == 200 && !body.empty()) {
+            std::string json(body.begin(), body.end());
+            if (parseDohJsonIpv4(json, outIp)) return true;
+        }
+    }
+    return false;
+}
+
+static std::string resolveRemoteHostIp(const std::string& host, int port) {
+    if (!isRemoteHost(host, port)) return "";
+    std::string bare = extractBareHost(host);
+    if (bare.empty() || isValidIpv4Literal(bare)) return "";
+
+    double now = plat::nowMs();
+    LightLock_Lock(&g_netLock);
+    auto it = g_dnsCache.find(bare);
+    if (it != g_dnsCache.end() && (now - it->second.cachedMs) < 600000.0) {
+        std::string cached = it->second.ip;
+        LightLock_Unlock(&g_netLock);
+        return cached;
+    }
+    LightLock_Unlock(&g_netLock);
+
+    std::string ip;
+    if (!resolveUdpDns(bare, "1.1.1.1", 700, ip) &&
+        !resolveUdpDns(bare, "8.8.8.8", 700, ip)) {
+        resolveDohIpv4(bare, ip);
+    }
+    if (!ip.empty()) {
+        LightLock_Lock(&g_netLock);
+        g_dnsCache[bare] = {ip, plat::nowMs()};
+        LightLock_Unlock(&g_netLock);
+    }
+    return ip;
+}
+
+static void invalidateDnsCache(const std::string& host) {
+    std::string bare = extractBareHost(host);
+    if (bare.empty()) return;
+    LightLock_Lock(&g_netLock);
+    g_dnsCache.erase(bare);
+    LightLock_Unlock(&g_netLock);
+}
+
+static struct curl_slist* buildResolveSlist(const std::string& host, int port) {
+    std::string ip = resolveRemoteHostIp(host, port);
+    if (ip.empty()) return nullptr;
+    std::string bare = extractBareHost(host);
+    int effPort = port > 0 ? port : (isHttpsHost(host, port) ? 443 : 80);
+    std::string entry = bare + ":" + std::to_string(effPort) + ":" + ip;
+    return curl_slist_append(nullptr, entry.c_str());
+}
+
+static void applyTlsOpts(CURL* c, struct curl_slist* resolveList) {
+    // 3DS homebrew mbedTLS 2.28.8 defaults + session/DNS share. Avoid custom cipher lists or
+    // SO_RCVBUF overrides that can trigger TCP window stalls on Nintendo soc:u.
     if (g_curlShare) curl_easy_setopt(c, CURLOPT_SHARE, g_curlShare);
-    curl_easy_setopt(c, CURLOPT_MAXCONNECTS, 4L);
+    if (resolveList) curl_easy_setopt(c, CURLOPT_RESOLVE, resolveList);
     curl_easy_setopt(c, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
-    curl_easy_setopt(c, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(c, CURLOPT_FORBID_REUSE, 0L);
-    curl_easy_setopt(c, CURLOPT_SOCKOPTFUNCTION, curlSockOptCb);
-    curl_easy_setopt(c, CURLOPT_SSL_CTX_FUNCTION, curlSslCtxCb);
+    curl_easy_setopt(c, CURLOPT_TCP_NODELAY, 1L);
+    curl_easy_setopt(c, CURLOPT_MAXAGE_CONN, 45L);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L);
     curl_easy_setopt(c, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
+}
+
+static std::string classifyCurlTimeout(CURL* c, const std::string& host) {
+    curl_off_t connUs = 0;
+    curl_off_t appUs = 0;
+    curl_easy_getinfo(c, CURLINFO_CONNECT_TIME_T, &connUs);
+    curl_easy_getinfo(c, CURLINFO_APPCONNECT_TIME_T, &appUs);
+    if (connUs <= 0) {
+        invalidateDnsCache(host);
+        return i18n::kErrNetConnTimeout;
+    }
+    if (appUs <= 0) return i18n::kErrNetTlsTimeout;
+    return i18n::kErrNetRespTimeout;
 }
 
 static bool curlHttpGet(const std::string& host, int port, const std::string& path,
@@ -618,6 +825,7 @@ static bool curlHttpGet(const std::string& host, int port, const std::string& pa
         return false;
     }
     std::string url = buildBaseUrl(host, port) + path;
+    struct curl_slist* resolveList = buildResolveSlist(host, port);
     CurlBufCtx bctx{&outBody, maxBytes, false};
     CurlHdrCtx hctx{&outHeaders, 0};
     char errbuf[CURL_ERROR_SIZE] = {0};
@@ -625,21 +833,27 @@ static bool curlHttpGet(const std::string& host, int port, const std::string& pa
     curl_easy_setopt(c, CURLOPT_ERRORBUFFER, errbuf);
     curl_easy_setopt(c, CURLOPT_URL, url.c_str());
     curl_easy_setopt(c, CURLOPT_USERAGENT, "MangaDS-3DS/1.0");
-    curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "gzip");
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(c, CURLOPT_MAXREDIRS, 4L);
     curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, curlHeaderCb);
     curl_easy_setopt(c, CURLOPT_HEADERDATA, &hctx);
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, curlWriteBufCb);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &bctx);
-    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, (long)std::min(timeoutMs, 25000));
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, (long)std::min(timeoutMs, 15000));
     curl_easy_setopt(c, CURLOPT_TIMEOUT_MS, (long)timeoutMs);
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
-    applyTlsOpts(c);
+    applyTlsOpts(c, resolveList);
 
     CURLcode rc = curl_easy_perform(c);
     long code = 0;
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+    std::string timeoutErr;
+    if (rc == CURLE_OPERATION_TIMEDOUT) {
+        timeoutErr = classifyCurlTimeout(c, host);
+    } else if (rc == CURLE_COULDNT_CONNECT) {
+        invalidateDnsCache(host);
+    }
+    if (resolveList) curl_slist_free_all(resolveList);
     releaseCurl(c, rc == CURLE_OK && !bctx.overflow);
 
     if (bctx.overflow) {
@@ -650,7 +864,7 @@ static bool curlHttpGet(const std::string& host, int port, const std::string& pa
     if (rc != CURLE_OK) {
         outBody.clear();
         if (rc == CURLE_OPERATION_TIMEDOUT) {
-            err = i18n::kErrNetRespTimeout;
+            err = timeoutErr;
         } else {
             std::string det = errbuf[0] ? std::string(errbuf) : std::string(curl_easy_strerror(rc));
             err = std::string(i18n::kErrNetShortPrefix) + std::to_string((int)rc) + "): " + det;
@@ -693,7 +907,7 @@ static size_t rangeWriteCb(char* ptr, size_t size, size_t nmemb, void* userdata)
 }
 
 static bool armRangeSlot(RangeSlot& slot, const std::string& url, uint64_t reqStart, uint64_t endIncl,
-                         int timeoutMs) {
+                         int timeoutMs, struct curl_slist* resolveList) {
     if (!slot.easy) {
         slot.easy = acquireCurl();
         if (!slot.easy) return false;
@@ -714,7 +928,7 @@ static bool armRangeSlot(RangeSlot& slot, const std::string& url, uint64_t reqSt
     curl_easy_setopt(c, CURLOPT_ERRORBUFFER, slot.errbuf);
     curl_easy_setopt(c, CURLOPT_URL, url.c_str());
     curl_easy_setopt(c, CURLOPT_USERAGENT, "MangaDS-3DS/1.0");
-    curl_easy_setopt(c, CURLOPT_BUFFERSIZE, 131072L);
+    curl_easy_setopt(c, CURLOPT_BUFFERSIZE, 65536L);
     curl_easy_setopt(c, CURLOPT_RANGE, rangeSpec.c_str());
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(c, CURLOPT_MAXREDIRS, 4L);
@@ -722,12 +936,12 @@ static bool armRangeSlot(RangeSlot& slot, const std::string& url, uint64_t reqSt
     curl_easy_setopt(c, CURLOPT_HEADERDATA, &slot.hdrCtx);
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, rangeWriteCb);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &slot);
-    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, 25000L);
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, 15000L);
     curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1024L);
     curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, (long)std::max(25, timeoutMs / 1000));
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(c, CURLOPT_PRIVATE, &slot);
-    applyTlsOpts(c);
+    applyTlsOpts(c, resolveList);
     return true;
 }
 
@@ -735,7 +949,8 @@ static bool curlDownloadFileRanged(const std::string& url, const std::string& tm
                                    uint64_t knownTotal, std::atomic<uint64_t>& doneBytes,
                                    std::atomic<bool>& cancel,
                                    std::map<std::string, std::string>& outHeaders, std::string& err,
-                                   int timeoutMs, bool& outFallbackSingle) {
+                                   int timeoutMs, struct curl_slist* resolveList,
+                                   bool& outFallbackSingle) {
     outFallbackSingle = false;
     FILE* f = fopen(tmpPath.c_str(), "wb");
     if (!f) {
@@ -752,8 +967,8 @@ static bool curlDownloadFileRanged(const std::string& url, const std::string& tm
         return false;
     }
 
-    const int kSlots = 3;
-    const uint64_t kSegSize = 262144ULL;  // 256 KB segments keep peak RAM <= ~1.5 MB
+    const int kSlots = 2;
+    const uint64_t kSegSize = 262144ULL;  // 256 KB segments keep peak RAM <= ~1.2 MB and fit 256 KB soc:u
     const int kMaxRetries = 3;
     curl_multi_setopt(multi, CURLMOPT_MAXCONNECTS, (long)(kSlots + 1));
 
@@ -769,7 +984,7 @@ static bool curlDownloadFileRanged(const std::string& url, const std::string& tm
     while (!cancel.load() && !fatal && !outFallbackSingle && nextWrite < knownTotal) {
         for (int i = 0; i < kSlots; i++) {
             if (!slots[i].active && nextAssign < knownTotal &&
-                (nextAssign - nextWrite) < kSegSize * 6) {
+                (nextAssign - nextWrite) < kSegSize * 4) {
                 uint64_t segStart = nextAssign;
                 uint64_t segEnd = std::min<uint64_t>(knownTotal - 1, segStart + kSegSize - 1);
                 nextAssign = segEnd + 1;
@@ -777,7 +992,7 @@ static bool curlDownloadFileRanged(const std::string& url, const std::string& tm
                 slots[i].end = segEnd;
                 slots[i].buf.clear();
                 slots[i].retries = 0;
-                if (!armRangeSlot(slots[i], url, segStart, segEnd, timeoutMs) ||
+                if (!armRangeSlot(slots[i], url, segStart, segEnd, timeoutMs, resolveList) ||
                     curl_multi_add_handle(multi, slots[i].easy) != CURLM_OK) {
                     fatal = true;
                     err = i18n::kErrCurlInitShort;
@@ -851,11 +1066,19 @@ static bool curlDownloadFileRanged(const std::string& url, const std::string& tm
                 slot->easy = nullptr;
                 uint64_t resumeStart = slot->start + slot->buf.size();
                 if (resumeStart <= slot->end &&
-                    armRangeSlot(*slot, url, resumeStart, slot->end, timeoutMs) &&
+                    armRangeSlot(*slot, url, resumeStart, slot->end, timeoutMs, resolveList) &&
                     curl_multi_add_handle(multi, slot->easy) == CURLM_OK) {
                     stillRunning++;
                     continue;
                 }
+            }
+
+            if (nextWrite == 0 && (rc == CURLE_OPERATION_TIMEDOUT || rc == CURLE_COULDNT_CONNECT || rc == CURLE_RECV_ERROR)) {
+                outFallbackSingle = true;
+                slot->active = false;
+                releaseCurl(slot->easy, false);
+                slot->easy = nullptr;
+                break;
             }
 
             fatal = true;
@@ -948,12 +1171,16 @@ static bool curlDownloadFile(const std::string& host, int port, const std::strin
         return false;
     }
     std::string url = buildBaseUrl(host, port) + path;
+    struct curl_slist* resolveList = buildResolveSlist(host, port);
     uint64_t knownTotal = totalBytes.load();
     if (knownTotal >= (512u << 10) && isRemoteHost(host, port) && path.rfind("/download/", 0) == 0) {
         bool fallbackSingle = false;
         bool okR = curlDownloadFileRanged(url, tmpPath, knownTotal, doneBytes, cancel, outHeaders, err,
-                                          timeoutMs, fallbackSingle);
-        if (okR || !fallbackSingle) return okR;
+                                          timeoutMs, resolveList, fallbackSingle);
+        if (okR || !fallbackSingle) {
+            if (resolveList) curl_slist_free_all(resolveList);
+            return okR;
+        }
         err.clear();
         outHeaders.clear();
         totalBytes = knownTotal;
@@ -961,6 +1188,7 @@ static bool curlDownloadFile(const std::string& host, int port, const std::strin
 
     FILE* f = fopen(tmpPath.c_str(), "wb");
     if (!f) {
+        if (resolveList) curl_slist_free_all(resolveList);
         err = i18n::kErrSdWrite;
         return false;
     }
@@ -968,6 +1196,7 @@ static bool curlDownloadFile(const std::string& host, int port, const std::strin
 
     CURL* c = acquireCurl();
     if (!c) {
+        if (resolveList) curl_slist_free_all(resolveList);
         fclose(f);
         remove(tmpPath.c_str());
         err = i18n::kErrCurlInitShort;
@@ -981,7 +1210,7 @@ static bool curlDownloadFile(const std::string& host, int port, const std::strin
     curl_easy_setopt(c, CURLOPT_ERRORBUFFER, errbuf);
     curl_easy_setopt(c, CURLOPT_URL, url.c_str());
     curl_easy_setopt(c, CURLOPT_USERAGENT, "MangaDS-3DS/1.0");
-    curl_easy_setopt(c, CURLOPT_BUFFERSIZE, 262144L);
+    curl_easy_setopt(c, CURLOPT_BUFFERSIZE, 65536L);
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(c, CURLOPT_MAXREDIRS, 4L);
     curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, curlHeaderCb);
@@ -991,15 +1220,19 @@ static bool curlDownloadFile(const std::string& host, int port, const std::strin
     curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, curlXferCb);
     curl_easy_setopt(c, CURLOPT_XFERINFODATA, &fctx);
-    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, 25000L);
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, 15000L);
     curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1024L);
     curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, (long)std::max(25, timeoutMs / 1000));
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
-    applyTlsOpts(c);
+    applyTlsOpts(c, resolveList);
 
     CURLcode rc = curl_easy_perform(c);
     long code = 0;
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+    if (rc == CURLE_OPERATION_TIMEDOUT || rc == CURLE_COULDNT_CONNECT) {
+        invalidateDnsCache(host);
+    }
+    if (resolveList) curl_slist_free_all(resolveList);
     releaseCurl(c, rc == CURLE_OK && !fctx.sdErr && !cancel.load());
 
     bool closeOk = (fclose(f) == 0);

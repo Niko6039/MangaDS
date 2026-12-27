@@ -451,7 +451,9 @@ Store::Store(App& app, bool nhentaiOnly) : Screen(app), nhentaiOnly_(nhentaiOnly
             startCatalog(false);
         } else {
             nhUsePc_ = false;
-            statusText_ = nhMode_ == NhMode::Auto ? i18n::kStoreFindingPc : i18n::kStoreConnectingPc;
+            statusText_ = nhMode_ == NhMode::Auto
+                              ? i18n::kStoreFindingPc
+                              : (net::isRemoteHost(host_, port_) ? i18n::kStoreConnectingSrv : i18n::kStoreConnectingPc);
             startConnect(host_.empty());
         }
     } else if (!host_.empty()) {
@@ -1275,7 +1277,11 @@ void Store::cycleNhMode() {
 void Store::startConnect(bool forceDiscover, const std::string& manualHost, int manualPort) {
     connected_ = false;
     errText_.clear();
-    statusText_ = forceDiscover ? i18n::kStoreFindingPcWifi : i18n::kStoreConnectingPc;
+    const std::string& tgtH = manualHost.empty() ? host_ : manualHost;
+    int tgtP = manualHost.empty() ? port_ : manualPort;
+    statusText_ = forceDiscover
+                      ? std::string(i18n::kStoreFindingPcWifi)
+                      : std::string(net::isRemoteHost(tgtH, tgtP) ? i18n::kStoreConnectingSrv : i18n::kStoreConnectingPc);
     JobReq r;
     r.kind = JobKind::Connect;
     r.forceDiscover = forceDiscover;
@@ -2114,7 +2120,9 @@ void Store::openServerMenu() {
     } else {
         std::string srvLabel = net::isHttpsHost(host_, port_) ? net::buildBaseUrl(host_, port_) : (host_ + ":" + std::to_string(port_));
         note = connected_ ? (std::string(i18n::kStoreConnectedToPrefix) + srvLabel)
-                          : std::string(i18n::kStoreStartServerHint);
+                          : (net::isRemoteHost(host_, port_)
+                                 ? (std::string(i18n::kStoreOffline) + " \xc2\xb7 " + srvLabel)
+                                 : std::string(i18n::kStoreStartServerHint));
     }
     std::vector<Sheet::Row> rows;
     bool hasDl = false;
@@ -2763,11 +2771,15 @@ void Store::drawTop(Canvas& top) {
                                      : i18n::storeLoadedMorePrompt(items_.size(), page_ + 1))
                               : (!errText_.empty()
                                      ? (nhentaiOnly_ ? (errText_ + i18n::kStoreRetryHintSuffix)
-                                                     : (errText_ + i18n::kStoreServerHintSuffix))
+                                                     : (errText_ + (net::isRemoteHost(host_, port_)
+                                                                        ? i18n::kStoreRemoteHintSuffix
+                                                                        : i18n::kStoreServerHintSuffix)))
                                      : ((nhentaiOnly_ && useDirectNh())
                                             ? std::string(i18n::kStoreNhConnectingMsg)
                                             : (connected_ ? std::string(i18n::kStoreSearchOrFilterMsg)
-                                                          : std::string(i18n::kStoreSearchingPcMsg))));
+                                                          : (net::isRemoteHost(host_, port_)
+                                                                 ? std::string(i18n::kStoreConnectingSrvMsg)
+                                                                 : std::string(i18n::kStoreSearchingPcMsg)))));
         int y = 72;
         for (const auto& l : wrapText(bodyFont, msg, w, 7)) {
             top.text(bodyFont, x, y, l, t.dim);
@@ -2944,7 +2956,9 @@ void Store::drawBottom(Canvas& c) {
                                        : (!errText_.empty() ? errText_
                                                             : (connected_ ? (inDetail_ ? std::string(i18n::kStoreEmptyChapters)
                                                                                        : (nhentaiOnly_ ? std::string(i18n::kStoreEmptyNhNone) : std::string(i18n::kStoreEmptySearch)))
-                                                                          : std::string(i18n::kStoreEmptyOffline))));
+                                                                          : (net::isRemoteHost(host_, port_)
+                                                                                 ? std::string(i18n::kStoreRemoteOffline)
+                                                                                 : std::string(i18n::kStoreEmptyOffline)))));
         int y = 96;
         for (const auto& l : wrapText(bodyFont, empty, 280, 4)) {
             int lw = textWidth(bodyFont, l);
