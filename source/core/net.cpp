@@ -12,9 +12,10 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <curl/curl.h>
-#include <curl/multi.h>
 #include <fcntl.h>
 #include <malloc.h>
+#include <mbedtls/ssl.h>
+#include <mbedtls/ssl_ciphersuites.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/select.h>
@@ -879,324 +880,49 @@ static bool curlHttpGet(const std::string& host, int port, const std::string& pa
     return true;
 }
 
-struct RangeSlot {
-    CURL* easy = nullptr;
-    bool active = false;
-    bool nonRange = false;
-    uint64_t start = 0;
-    uint64_t end = 0;
-    std::vector<uint8_t> buf;
-    std::map<std::string, std::string> hdrs;
-    CurlHdrCtx hdrCtx{nullptr, 0};
-    int retries = 0;
-    char errbuf[CURL_ERROR_SIZE] = {0};
+static const int kArm11ChachaCiphers[] = {
+    MBEDTLS_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+    MBEDTLS_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+    MBEDTLS_TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+    0,
 };
 
-static size_t rangeWriteCb(char* ptr, size_t size, size_t nmemb, void* userdata) {
-    size_t total = size * nmemb;
-    RangeSlot* slot = (RangeSlot*)userdata;
-    if (slot->hdrCtx.status >= 300) return total;
-    if (slot->hdrCtx.status != 206) {
-        slot->nonRange = true;
-        return 0;
+static CURLcode curlDlSslCtxCb(CURL*, void* sslCtx, void*) {
+    // Prefer ChaCha20-Poly1305 on Old 3DS ARM11 (268 MHz, no AES hardware acceleration);
+    // paired with CURLOPT_FORBID_REUSE=1L on an isolated download handle + safe fallback.
+    if (sslCtx) {
+        mbedtls_ssl_conf_ciphersuites(static_cast<mbedtls_ssl_config*>(sslCtx), kArm11ChachaCiphers);
     }
-    uint64_t expect = slot->end - slot->start + 1;
-    if (slot->buf.size() + total > expect + 4096) return 0;
-    slot->buf.insert(slot->buf.end(), (uint8_t*)ptr, (uint8_t*)ptr + total);
-    return total;
+    return CURLE_OK;
 }
 
-static bool armRangeSlot(RangeSlot& slot, const std::string& url, uint64_t reqStart, uint64_t endIncl,
-                         int timeoutMs, struct curl_slist* resolveList) {
-    if (!slot.easy) {
-        slot.easy = acquireCurl();
-        if (!slot.easy) return false;
-    } else {
-        curl_easy_reset(slot.easy);
+static int curlDlSockOptCb(void*, curl_socket_t curlfd, curlsocktype purpose) {
+    if (purpose == CURLSOCKTYPE_IPCXN) {
+        // 32 KB fits safely inside 3DS soc:u 16-bit TCP window (unlike >64 KB which can wrap).
+        int rcv = 32768;
+        setsockopt((int)curlfd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
     }
-    slot.active = true;
-    slot.nonRange = false;
-    slot.hdrs.clear();
-    slot.hdrCtx = CurlHdrCtx{&slot.hdrs, 0};
-    slot.errbuf[0] = 0;
-    uint64_t remain = endIncl - slot.start + 1;
-    if (slot.buf.capacity() < remain) slot.buf.reserve((size_t)remain);
-
-    std::string rangeSpec = std::to_string((unsigned long long)reqStart) + "-" +
-                            std::to_string((unsigned long long)endIncl);
-    CURL* c = slot.easy;
-    curl_easy_setopt(c, CURLOPT_ERRORBUFFER, slot.errbuf);
-    curl_easy_setopt(c, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(c, CURLOPT_USERAGENT, "MangaDS-3DS/1.0");
-    curl_easy_setopt(c, CURLOPT_BUFFERSIZE, 65536L);
-    curl_easy_setopt(c, CURLOPT_RANGE, rangeSpec.c_str());
-    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(c, CURLOPT_MAXREDIRS, 4L);
-    curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, curlHeaderCb);
-    curl_easy_setopt(c, CURLOPT_HEADERDATA, &slot.hdrCtx);
-    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, rangeWriteCb);
-    curl_easy_setopt(c, CURLOPT_WRITEDATA, &slot);
-    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, 15000L);
-    curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1024L);
-    curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, (long)std::max(25, timeoutMs / 1000));
-    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(c, CURLOPT_PRIVATE, &slot);
-    applyTlsOpts(c, resolveList);
-    return true;
+    return CURL_SOCKOPT_OK;
 }
 
-static bool curlDownloadFileRanged(const std::string& url, const std::string& tmpPath,
-                                   uint64_t knownTotal, std::atomic<uint64_t>& doneBytes,
-                                   std::atomic<bool>& cancel,
-                                   std::map<std::string, std::string>& outHeaders, std::string& err,
-                                   int timeoutMs, struct curl_slist* resolveList,
-                                   bool& outFallbackSingle) {
-    outFallbackSingle = false;
+static bool curlDownloadFileAttempt(const std::string& url, const std::string& host,
+                                    struct curl_slist* resolveList, const std::string& tmpPath,
+                                    std::atomic<uint64_t>& doneBytes, std::atomic<uint64_t>& totalBytes,
+                                    std::atomic<bool>& cancel, std::map<std::string, std::string>& outHeaders,
+                                    std::string& err, int timeoutMs, bool fastMode, bool& outCanFallback) {
+    outCanFallback = false;
+    doneBytes = 0;
+    outHeaders.clear();
+
     FILE* f = fopen(tmpPath.c_str(), "wb");
     if (!f) {
         err = i18n::kErrSdWrite;
         return false;
     }
-    setvbuf(f, nullptr, _IOFBF, 131072);
+    setvbuf(f, nullptr, _IOFBF, 262144);
 
-    CURLM* multi = curl_multi_init();
-    if (!multi) {
-        fclose(f);
-        remove(tmpPath.c_str());
-        outFallbackSingle = true;
-        return false;
-    }
-
-    const int kSlots = 2;
-    const uint64_t kSegSize = 262144ULL;  // 256 KB segments keep peak RAM <= ~1.2 MB and fit 256 KB soc:u
-    const int kMaxRetries = 3;
-    curl_multi_setopt(multi, CURLMOPT_MAXCONNECTS, (long)(kSlots + 1));
-
-    std::vector<RangeSlot> slots(kSlots);
-    std::map<uint64_t, std::vector<uint8_t>> readySegs;
-    uint64_t nextAssign = 0;
-    uint64_t nextWrite = 0;
-    bool capturedHdrs = false;
-    bool fatal = false;
-    bool sdErr = false;
-    bool sdFull = false;
-
-    while (!cancel.load() && !fatal && !outFallbackSingle && nextWrite < knownTotal) {
-        for (int i = 0; i < kSlots; i++) {
-            if (!slots[i].active && nextAssign < knownTotal &&
-                (nextAssign - nextWrite) < kSegSize * 4) {
-                uint64_t segStart = nextAssign;
-                uint64_t segEnd = std::min<uint64_t>(knownTotal - 1, segStart + kSegSize - 1);
-                nextAssign = segEnd + 1;
-                slots[i].start = segStart;
-                slots[i].end = segEnd;
-                slots[i].buf.clear();
-                slots[i].retries = 0;
-                if (!armRangeSlot(slots[i], url, segStart, segEnd, timeoutMs, resolveList) ||
-                    curl_multi_add_handle(multi, slots[i].easy) != CURLM_OK) {
-                    fatal = true;
-                    err = i18n::kErrCurlInitShort;
-                    break;
-                }
-            }
-        }
-        if (fatal) break;
-
-        int stillRunning = 0;
-        CURLMcode mc = curl_multi_perform(multi, &stillRunning);
-        if (mc != CURLM_OK) {
-            fatal = true;
-            err = i18n::kErrNetBadHttp;
-            break;
-        }
-
-        int msgsLeft = 0;
-        CURLMsg* msg = nullptr;
-        while ((msg = curl_multi_info_read(multi, &msgsLeft)) != nullptr) {
-            if (msg->msg != CURLMSG_DONE) continue;
-            CURL* eh = msg->easy_handle;
-            RangeSlot* slot = nullptr;
-            curl_easy_getinfo(eh, CURLINFO_PRIVATE, &slot);
-            curl_multi_remove_handle(multi, eh);
-            if (!slot) continue;
-
-            long code = 0;
-            curl_easy_getinfo(eh, CURLINFO_RESPONSE_CODE, &code);
-            int status = (int)(code ? code : slot->hdrCtx.status);
-            CURLcode rc = msg->data.result;
-            uint64_t expect = slot->end - slot->start + 1;
-
-            if (slot->nonRange || status == 200) {
-                if (nextWrite == 0) {
-                    outFallbackSingle = true;
-                } else {
-                    fatal = true;
-                    err = i18n::kErrNetBadHttp;
-                }
-                slot->active = false;
-                releaseCurl(slot->easy, false);
-                slot->easy = nullptr;
-                break;
-            }
-
-            if (rc == CURLE_OK && status == 206 && slot->buf.size() == expect) {
-                if (!capturedHdrs && slot->start == 0) {
-                    outHeaders = slot->hdrs;
-                    outHeaders["content-length"] = std::to_string((unsigned long long)knownTotal);
-                    capturedHdrs = true;
-                }
-                readySegs[slot->start] = std::move(slot->buf);
-                slot->buf.clear();
-                slot->active = false;
-                continue;
-            }
-
-            if (status >= 400) {
-                fatal = true;
-                err = i18n::storeServerHttpErr(status);
-                slot->active = false;
-                releaseCurl(slot->easy, false);
-                slot->easy = nullptr;
-                break;
-            }
-
-            if (slot->retries < kMaxRetries && !cancel.load()) {
-                slot->retries++;
-                releaseCurl(slot->easy, false);
-                slot->easy = nullptr;
-                uint64_t resumeStart = slot->start + slot->buf.size();
-                if (resumeStart <= slot->end &&
-                    armRangeSlot(*slot, url, resumeStart, slot->end, timeoutMs, resolveList) &&
-                    curl_multi_add_handle(multi, slot->easy) == CURLM_OK) {
-                    stillRunning++;
-                    continue;
-                }
-            }
-
-            if (nextWrite == 0 && (rc == CURLE_OPERATION_TIMEDOUT || rc == CURLE_COULDNT_CONNECT || rc == CURLE_RECV_ERROR)) {
-                outFallbackSingle = true;
-                slot->active = false;
-                releaseCurl(slot->easy, false);
-                slot->easy = nullptr;
-                break;
-            }
-
-            fatal = true;
-            if (rc == CURLE_OPERATION_TIMEDOUT) {
-                err = i18n::kErrNetDlTimeout;
-            } else if (rc != CURLE_OK) {
-                std::string det = slot->errbuf[0] ? std::string(slot->errbuf) : std::string(curl_easy_strerror(rc));
-                err = std::string(i18n::kErrNetShortPrefix) + std::to_string((int)rc) + "): " + det;
-            } else {
-                err = i18n::kErrNetDlIncomplete;
-            }
-            slot->active = false;
-            releaseCurl(slot->easy, false);
-            slot->easy = nullptr;
-            break;
-        }
-
-        while (!fatal && !outFallbackSingle) {
-            auto it = readySegs.find(nextWrite);
-            if (it == readySegs.end()) break;
-            const std::vector<uint8_t>& seg = it->second;
-            if (!seg.empty() && fwrite(seg.data(), 1, seg.size(), f) != seg.size()) {
-                sdErr = true;
-                sdFull = true;
-                fatal = true;
-                break;
-            }
-            nextWrite += seg.size();
-            readySegs.erase(it);
-        }
-
-        uint64_t inMem = 0;
-        for (const auto& sl : slots) {
-            if (sl.active) inMem += sl.buf.size();
-        }
-        for (const auto& kv : readySegs) inMem += kv.second.size();
-        doneBytes = std::min<uint64_t>(knownTotal, nextWrite + inMem);
-
-        if (cancel.load() || fatal || outFallbackSingle || nextWrite >= knownTotal) break;
-        if (stillRunning > 0) {
-            int numfds = 0;
-            curl_multi_wait(multi, nullptr, 0, 150, &numfds);
-        }
-    }
-
-    for (auto& sl : slots) {
-        if (sl.easy) {
-            if (sl.active) curl_multi_remove_handle(multi, sl.easy);
-            bool cleanHandle = !fatal && !outFallbackSingle && !cancel.load() && !sdErr && !sl.active;
-            releaseCurl(sl.easy, cleanHandle);
-            sl.easy = nullptr;
-        }
-    }
-    curl_multi_cleanup(multi);
-
-    bool closeOk = (fclose(f) == 0);
-    if (outFallbackSingle) {
-        remove(tmpPath.c_str());
-        doneBytes = 0;
-        return false;
-    }
-
-    bool ok = true;
-    if (cancel.load()) {
-        ok = false;
-        err = i18n::kStoreDlCancelled;
-    } else if (sdErr) {
-        ok = false;
-        err = sdFull ? i18n::kErrNetSdFull : i18n::kErrNetSdWriteErr;
-    } else if (fatal) {
-        ok = false;
-    } else if (!closeOk) {
-        ok = false;
-        err = i18n::kErrNetSdClose;
-    } else if (nextWrite != knownTotal) {
-        ok = false;
-        err = i18n::kErrNetDlIncomplete;
-    }
-    if (!ok) remove(tmpPath.c_str());
-    return ok;
-}
-
-static bool curlDownloadFile(const std::string& host, int port, const std::string& path,
-                             const std::string& tmpPath, std::atomic<uint64_t>& doneBytes,
-                             std::atomic<uint64_t>& totalBytes, std::atomic<bool>& cancel,
-                             std::map<std::string, std::string>& outHeaders, std::string& err,
-                             int timeoutMs) {
-    if (!g_curlReady) {
-        err = i18n::kErrCurlInit;
-        return false;
-    }
-    std::string url = buildBaseUrl(host, port) + path;
-    struct curl_slist* resolveList = buildResolveSlist(host, port);
-    uint64_t knownTotal = totalBytes.load();
-    if (knownTotal >= (512u << 10) && isRemoteHost(host, port) && path.rfind("/download/", 0) == 0) {
-        bool fallbackSingle = false;
-        bool okR = curlDownloadFileRanged(url, tmpPath, knownTotal, doneBytes, cancel, outHeaders, err,
-                                          timeoutMs, resolveList, fallbackSingle);
-        if (okR || !fallbackSingle) {
-            if (resolveList) curl_slist_free_all(resolveList);
-            return okR;
-        }
-        err.clear();
-        outHeaders.clear();
-        totalBytes = knownTotal;
-    }
-
-    FILE* f = fopen(tmpPath.c_str(), "wb");
-    if (!f) {
-        if (resolveList) curl_slist_free_all(resolveList);
-        err = i18n::kErrSdWrite;
-        return false;
-    }
-    setvbuf(f, nullptr, _IOFBF, 131072);
-
-    CURL* c = acquireCurl();
+    CURL* c = fastMode ? curl_easy_init() : acquireCurl();
     if (!c) {
-        if (resolveList) curl_slist_free_all(resolveList);
         fclose(f);
         remove(tmpPath.c_str());
         err = i18n::kErrCurlInitShort;
@@ -1210,7 +936,7 @@ static bool curlDownloadFile(const std::string& host, int port, const std::strin
     curl_easy_setopt(c, CURLOPT_ERRORBUFFER, errbuf);
     curl_easy_setopt(c, CURLOPT_URL, url.c_str());
     curl_easy_setopt(c, CURLOPT_USERAGENT, "MangaDS-3DS/1.0");
-    curl_easy_setopt(c, CURLOPT_BUFFERSIZE, 65536L);
+    curl_easy_setopt(c, CURLOPT_BUFFERSIZE, 131072L);
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(c, CURLOPT_MAXREDIRS, 4L);
     curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, curlHeaderCb);
@@ -1225,6 +951,11 @@ static bool curlDownloadFile(const std::string& host, int port, const std::strin
     curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, (long)std::max(25, timeoutMs / 1000));
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
     applyTlsOpts(c, resolveList);
+    if (fastMode) {
+        curl_easy_setopt(c, CURLOPT_FORBID_REUSE, 1L);
+        curl_easy_setopt(c, CURLOPT_SOCKOPTFUNCTION, curlDlSockOptCb);
+        curl_easy_setopt(c, CURLOPT_SSL_CTX_FUNCTION, curlDlSslCtxCb);
+    }
 
     CURLcode rc = curl_easy_perform(c);
     long code = 0;
@@ -1232,8 +963,11 @@ static bool curlDownloadFile(const std::string& host, int port, const std::strin
     if (rc == CURLE_OPERATION_TIMEDOUT || rc == CURLE_COULDNT_CONNECT) {
         invalidateDnsCache(host);
     }
-    if (resolveList) curl_slist_free_all(resolveList);
-    releaseCurl(c, rc == CURLE_OK && !fctx.sdErr && !cancel.load());
+    if (fastMode) {
+        curl_easy_cleanup(c);
+    } else {
+        releaseCurl(c, rc == CURLE_OK && !fctx.sdErr && !cancel.load());
+    }
 
     bool closeOk = (fclose(f) == 0);
     int status = (int)(code ? code : hctx.status);
@@ -1250,6 +984,11 @@ static bool curlDownloadFile(const std::string& host, int port, const std::strin
         err = fctx.sdFull ? i18n::kErrNetSdFull : i18n::kErrNetSdWriteErr;
     } else if (rc != CURLE_OK) {
         ok = false;
+        if (fastMode && fctx.written == 0 &&
+            (rc == CURLE_OPERATION_TIMEDOUT || rc == CURLE_SSL_CONNECT_ERROR ||
+             rc == CURLE_RECV_ERROR || rc == CURLE_SEND_ERROR)) {
+            outCanFallback = true;
+        }
         if (rc == CURLE_OPERATION_TIMEDOUT) {
             err = i18n::kErrNetDlTimeout;
         } else {
@@ -1267,6 +1006,31 @@ static bool curlDownloadFile(const std::string& host, int port, const std::strin
         err = i18n::kErrNetDlIncomplete;
     }
     if (!ok) remove(tmpPath.c_str());
+    return ok;
+}
+
+static bool curlDownloadFile(const std::string& host, int port, const std::string& path,
+                             const std::string& tmpPath, std::atomic<uint64_t>& doneBytes,
+                             std::atomic<uint64_t>& totalBytes, std::atomic<bool>& cancel,
+                             std::map<std::string, std::string>& outHeaders, std::string& err,
+                             int timeoutMs) {
+    if (!g_curlReady) {
+        err = i18n::kErrCurlInit;
+        return false;
+    }
+    uint64_t knownTotal = totalBytes.load();
+    std::string url = buildBaseUrl(host, port) + path;
+    struct curl_slist* resolveList = buildResolveSlist(host, port);
+    bool canFallback = false;
+    bool ok = curlDownloadFileAttempt(url, host, resolveList, tmpPath, doneBytes, totalBytes, cancel,
+                                      outHeaders, err, timeoutMs, true, canFallback);
+    if (!ok && canFallback && !cancel.load()) {
+        if (!resolveList) resolveList = buildResolveSlist(host, port);
+        totalBytes = knownTotal;
+        ok = curlDownloadFileAttempt(url, host, resolveList, tmpPath, doneBytes, totalBytes, cancel,
+                                     outHeaders, err, timeoutMs, false, canFallback);
+    }
+    if (resolveList) curl_slist_free_all(resolveList);
     return ok;
 }
 

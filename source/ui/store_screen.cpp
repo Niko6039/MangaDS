@@ -481,14 +481,15 @@ void Store::startNetThread() {
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
     int dlCore = plat::console().isNew ? 2 : -2;
+    s32 dlPrio = std::max<s32>(0x18, prio - 1);
     thread_ = threadCreate([](void* arg) { ((Store*)arg)->threadMain(); }, this, 128 * 1024,
                            prio + 1, -2, false);
     threadRunning_ = (thread_ != nullptr);
     dlThread_ = threadCreate([](void* arg) { ((Store*)arg)->dlThreadMain(); }, this, 96 * 1024,
-                             prio + 1, dlCore, false);
+                             dlPrio, dlCore, false);
     if (!dlThread_ && dlCore != -2) {
         dlThread_ = threadCreate([](void* arg) { ((Store*)arg)->dlThreadMain(); }, this, 96 * 1024,
-                                 prio + 1, -2, false);
+                                 dlPrio, -2, false);
     }
     dlThreadRunning_ = (dlThread_ != nullptr);
 #endif
@@ -2666,7 +2667,7 @@ int Store::update(const Input& in) {
         if (cur != lastDlShown_ || pr != lastPrepShown_ || pph != lastPrepPhaseShown_) {
             double now = plat::nowMs();
             uint64_t tot = dlTotal_.load();
-            if (pph != lastPrepPhaseShown_ || now - lastDlDrawMs_ >= 200.0 ||
+            if (pph != lastPrepPhaseShown_ || now - lastDlDrawMs_ >= 400.0 ||
                 (tot > 0 && cur >= tot)) {
                 lastDlShown_ = cur;
                 lastPrepShown_ = pr;
